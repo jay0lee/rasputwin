@@ -411,7 +411,8 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID
 Vc7AudDmaStopStream(
     _Inout_ PVC7AUD_DMA_CHANNEL Ch,
-    _Inout_ CMiniportWaveRTStream *Stream
+    _Inout_ CMiniportWaveRTStream *Stream,
+    _In_ KSSTATE NewState
 );
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -492,8 +493,10 @@ public:
 
     /* Accessed by vc7aud_dma40.cpp */
     VOID OnDmaDpc(_In_ PVC7AUD_DMA_CHANNEL Ch);
+    VOID PrepareShadowRingForStart();
     VOID FormatFullShadowRing();
     VOID FormatSliceIndex(_In_ ULONG SliceIdx);
+    VOID LatchPausedShadowBytePos(_In_ ULONGLONG Pos);
 
     ULONG GetRateHz() const { return m_SampleRateHz; }
     ULONG GetChannels() const { return m_Channels; }
@@ -502,6 +505,19 @@ public:
     ULONG GetClientBlockAlign() const { return m_ClientBlockAlign; }
     UCHAR GetCeaChannelAlloc() const { return m_CeaChannelAlloc; }
     KSSTATE GetState() const { return m_State; }
+    KSSTATE ReadStateSafe() const {
+        if (m_DmaCh != NULL) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&m_DmaCh->StreamLock, &oldIrql);
+            KSSTATE st = m_State;
+            KeReleaseSpinLock(&m_DmaCh->StreamLock, oldIrql);
+            return st;
+        }
+        return m_State;
+    }
+    VOID SetStateLocked(_In_ KSSTATE State) { m_State = State; }
+    ULONG GetResumeStartSlice() const { return m_ResumeStartSlice; }
+    ULONG GetResumeIntraBytes() const { return m_ResumeIntraBytes; }
 
     ULONG GetNotificationCount() const { return m_NotificationCount; }
     ULONG GetScbCount() const { return m_ScbCount; }
@@ -517,10 +533,16 @@ public:
     PVC7_DMA4_SCB GetScbVa() const { return m_ScbVa; }
     ULONGLONG GetScbPhys() const { return m_ScbPhys; }
 
+    VOID ResetResumePosition() {
+        InterlockedExchange64(&m_LastShadowBytePos, 0);
+        m_ResumeStartSlice = 0;
+        m_ResumeIntraBytes = 0;
+    }
+
     VOID ResetPositionTracking() {
-        m_LastShadowBytePos = 0;
-        m_FormattedUpToSeq  = 0;
-        m_CompletedSeq      = 0;
+        ResetResumePosition();
+        m_FormattedUpToSeq   = 0;
+        m_CompletedSeq       = 0;
         m_LastNotifiedPeriod = 0;
     }
 
@@ -576,6 +598,8 @@ private:
 
     VC7AUD_IEC958_STATE    m_IecState;
     volatile LONGLONG      m_LastShadowBytePos;
+    ULONG                  m_ResumeStartSlice;
+    ULONG                  m_ResumeIntraBytes;
     ULONGLONG              m_FormattedUpToSeq;
     ULONGLONG              m_CompletedSeq;
     ULONGLONG              m_LastNotifiedPeriod;

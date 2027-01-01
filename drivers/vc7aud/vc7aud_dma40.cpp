@@ -99,7 +99,8 @@ Vc7AudAllocContiguous40Bit(
 
     lowHi.QuadPart        = 0x100000000LL;   /* Prefer >= 4 GB so < 4 GB stays free for RP1 */
     lowZero.QuadPart      = 0LL;
-    high40.QuadPart       = 0xFFFFFFFFFFLL;  /* 40-bit AXI physical ceiling */
+    /* Enforce 37-bit (< 128 GB) physical ceiling so VC7_DMA4_CB (PA >> 5) never overflows */
+    high40.QuadPart       = 0x1FFFFFFFFFLL;
     zeroMultiple.QuadPart = 0LL;
 
     va = MmAllocateContiguousNodeMemory(
@@ -126,7 +127,7 @@ Vc7AudAllocContiguous40Bit(
 
     PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(va);
     ULONGLONG phys = (ULONGLONG)pa.QuadPart;
-    if (((phys + Bytes - 1ULL) >> 40) != 0ULL) {
+    if (((phys + Bytes - 1ULL) >> 37) != 0ULL) {
         MmFreeContiguousMemory(va);
         return NULL;
     }
@@ -147,16 +148,17 @@ Vc7AudFreeContiguous40Bit(
     }
 }
 
-static VOID
+static BOOLEAN
 Vc7AudDmaHaltHardware(
     _Inout_ PVC7AUD_DMA_CHANNEL Ch
 )
 {
     ULONG cs;
     ULONG i;
+    BOOLEAN didReset = FALSE;
 
-    if (Ch->ChRegs == NULL || Ch->PortId >= VC7_HDMI_MAX_PORTS) {
-        return;
+    if (Ch == NULL || Ch->ChRegs == NULL || Ch->PortId >= VC7_HDMI_MAX_PORTS) {
+        return TRUE;
     }
 
     cs = Vc7DmaRead32(Ch, VC7_DMA4_CS);
@@ -195,11 +197,13 @@ Vc7AudDmaHaltHardware(
             (cs & VC7_DMA4_CS_DMA_BUSY) != 0) {
             Vc7DmaWrite32(Ch, VC7_DMA4_DEBUG, VC7_DMA4_DEBUG_RESET);
             KeStallExecutionProcessor(2);
+            didReset = TRUE;
         }
     }
 
     Vc7DmaWrite32(Ch, VC7_DMA4_CS, VC7_DMA4_CS_INT | VC7_DMA4_CS_END);
     (VOID)Vc7DmaRead32(Ch, VC7_DMA4_DEBUG);
+    return didReset;
 }
 
 static
@@ -319,7 +323,7 @@ Vc7AudDmaConnectChannel(
     KeSetImportanceDpc(&Ch->Dpc, HighImportance);
 
     /* Ensure channel 0 / 1 starts cleanly halted before connecting GIC 118 / 119 */
-    Vc7AudDmaHaltHardware(Ch);
+    (VOID)Vc7AudDmaHaltHardware(Ch);
 
     RtlZeroMemory(&params, sizeof(params));
     params.Version = CONNECT_FULLY_SPECIFIED;
@@ -353,15 +357,6 @@ Vc7AudDmaDisconnectChannel(
         return;
     }
 
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&Ch->StreamLock, &oldIrql);
-    Ch->ActiveStream = NULL;
-    KeReleaseSpinLock(&Ch->StreamLock, oldIrql);
-
-    if (Ch->ChRegs != NULL) {
-        Vc7AudDmaHaltHardware(Ch);
-    }
-
     if (Ch->InterruptObj != NULL) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS disc;
         RtlZeroMemory(&disc, sizeof(disc));
@@ -372,6 +367,19 @@ Vc7AudDmaDisconnectChannel(
     }
 
     KeRemoveQueueDpc(&Ch->Dpc);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Ch->StreamLock, &oldIrql);
+    if (Ch->ActiveStream != NULL) {
+        Ch->ActiveStream->ResetResumePosition();
+        Ch->ActiveStream->SetStateLocked(KSSTATE_STOP);
+        Ch->ActiveStream = NULL;
+    }
+    if (Ch->ChRegs != NULL) {
+        (VOID)Vc7AudDmaHaltHardware(Ch);
+        Ch->ChRegs = NULL;
+    }
+    KeReleaseSpinLock(&Ch->StreamLock, oldIrql);
 }
 
 _Use_decl_annotations_
@@ -383,6 +391,10 @@ Vc7AudDmaStartStream(
     ULONGLONG MaiDataPhysAddr
 )
 {
+    if (Ch == NULL || Stream == NULL || Ch->Adapter == NULL || Ch->Adapter->IsRemoving()) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
     const ULONG scbCount          = Stream->GetScbCount();
     const ULONG shadowBytesPerScb = Stream->GetShadowBytesPerScb();
     const ULONG shadowRingBytes   = Stream->GetShadowRingBytes();
@@ -393,24 +405,10 @@ Vc7AudDmaStartStream(
     if (scbCount == 0 || scbCount > VC7AUD_MAX_SCBS ||
         shadowBytesPerScb == 0 || shadowRingBytes == 0 || scbRing == NULL ||
         (scbPhys & 0x1FULL) != 0 ||
-        (((scbPhys + (ULONGLONG)scbCount * sizeof(VC7_DMA4_SCB) - 1ULL) >> 37) != 0ULL) ||
+        (((scbPhys + ((ULONGLONG)scbCount + 1ULL) * sizeof(VC7_DMA4_SCB) - 1ULL) >> 37) != 0ULL) ||
         (((shadowPhys + (ULONGLONG)shadowRingBytes - 1ULL) >> 40) != 0ULL)) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    Vc7AudDmaHaltHardware(Ch);
-
-    /* Safe channel reset while guaranteed ACTIVE==0 && DMA_BUSY==0 */
-    ULONG dbg = Vc7DmaRead32(Ch, VC7_DMA4_DEBUG);
-    Vc7DmaWrite32(
-        Ch,
-        VC7_DMA4_DEBUG,
-        (dbg & VC7_DMA4_DEBUG_ERR_MASK) |
-        VC7_DMA4_DEBUG_RESET |
-        VC7_DMA4_DEBUG_INT_ON_ERROR |
-        VC7_DMA4_DEBUG_HALT_ON_ERROR);
-    KeStallExecutionProcessor(2);
-    (VOID)Vc7DmaRead32(Ch, VC7_DMA4_DEBUG);
 
     /* Populate cyclic 32-byte DMA4_SCB descriptor ring in MmNonCached memory */
     const ULONG tiVal =
@@ -445,15 +443,68 @@ Vc7AudDmaStartStream(
         WRITE_REGISTER_NOFENCE_ULONG(&w[7], 0UL);
     }
 
-    /* Pre-format full ring for clean startup, then track 2 slices ahead of live DMA */
-    Stream->ResetPositionTracking();
-    Stream->FormatFullShadowRing();
+    /* Pre-format full ring from initial or paused offset, then track 2 slices ahead of live DMA */
+    Stream->PrepareShadowRingForStart();
+
+    const ULONG startSlice = Stream->GetResumeStartSlice();
+    const ULONG intraBytes = Stream->GetResumeIntraBytes();
+    ULONGLONG startScbPhys = scbPhys + (ULONGLONG)startSlice * sizeof(VC7_DMA4_SCB);
+    if (intraBytes > 0UL && intraBytes < shadowBytesPerScb) {
+        /*
+         * Program one-shot resume trampoline SCB at scbRing[scbCount] to drain the
+         * remaining tail of startSlice from (shadowPhys + startSlice*S + intraBytes)
+         * and then seamlessly rejoin the cyclic ring at (startSlice + 1) % scbCount.
+         */
+        ULONGLONG remSrcPhys = shadowPhys +
+                               (ULONGLONG)startSlice * (ULONGLONG)shadowBytesPerScb +
+                               (ULONGLONG)intraBytes;
+        ULONGLONG nextPhys   = scbPhys +
+                               (ULONGLONG)((startSlice + 1UL) % scbCount) * sizeof(VC7_DMA4_SCB);
+        ULONG remBytes       = shadowBytesPerScb - intraBytes;
+        volatile ULONG *rw   = (volatile ULONG *)&scbRing[scbCount];
+
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[0], tiVal);
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[1], (ULONG)(remSrcPhys & 0xFFFFFFFFULL));
+        WRITE_REGISTER_NOFENCE_ULONG(
+            &rw[2],
+            VC7_DMA4_XI_SIZE_128 |
+            VC7_DMA4_XI_INC |
+            VC7_DMA4_XI_BURST_LEN(0) |
+            VC7_DMA4_XI_ADDR_HI(remSrcPhys));
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[3], destLo);
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[4], destHi);
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[5], remBytes);
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[6], (ULONG)(nextPhys >> 5));
+        WRITE_REGISTER_NOFENCE_ULONG(&rw[7], 0UL);
+
+        startScbPhys = scbPhys + (ULONGLONG)scbCount * sizeof(VC7_DMA4_SCB);
+    }
     __dsb(_ARM64_BARRIER_SY);
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&Ch->StreamLock, &oldIrql);
+    if (Ch->ChRegs == NULL || Ch->InterruptObj == NULL || Ch->Adapter->IsRemoving()) {
+        KeReleaseSpinLock(&Ch->StreamLock, oldIrql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    (VOID)Vc7AudDmaHaltHardware(Ch);
+
+    /* Safe channel reset while guaranteed ACTIVE==0 && DMA_BUSY==0 */
+    ULONG dbg = Vc7DmaRead32(Ch, VC7_DMA4_DEBUG);
+    Vc7DmaWrite32(
+        Ch,
+        VC7_DMA4_DEBUG,
+        (dbg & VC7_DMA4_DEBUG_ERR_MASK) |
+        VC7_DMA4_DEBUG_RESET |
+        VC7_DMA4_DEBUG_INT_ON_ERROR |
+        VC7_DMA4_DEBUG_HALT_ON_ERROR);
+    KeStallExecutionProcessor(2);
+    (VOID)Vc7DmaRead32(Ch, VC7_DMA4_DEBUG);
+
+    Stream->SetStateLocked(KSSTATE_RUN);
     Ch->ActiveStream = Stream;
-    Vc7DmaWrite32(Ch, VC7_DMA4_CB, (ULONG)(scbPhys >> 5));
+    Vc7DmaWrite32(Ch, VC7_DMA4_CB, (ULONG)(startScbPhys >> 5));
     Vc7DmaWrite32(
         Ch,
         VC7_DMA4_CS,
@@ -473,17 +524,34 @@ _Use_decl_annotations_
 VOID
 Vc7AudDmaStopStream(
     PVC7AUD_DMA_CHANNEL Ch,
-    CMiniportWaveRTStream *Stream
+    CMiniportWaveRTStream *Stream,
+    KSSTATE NewState
 )
 {
     KIRQL oldIrql;
     KeAcquireSpinLock(&Ch->StreamLock, &oldIrql);
     if (Ch->ActiveStream == Stream) {
+        ULONGLONG preHaltPos = 0ULL;
+        BOOLEAN haveHw = (Ch->ChRegs != NULL);
+        if (NewState != KSSTATE_STOP && haveHw) {
+            preHaltPos = Vc7AudDmaQueryShadowBytePos(Ch, Stream);
+        }
+        BOOLEAN didReset = haveHw ? Vc7AudDmaHaltHardware(Ch) : TRUE;
+        if (NewState == KSSTATE_STOP) {
+            Stream->ResetResumePosition();
+        } else {
+            ULONGLONG haltedPos = (!didReset && Ch->ChRegs != NULL)
+                                      ? Vc7AudDmaQueryShadowBytePos(Ch, Stream)
+                                      : preHaltPos;
+            Stream->LatchPausedShadowBytePos(haltedPos);
+        }
         Ch->ActiveStream = NULL;
+    } else if (NewState == KSSTATE_STOP) {
+        Stream->ResetResumePosition();
     }
+    Stream->SetStateLocked(NewState);
     KeReleaseSpinLock(&Ch->StreamLock, oldIrql);
 
-    Vc7AudDmaHaltHardware(Ch);
     KeFlushQueuedDpcs();
 }
 
@@ -497,17 +565,21 @@ Vc7AudDmaQueryShadowBytePos(
     const ULONG scbCount          = Stream->GetScbCount();
     const ULONG shadowBytesPerScb = Stream->GetShadowBytesPerScb();
     const ULONG shadowRingBytes   = Stream->GetShadowRingBytes();
+    const ULONG intraBytes        = Stream->GetResumeIntraBytes();
     const ULONG scbBaseShifted    = (ULONG)(Stream->GetScbPhys() >> 5);
 
-    if (scbCount == 0 || shadowBytesPerScb == 0 || shadowRingBytes == 0) {
+    if (Ch == NULL || Ch->ChRegs == NULL ||
+        scbCount == 0 || shadowBytesPerScb == 0 || shadowRingBytes == 0) {
         return 0ULL;
     }
 
     ULONG cb0 = 0;
+    ULONG ti  = 0;
     ULONG rem = 0;
     BOOLEAN matched = FALSE;
     for (ULONG attempt = 0; attempt < 4UL; attempt++) {
         cb0 = Vc7DmaRead32(Ch, VC7_DMA4_CB);
+        ti  = Vc7DmaRead32(Ch, VC7_DMA4_TI);
         rem = Vc7DmaRead32(Ch, VC7_DMA4_LEN);
         ULONG cb1 = Vc7DmaRead32(Ch, VC7_DMA4_CB);
         if (cb0 == cb1) {
@@ -515,17 +587,18 @@ Vc7AudDmaQueryShadowBytePos(
             break;
         }
     }
-    if (!matched) {
-        cb0 = Vc7DmaRead32(Ch, VC7_DMA4_CB);
-        rem = shadowBytesPerScb;
+
+    ULONG rawIdx = (cb0 >= scbBaseShifted) ? (cb0 - scbBaseShifted) : 0UL;
+    ULONG maxRem = (rawIdx == scbCount && intraBytes < shadowBytesPerScb)
+                       ? (shadowBytesPerScb - intraBytes)
+                       : shadowBytesPerScb;
+    if (!matched || (rem == 0UL && ti == 0UL) || rem > maxRem) {
+        rem = maxRem;
     }
 
-    ULONG idx = (cb0 >= scbBaseShifted) ? (cb0 - scbBaseShifted) : 0UL;
+    ULONG idx = (rawIdx == scbCount) ? Stream->GetResumeStartSlice() : rawIdx;
     if (idx >= scbCount) {
         idx = 0UL;
-    }
-    if (rem > shadowBytesPerScb) {
-        rem = shadowBytesPerScb;
     }
 
     ULONG consumed = shadowBytesPerScb - rem;
@@ -545,11 +618,14 @@ Vc7AudDmaQueryCurrentSlice(
 {
     const ULONG scbCount       = Stream->GetScbCount();
     const ULONG scbBaseShifted = (ULONG)(Stream->GetScbPhys() >> 5);
-    if (scbCount == 0UL) {
+    if (Ch == NULL || Ch->ChRegs == NULL || scbCount == 0UL) {
         return 0UL;
     }
 
     ULONG cb = Vc7DmaRead32(Ch, VC7_DMA4_CB);
     ULONG idx = (cb >= scbBaseShifted) ? (cb - scbBaseShifted) : 0UL;
+    if (idx == scbCount) {
+        idx = Stream->GetResumeStartSlice();
+    }
     return (idx < scbCount) ? idx : 0UL;
 }

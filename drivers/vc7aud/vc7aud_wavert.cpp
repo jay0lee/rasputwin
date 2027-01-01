@@ -857,6 +857,8 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
       m_FramesPerScb(0),
       m_ShadowBytesPerScb(0),
       m_LastShadowBytePos(0),
+      m_ResumeStartSlice(0),
+      m_ResumeIntraBytes(0),
       m_FormattedUpToSeq(0),
       m_CompletedSeq(0),
       m_LastNotifiedPeriod(0)
@@ -945,7 +947,7 @@ CMiniportWaveRTStream::SetFormat(
 )
 {
     /* Reject format changes once buffers are allocated or stream has left KSSTATE_STOP */
-    if (m_State != KSSTATE_STOP || m_ClientMdl != NULL) {
+    if (ReadStateSafe() != KSSTATE_STOP || m_ClientMdl != NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -1104,7 +1106,7 @@ CMiniportWaveRTStream::FreeBuffersInternal(
 {
     UNREFERENCED_PARAMETER(BufferSize);
 
-    if (m_State != KSSTATE_STOP) {
+    if (ReadStateSafe() != KSSTATE_STOP) {
         (VOID)SetState(KSSTATE_STOP);
     }
 
@@ -1134,12 +1136,13 @@ CMiniportWaveRTStream::FreeBuffersInternal(
     if (mdlToFree != NULL) {
         m_PortStream->FreePagesFromMdl(mdlToFree);
     }
-    m_ClientMdl        = NULL;
-    m_ClientRingBytes  = 0;
-    m_ClientRingFrames = 0;
-    m_ScbCount         = 0;
-    m_FramesPerScb     = 0;
+    m_ClientMdl         = NULL;
+    m_ClientRingBytes   = 0;
+    m_ClientRingFrames  = 0;
+    m_ScbCount          = 0;
+    m_FramesPerScb      = 0;
     m_ShadowBytesPerScb = 0;
+    ResetPositionTracking();
 }
 
 STDMETHODIMP_(NTSTATUS)
@@ -1317,22 +1320,88 @@ CMiniportWaveRTStream::FormatSliceIndex(
 }
 
 VOID
-CMiniportWaveRTStream::FormatFullShadowRing()
+CMiniportWaveRTStream::LatchPausedShadowBytePos(
+    _In_ ULONGLONG Pos
+)
+{
+    if (m_ShadowRingBytes == 0UL || m_Channels == 0UL) {
+        InterlockedExchange64(&m_LastShadowBytePos, 0);
+        return;
+    }
+
+    ULONG frameShadowBytes = m_Channels * (ULONG)sizeof(ULONG);
+    ULONG alignUnit        = Vc7AudLcm(16UL, frameShadowBytes);
+    ULONGLONG alignedPos   = ((Pos + (ULONGLONG)alignUnit - 1ULL) / (ULONGLONG)alignUnit) * (ULONGLONG)alignUnit;
+    if (alignedPos >= (ULONGLONG)m_ShadowRingBytes) {
+        alignedPos = 0ULL;
+    }
+    InterlockedExchange64(&m_LastShadowBytePos, (LONGLONG)alignedPos);
+}
+
+VOID
+CMiniportWaveRTStream::PrepareShadowRingForStart()
 {
     __dmb(_ARM64_BARRIER_OSH);
-    Vc7AudIec958Init(&m_IecState, m_SampleRateHz, m_Channels, m_ValidBits, m_ContainerBits, m_CeaChannelAlloc);
-    for (ULONG i = 0; i < m_ScbCount; i++) {
-        FormatSliceIndex(i);
+    Vc7AudIec958Init(
+        &m_IecState,
+        m_SampleRateHz,
+        m_Channels,
+        m_ValidBits,
+        m_ContainerBits,
+        m_CeaChannelAlloc);
+
+    if (m_ScbCount == 0UL || m_ShadowBytesPerScb == 0UL ||
+        m_ShadowRingBytes == 0UL || m_Channels == 0UL || m_FramesPerScb == 0UL) {
+        ResetPositionTracking();
+        return;
+    }
+
+    ULONG frameShadowBytes = m_Channels * (ULONG)sizeof(ULONG);
+    ULONG alignUnit        = Vc7AudLcm(16UL, frameShadowBytes);
+    ULONGLONG pausedPos    = (ULONGLONG)InterlockedCompareExchange64(&m_LastShadowBytePos, 0, 0);
+    ULONGLONG alignedPos   = ((pausedPos + (ULONGLONG)alignUnit - 1ULL) / (ULONGLONG)alignUnit) * (ULONGLONG)alignUnit;
+    if (alignedPos >= (ULONGLONG)m_ShadowRingBytes) {
+        alignedPos = 0ULL;
+    }
+
+    ULONG startSlice      = (ULONG)((alignedPos / (ULONGLONG)m_ShadowBytesPerScb) % (ULONGLONG)m_ScbCount);
+    ULONG intraSliceBytes = (ULONG)(alignedPos % (ULONGLONG)m_ShadowBytesPerScb);
+    ULONG intraFrames     = intraSliceBytes / frameShadowBytes;
+
+    m_ResumeStartSlice = startSlice;
+    m_ResumeIntraBytes = intraSliceBytes;
+
+    /*
+     * Align IEC60958 192-frame block phase so the exact first frame transmitted
+     * after MAI FIFO reset (at startSlice + intraFrames) starts with B-preamble
+     * (FrameMod192 == 0), while formatting all slices in cyclic playback order.
+     */
+    ULONG startSliceMod192 = (192UL - (intraFrames % 192UL)) % 192UL;
+    m_IecState.FrameMod192 = startSliceMod192;
+    for (ULONG k = 0UL; k < m_ScbCount; k++) {
+        FormatSliceIndex((startSlice + k) % m_ScbCount);
     }
 
     /*
-     * Lock the initial leadSlices (e.g., 2 slices = 5 ms) ahead of SCB[0], and
-     * re-align FrameMod192 so DPC continues seamlessly from slice #leadSlices
-     * as the client populates subsequent halves of the ring.
+     * Lock leadSlices (e.g., 2 slices = 5 ms) ahead of startSlice, and re-align
+     * FrameMod192 so DPC continues seamlessly from (startSlice + leadSlices) as
+     * the client populates subsequent segments of the WaveRT ring.
      */
-    ULONG leadSlices = (m_ScbCount >= 4UL) ? 2UL : 1UL;
-    m_IecState.FrameMod192 = (leadSlices * m_FramesPerScb) % 192UL;
-    m_FormattedUpToSeq     = (ULONGLONG)leadSlices;
+    ULONG leadSlices       = (m_ScbCount >= 4UL) ? 2UL : 1UL;
+    m_IecState.FrameMod192 = (startSliceMod192 + (leadSlices * m_FramesPerScb)) % 192UL;
+    m_CompletedSeq         = (ULONGLONG)startSlice;
+    m_FormattedUpToSeq     = (ULONGLONG)startSlice + (ULONGLONG)leadSlices;
+    m_LastNotifiedPeriod   = (m_SubSlicesPerNotify > 0UL)
+                                 ? ((ULONGLONG)startSlice / (ULONGLONG)m_SubSlicesPerNotify)
+                                 : 0ULL;
+    InterlockedExchange64(&m_LastShadowBytePos, (LONGLONG)alignedPos);
+}
+
+VOID
+CMiniportWaveRTStream::FormatFullShadowRing()
+{
+    ResetResumePosition();
+    PrepareShadowRingForStart();
 }
 
 VOID
@@ -1404,12 +1473,23 @@ CMiniportWaveRTStream::SetState(
     _In_ KSSTATE NewState
 )
 {
-    if (NewState == m_State) {
-        return STATUS_SUCCESS;
-    }
-
+    KIRQL oldIrql;
+    KSSTATE curState = ReadStateSafe();
     CVc7AudAdapter *adapter = (m_Miniport != NULL) ? m_Miniport->GetAdapter() : NULL;
     ULONG portId            = (m_Miniport != NULL) ? m_Miniport->GetPortId() : 0UL;
+
+    if (NewState == curState) {
+        if (NewState == KSSTATE_STOP) {
+            ResetResumePosition();
+            if (m_DisplayStreamConfigured) {
+                if (adapter != NULL) {
+                    (VOID)adapter->DisplayControlStream(portId, FALSE, TRUE);
+                }
+                m_DisplayStreamConfigured = FALSE;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
 
     if (NewState == KSSTATE_RUN) {
         if (m_ClientVa == NULL || m_ShadowVa == NULL || m_ScbVa == NULL ||
@@ -1449,10 +1529,10 @@ CMiniportWaveRTStream::SetState(
             eld.MaiDataPhysAddr :
             (0x107C720000ULL + ((portId == 0) ? 0x1CULL : 0x3CULL));
 
-        m_State = KSSTATE_RUN;
+        /* Vc7AudDmaStartStream publishes m_State = KSSTATE_RUN atomically under
+         * m_DmaCh->StreamLock alongside ActiveStream + VC7_DMA4_CB/CS. */
         status = Vc7AudDmaStartStream(m_DmaCh, this, dreq, maiPhys);
         if (!NT_SUCCESS(status)) {
-            m_State = KSSTATE_PAUSE;
             (VOID)adapter->DisplayControlStream(portId, FALSE, TRUE);
             return status;
         }
@@ -1461,23 +1541,36 @@ CMiniportWaveRTStream::SetState(
     }
 
     /* Transition away from KSSTATE_RUN */
-    if (m_State == KSSTATE_RUN) {
+    if (curState == KSSTATE_RUN) {
         if (m_DmaCh != NULL) {
-            ULONGLONG pos = Vc7AudDmaQueryShadowBytePos(m_DmaCh, this);
-            InterlockedExchange64(&m_LastShadowBytePos, (LONGLONG)pos);
-            Vc7AudDmaStopStream(m_DmaCh, this);
+            Vc7AudDmaStopStream(m_DmaCh, this, NewState);
+        } else {
+            if (NewState == KSSTATE_STOP) {
+                ResetResumePosition();
+            }
+            m_State = NewState;
         }
         if (adapter != NULL && m_DisplayStreamConfigured) {
             (VOID)adapter->DisplayControlStream(portId, FALSE, TRUE);
         }
+        if (NewState == KSSTATE_STOP) {
+            m_DisplayStreamConfigured = FALSE;
+        }
+        return STATUS_SUCCESS;
     }
 
     if (NewState == KSSTATE_STOP) {
-        InterlockedExchange64(&m_LastShadowBytePos, 0);
+        ResetResumePosition();
         m_DisplayStreamConfigured = FALSE;
     }
 
-    m_State = NewState;
+    if (m_DmaCh != NULL) {
+        KeAcquireSpinLock(&m_DmaCh->StreamLock, &oldIrql);
+        m_State = NewState;
+        KeReleaseSpinLock(&m_DmaCh->StreamLock, oldIrql);
+    } else {
+        m_State = NewState;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1497,9 +1590,17 @@ CMiniportWaveRTStream::GetPosition(
     }
 
     ULONGLONG shadowPos = 0;
-    if (m_State == KSSTATE_RUN && m_DmaCh != NULL) {
-        shadowPos = Vc7AudDmaQueryShadowBytePos(m_DmaCh, this);
-        InterlockedExchange64(&m_LastShadowBytePos, (LONGLONG)shadowPos);
+    if (m_DmaCh != NULL) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_DmaCh->StreamLock, &oldIrql);
+        if (m_State == KSSTATE_RUN && m_DmaCh->ActiveStream == this && m_DmaCh->ChRegs != NULL) {
+            shadowPos = Vc7AudDmaQueryShadowBytePos(m_DmaCh, this);
+            InterlockedExchange64(&m_LastShadowBytePos, (LONGLONG)shadowPos);
+        } else {
+            shadowPos = (ULONGLONG)InterlockedCompareExchange64(
+                const_cast<volatile LONGLONG *>(&m_LastShadowBytePos), 0, 0);
+        }
+        KeReleaseSpinLock(&m_DmaCh->StreamLock, oldIrql);
     } else {
         shadowPos = (ULONGLONG)InterlockedCompareExchange64(
             const_cast<volatile LONGLONG *>(&m_LastShadowBytePos), 0, 0);
