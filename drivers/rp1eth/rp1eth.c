@@ -211,7 +211,7 @@
 #define RP1_ETH_MIN_FRAME_BYTES         60UL
 #define RP1_ETH_MAX_GSO_SIZE            65535UL
 #define RP1_ETH_MAX_LSO_DESCS           128UL
-#define RP1_ETH_RX_BUDGET               128UL
+#define RP1_ETH_RX_BUDGET               512UL
 #define RP1_ETH_PHY_ADDR                1UL
 #define RP1_ETH_PHY_RESET_GPIO          32UL
 #define RP1_ETH_LOCAL_IRQ_VEC           6UL
@@ -315,6 +315,7 @@ typedef struct _RP1_ETH_ADAPTER_CTX {
     BOOLEAN                     Use64BitDma;
     BOOLEAN                     SupportsHwLso;
     BOOLEAN                     IsrClearOnWrite;
+    BOOLEAN                     AdapterCapsSet;
 
     /* Advanced NDIS configuration */
     ULONG                       SpeedDuplex;
@@ -2570,19 +2571,26 @@ Rp1EthEvtRxQueueSetNotificationEnabled(
     } else if (ReadAcquire(&ctx->HwActive) != 0 && ctx->GemVirt != NULL && ctx->DescVirt != NULL) {
         ULONG slot = ctx->RxTail % ctx->RxRingSize;
         (VOID)Rp1EthConsumeLatchedBits(&ctx->LatchedIsrBits, GEM_RX_POLL_INTS);
-        if (ctx->LinkUp) {
-            ULONG rsr = GemRead32(ctx, GEM_RSR);
-            if ((rsr & (RSR_BNA | RSR_OVR)) != 0) {
-                GemWrite32(ctx, GEM_RSR, rsr & (RSR_BNA | RSR_OVR));
-            }
-        }
 
+        /*
+         * Check the next RX descriptor in DMA memory BEFORE touching RP1 MMIO:
+         * under burst RX load, avoiding a blocking PCIe2 MMIO read of GEM_RSR
+         * and redundant GEM_IDR write cuts shared GSIV 261 CPU 0 contention.
+         */
         __dmb(_ARM64_BARRIER_OSH);
         if ((DescRead32(&ctx->DescVirt->RxRing[slot].AddrLo) & GEM_RX_ADDR_USED) != 0) {
-            ctx->RxNotifyEnabled = FALSE;
-            GemWrite32(ctx, GEM_IDR, GEM_RX_POLL_INTS);
+            if (ctx->RxNotifyEnabled) {
+                ctx->RxNotifyEnabled = FALSE;
+                GemWrite32(ctx, GEM_IDR, GEM_RX_POLL_INTS);
+            }
             hasRx = TRUE;
         } else {
+            if (ctx->LinkUp) {
+                ULONG rsr = GemRead32(ctx, GEM_RSR);
+                if ((rsr & (RSR_BNA | RSR_OVR)) != 0) {
+                    GemWrite32(ctx, GEM_RSR, rsr & (RSR_BNA | RSR_OVR));
+                }
+            }
             ctx->RxNotifyEnabled = TRUE;
             __dsb(_ARM64_BARRIER_OSHST);
             if (ctx->LinkUp) {
@@ -2657,7 +2665,12 @@ Rp1EthEvtRxQueueAdvance(
         return;
     }
 
-    while (processed < RP1_ETH_RX_BUDGET) {
+    ULONG rxBudget = (ctx->RxRingSize < RP1_ETH_RX_BUDGET) ? ctx->RxRingSize : RP1_ETH_RX_BUDGET;
+    UINT32 availPkts  = NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex);
+    UINT32 availFrags = NetRingGetRangeCount(fr, fr->BeginIndex, fr->EndIndex);
+    UINT32 availSlots = (availPkts < availFrags) ? availPkts : availFrags;
+
+    while (processed < rxBudget) {
         ULONG slot = ctx->RxTail % ctx->RxRingSize;
         PGEM_DMA_DESC64 desc = &ctx->DescVirt->RxRing[slot];
 
@@ -2682,8 +2695,7 @@ Rp1EthEvtRxQueueAdvance(
             continue;
         }
 
-        if (NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex) == 0 ||
-            NetRingGetRangeCount(fr, fr->BeginIndex, fr->EndIndex) == 0) {
+        if (availSlots == 0U) {
             InterlockedIncrement(&ctx->RxRingFullHits);
             break;
         }
@@ -2745,6 +2757,7 @@ Rp1EthEvtRxQueueAdvance(
             }
         }
 
+        availSlots--;
         batchPkts++;
         batchBytes += (LONG64)frameLen;
 
@@ -3048,49 +3061,300 @@ Rp1EthTryBringUpLocked(_In_ PRP1_ETH_ADAPTER_CTX Ctx)
     WdfTimerStart(Ctx->LinkTimer, WDF_REL_TIMEOUT_IN_MS(20));
 }
 
+static EVT_WDF_IO_TARGET_QUERY_REMOVE Rp1EthEvtDepTargetQueryRemove;
+static EVT_WDF_IO_TARGET_REMOVE_CANCELED Rp1EthEvtDepTargetRemoveCanceled;
+static EVT_WDF_IO_TARGET_REMOVE_COMPLETE Rp1EthEvtDepTargetRemoveComplete;
+static DRIVER_NOTIFICATION_CALLBACK_ROUTINE Rp1EthDepInterfaceNotification;
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID
+Rp1EthQuiesceOnDepLoss(_In_ PRP1_ETH_ADAPTER_CTX Ctx)
+{
+    WDFWAITLOCK stateLock = Ctx->StateLock;
+    BOOLEAN wasLinkUp = FALSE;
+    BOOLEAN quiesced  = FALSE;
+    KIRQL oldTx;
+
+    WdfTimerStop(Ctx->LinkTimer, TRUE);
+
+    WdfWaitLockAcquire(stateLock, NULL);
+    if (ReadAcquire(&Ctx->HwActive) != 0) {
+        quiesced = TRUE;
+        if (Ctx->Interrupt != NULL) {
+            WdfInterruptAcquireLock(Ctx->Interrupt);
+            InterlockedExchange(&Ctx->HwActive, 0);
+            if (Ctx->GemVirt != NULL) {
+                GemWrite32(Ctx, GEM_IDR, 0xFFFFFFFFUL);
+            }
+            WdfInterruptReleaseLock(Ctx->Interrupt);
+        } else {
+            InterlockedExchange(&Ctx->HwActive, 0);
+        }
+
+        KeAcquireSpinLock(&Ctx->TxLock, &oldTx);
+        KeAcquireSpinLockAtDpcLevel(&Ctx->RxLock);
+        wasLinkUp      = Ctx->LinkUp;
+        Ctx->LinkUp    = FALSE;
+        Ctx->SpeedMbps = 0UL;
+        if (Ctx->GemVirt != NULL) {
+            Rp1EthHaltMacLocked(Ctx);
+        }
+        KeReleaseSpinLockFromDpcLevel(&Ctx->RxLock);
+        KeReleaseSpinLock(&Ctx->TxLock, oldTx);
+
+        if (Ctx->HasCoreIf && Ctx->CoreIf.EnableInterrupt != NULL) {
+            Ctx->CoreIf.EnableInterrupt(Ctx->CoreIf.InterfaceHeader.Context, RP1_ETH_LOCAL_IRQ_VEC, FALSE, FALSE);
+        }
+    }
+    WdfWaitLockRelease(stateLock);
+
+    if (quiesced) {
+        WdfTimerStop(Ctx->LinkTimer, TRUE);
+    }
+
+    if (wasLinkUp && Ctx->Adapter != NULL) {
+        NET_ADAPTER_LINK_STATE discState;
+        NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&discState);
+        NetAdapterSetLinkState(Ctx->Adapter, &discState);
+    }
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID
+Rp1EthDropMatchingDep(_In_ PRP1_ETH_ADAPTER_CTX Ctx, _In_opt_ WDFIOTARGET IoTarget, _In_opt_ const GUID *IfClassGuid)
+{
+    WDFWAITLOCK stateLock = Ctx->StateLock;
+    PFN_RP1_ENABLE_INTERRUPT disableIrqFn = NULL;
+    PVOID disableIrqCtx = NULL;
+    PINTERFACE_DEREFERENCE derefFn = NULL;
+    PVOID derefCtx = NULL;
+    BOOLEAN droppedAny = FALSE;
+
+    WdfWaitLockAcquire(stateLock, NULL);
+    if ((IoTarget != NULL && IoTarget == Ctx->CoreTarget) ||
+        (IfClassGuid != NULL && IsEqualGUID(IfClassGuid, &GUID_DEVINTERFACE_RP1_CORE))) {
+        if (Ctx->HasCoreIf) {
+            disableIrqFn  = Ctx->CoreIf.EnableInterrupt;
+            disableIrqCtx = Ctx->CoreIf.InterfaceHeader.Context;
+            derefFn       = Ctx->CoreIf.InterfaceHeader.InterfaceDereference;
+            derefCtx      = Ctx->CoreIf.InterfaceHeader.Context;
+            RtlZeroMemory(&Ctx->CoreIf, sizeof(Ctx->CoreIf));
+            Ctx->HasCoreIf = FALSE;
+            droppedAny = TRUE;
+        }
+    } else if ((IoTarget != NULL && IoTarget == Ctx->ClkTarget) ||
+               (IfClassGuid != NULL && IsEqualGUID(IfClassGuid, &GUID_DEVINTERFACE_RP1_CLK))) {
+        if (Ctx->HasClkIf) {
+            derefFn  = Ctx->ClkIf.InterfaceHeader.InterfaceDereference;
+            derefCtx = Ctx->ClkIf.InterfaceHeader.Context;
+            RtlZeroMemory(&Ctx->ClkIf, sizeof(Ctx->ClkIf));
+            Ctx->HasClkIf = FALSE;
+            droppedAny = TRUE;
+        }
+    } else if ((IoTarget != NULL && IoTarget == Ctx->GpioTarget) ||
+               (IfClassGuid != NULL && IsEqualGUID(IfClassGuid, &GUID_DEVINTERFACE_RP1_GPIO))) {
+        if (Ctx->HasGpioIf) {
+            derefFn  = Ctx->GpioIf.InterfaceHeader.InterfaceDereference;
+            derefCtx = Ctx->GpioIf.InterfaceHeader.Context;
+            RtlZeroMemory(&Ctx->GpioIf, sizeof(Ctx->GpioIf));
+            Ctx->HasGpioIf = FALSE;
+            droppedAny = TRUE;
+        }
+    }
+    WdfWaitLockRelease(stateLock);
+
+    if (droppedAny) {
+        Rp1EthQuiesceOnDepLoss(Ctx);
+    }
+    if (disableIrqFn != NULL) {
+        (VOID)disableIrqFn(disableIrqCtx, RP1_ETH_LOCAL_IRQ_VEC, FALSE, FALSE);
+    }
+    if (derefFn != NULL) {
+        derefFn(derefCtx);
+    }
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Rp1EthEvtDepTargetQueryRemove(WDFIOTARGET IoTarget)
+{
+    PRP1_ETH_ADAPTER_CTX ctx = Rp1EthGetDeviceCtx(WdfIoTargetGetDevice(IoTarget));
+    if (ctx != NULL) {
+        Rp1EthDropMatchingDep(ctx, IoTarget, NULL);
+    }
+    WdfIoTargetCloseForQueryRemove(IoTarget);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static VOID
+Rp1EthEvtDepTargetRemoveCanceled(WDFIOTARGET IoTarget)
+{
+    PRP1_ETH_ADAPTER_CTX ctx = Rp1EthGetDeviceCtx(WdfIoTargetGetDevice(IoTarget));
+    WDFWAITLOCK stateLock;
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CORE_INTERFACE tmpCoreIf;
+    RP1_CLK_INTERFACE tmpClkIf;
+    RP1_GPIO_INTERFACE tmpGpioIf;
+    PINTERFACE_DEREFERENCE unusedDeref = NULL;
+    PVOID unusedDerefCtx = NULL;
+    BOOLEAN isCore = FALSE;
+    BOOLEAN isClk  = FALSE;
+    BOOLEAN isGpio = FALSE;
+
+    if (ctx == NULL) {
+        return;
+    }
+
+    stateLock = ctx->StateLock;
+    WdfWaitLockAcquire(stateLock, NULL);
+    isCore = (IoTarget == ctx->CoreTarget && !ctx->HasCoreIf);
+    isClk  = (IoTarget == ctx->ClkTarget  && !ctx->HasClkIf);
+    isGpio = (IoTarget == ctx->GpioTarget && !ctx->HasGpioIf);
+    WdfWaitLockRelease(stateLock);
+
+    if (!isCore && !isClk && !isGpio) {
+        return;
+    }
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
+    if (!NT_SUCCESS(WdfIoTargetOpen(IoTarget, &openParams))) {
+        return;
+    }
+
+    if (isCore) {
+        RtlZeroMemory(&tmpCoreIf, sizeof(tmpCoreIf));
+        if (!NT_SUCCESS(WdfIoTargetQueryForInterface(
+                IoTarget, &GUID_RP1_CORE_BUS_INTERFACE,
+                (PINTERFACE)&tmpCoreIf, sizeof(tmpCoreIf), 1, NULL)) ||
+            tmpCoreIf.EnableInterrupt == NULL) {
+            if (tmpCoreIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpCoreIf.InterfaceHeader.InterfaceDereference(tmpCoreIf.InterfaceHeader.Context);
+            }
+            WdfIoTargetClose(IoTarget);
+            return;
+        }
+        WdfWaitLockAcquire(stateLock, NULL);
+        if (IoTarget == ctx->CoreTarget && !ctx->HasCoreIf) {
+            ctx->CoreIf    = tmpCoreIf;
+            ctx->HasCoreIf = TRUE;
+            Rp1EthTryBringUpLocked(ctx);
+        } else {
+            unusedDeref    = tmpCoreIf.InterfaceHeader.InterfaceDereference;
+            unusedDerefCtx = tmpCoreIf.InterfaceHeader.Context;
+        }
+        WdfWaitLockRelease(stateLock);
+    } else if (isClk) {
+        RtlZeroMemory(&tmpClkIf, sizeof(tmpClkIf));
+        if (!NT_SUCCESS(WdfIoTargetQueryForInterface(
+                IoTarget, &GUID_RP1_CLK_BUS_INTERFACE,
+                (PINTERFACE)&tmpClkIf, sizeof(tmpClkIf), 1, NULL)) ||
+            tmpClkIf.EnableClock == NULL) {
+            if (tmpClkIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpClkIf.InterfaceHeader.InterfaceDereference(tmpClkIf.InterfaceHeader.Context);
+            }
+            WdfIoTargetClose(IoTarget);
+            return;
+        }
+        WdfWaitLockAcquire(stateLock, NULL);
+        if (IoTarget == ctx->ClkTarget && !ctx->HasClkIf) {
+            ctx->ClkIf    = tmpClkIf;
+            ctx->HasClkIf = TRUE;
+            Rp1EthTryBringUpLocked(ctx);
+        } else {
+            unusedDeref    = tmpClkIf.InterfaceHeader.InterfaceDereference;
+            unusedDerefCtx = tmpClkIf.InterfaceHeader.Context;
+        }
+        WdfWaitLockRelease(stateLock);
+    } else if (isGpio) {
+        RtlZeroMemory(&tmpGpioIf, sizeof(tmpGpioIf));
+        if (!NT_SUCCESS(WdfIoTargetQueryForInterface(
+                IoTarget, &GUID_RP1_GPIO_BUS_INTERFACE,
+                (PINTERFACE)&tmpGpioIf, sizeof(tmpGpioIf), 1, NULL)) ||
+            tmpGpioIf.ConfigurePin == NULL || tmpGpioIf.SetLevel == NULL) {
+            if (tmpGpioIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpGpioIf.InterfaceHeader.InterfaceDereference(tmpGpioIf.InterfaceHeader.Context);
+            }
+            WdfIoTargetClose(IoTarget);
+            return;
+        }
+        WdfWaitLockAcquire(stateLock, NULL);
+        if (IoTarget == ctx->GpioTarget && !ctx->HasGpioIf) {
+            ctx->GpioIf    = tmpGpioIf;
+            ctx->HasGpioIf = TRUE;
+            Rp1EthTryBringUpLocked(ctx);
+        } else {
+            unusedDeref    = tmpGpioIf.InterfaceHeader.InterfaceDereference;
+            unusedDerefCtx = tmpGpioIf.InterfaceHeader.Context;
+        }
+        WdfWaitLockRelease(stateLock);
+    }
+
+    if (unusedDeref != NULL) {
+        unusedDeref(unusedDerefCtx);
+    }
+}
+
+_Use_decl_annotations_
+static VOID
+Rp1EthEvtDepTargetRemoveComplete(WDFIOTARGET IoTarget)
+{
+    PRP1_ETH_ADAPTER_CTX ctx = Rp1EthGetDeviceCtx(WdfIoTargetGetDevice(IoTarget));
+    if (ctx != NULL) {
+        Rp1EthDropMatchingDep(ctx, IoTarget, NULL);
+    }
+    WdfIoTargetClose(IoTarget);
+}
+
 static NTSTATUS
 Rp1EthOpenBusInterfaceTarget(
     _In_ WDFDEVICE Device,
     _In_ PUNICODE_STRING SymbolicLinkName,
     _In_ const GUID *InterfaceGuid,
-    _Out_ WDFIOTARGET *OutTarget,
+    _Inout_ WDFIOTARGET *InOutTarget,
     _Out_writes_bytes_(InterfaceSize) PINTERFACE OutInterface,
     _In_ USHORT InterfaceSize
 )
 {
     NTSTATUS status;
-    WDFIOTARGET target = NULL;
+    WDFIOTARGET target = *InOutTarget;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
 
-    *OutTarget = NULL;
     RtlZeroMemory(OutInterface, InterfaceSize);
 
-    status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (target == NULL) {
+        status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, SymbolicLinkName, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
-    openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    openParams.ShareAccess               = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    openParams.EvtIoTargetQueryRemove    = Rp1EthEvtDepTargetQueryRemove;
+    openParams.EvtIoTargetRemoveCanceled = Rp1EthEvtDepTargetRemoveCanceled;
+    openParams.EvtIoTargetRemoveComplete = Rp1EthEvtDepTargetRemoveComplete;
 
     status = WdfIoTargetOpen(target, &openParams);
     if (!NT_SUCCESS(status)) {
-        WdfObjectDelete(target);
+        if (*InOutTarget == NULL) {
+            WdfObjectDelete(target);
+        }
         return status;
     }
 
     status = WdfIoTargetQueryForInterface(target, InterfaceGuid, OutInterface, InterfaceSize, 1, NULL);
     if (!NT_SUCCESS(status)) {
         WdfIoTargetClose(target);
-        WdfObjectDelete(target);
+        if (*InOutTarget == NULL) {
+            WdfObjectDelete(target);
+        }
         return status;
     }
 
-    *OutTarget = target;
+    *InOutTarget = target;
     return STATUS_SUCCESS;
 }
-
-static DRIVER_NOTIFICATION_CALLBACK_ROUTINE Rp1EthDepInterfaceNotification;
 
 _Use_decl_annotations_
 static NTSTATUS
@@ -3106,62 +3370,179 @@ Rp1EthDepInterfaceNotification(
     PINTERFACE_DEREFERENCE badDeref = NULL;
     PVOID badDerefCtx = NULL;
 
-    if (notif == NULL || ctx == NULL || !IsEqualGUID(&notif->Event, &GUID_DEVICE_INTERFACE_ARRIVAL)) {
+    if (notif == NULL || ctx == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    if (IsEqualGUID(&notif->Event, &GUID_DEVICE_INTERFACE_REMOVAL)) {
+        WDFIOTARGET tgtToClose = NULL;
+        Rp1EthDropMatchingDep(ctx, NULL, &notif->InterfaceClassGuid);
+        stateLock = ctx->StateLock;
+        WdfWaitLockAcquire(stateLock, NULL);
+        if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CORE)) {
+            tgtToClose = ctx->CoreTarget;
+        } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CLK)) {
+            tgtToClose = ctx->ClkTarget;
+        } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_GPIO)) {
+            tgtToClose = ctx->GpioTarget;
+        }
+        WdfWaitLockRelease(stateLock);
+        if (tgtToClose != NULL) {
+            WdfIoTargetClose(tgtToClose);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    if (!IsEqualGUID(&notif->Event, &GUID_DEVICE_INTERFACE_ARRIVAL)) {
         return STATUS_SUCCESS;
     }
 
     stateLock = ctx->StateLock;
-    WdfWaitLockAcquire(stateLock, NULL);
-    if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CORE) && !ctx->HasCoreIf) {
-        if (NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
+    if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CORE)) {
+        RP1_CORE_INTERFACE tmpCoreIf;
+        WDFIOTARGET existingTarget = NULL;
+        WDFIOTARGET localTarget = NULL;
+        BOOLEAN alreadyHas = FALSE;
+
+        WdfWaitLockAcquire(stateLock, NULL);
+        alreadyHas     = ctx->HasCoreIf;
+        existingTarget = ctx->CoreTarget;
+        WdfWaitLockRelease(stateLock);
+        if (alreadyHas) {
+            return STATUS_SUCCESS;
+        }
+
+        localTarget = existingTarget;
+        if (!NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
                 ctx->Device,
                 notif->SymbolicLinkName,
                 &GUID_RP1_CORE_BUS_INTERFACE,
-                &ctx->CoreTarget,
-                (PINTERFACE)&ctx->CoreIf,
-                sizeof(ctx->CoreIf)))) {
-            if (ctx->CoreIf.EnableInterrupt != NULL) {
-                ctx->HasCoreIf = TRUE;
-            } else {
-                badDeref    = ctx->CoreIf.InterfaceHeader.InterfaceDereference;
-                badDerefCtx = ctx->CoreIf.InterfaceHeader.Context;
-                RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
-                badTarget = ctx->CoreTarget;
-                ctx->CoreTarget = NULL;
-            }
+                &localTarget,
+                (PINTERFACE)&tmpCoreIf,
+                sizeof(tmpCoreIf)))) {
+            return STATUS_SUCCESS;
         }
-    } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CLK) && !ctx->HasClkIf) {
-        if (NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
+        if (tmpCoreIf.EnableInterrupt == NULL) {
+            badDeref    = tmpCoreIf.InterfaceHeader.InterfaceDereference;
+            badDerefCtx = tmpCoreIf.InterfaceHeader.Context;
+            if (existingTarget == NULL) {
+                badTarget = localTarget;
+            } else {
+                WdfIoTargetClose(localTarget);
+            }
+        } else {
+            WdfWaitLockAcquire(stateLock, NULL);
+            if (!ctx->HasCoreIf && (ctx->CoreTarget == NULL || ctx->CoreTarget == localTarget)) {
+                ctx->CoreTarget = localTarget;
+                ctx->CoreIf     = tmpCoreIf;
+                ctx->HasCoreIf  = TRUE;
+                Rp1EthTryBringUpLocked(ctx);
+            } else {
+                badDeref    = tmpCoreIf.InterfaceHeader.InterfaceDereference;
+                badDerefCtx = tmpCoreIf.InterfaceHeader.Context;
+                if (existingTarget == NULL && ctx->CoreTarget != localTarget) {
+                    badTarget = localTarget;
+                }
+            }
+            WdfWaitLockRelease(stateLock);
+        }
+    } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_CLK)) {
+        RP1_CLK_INTERFACE tmpClkIf;
+        WDFIOTARGET existingTarget = NULL;
+        WDFIOTARGET localTarget = NULL;
+        BOOLEAN alreadyHas = FALSE;
+
+        WdfWaitLockAcquire(stateLock, NULL);
+        alreadyHas     = ctx->HasClkIf;
+        existingTarget = ctx->ClkTarget;
+        WdfWaitLockRelease(stateLock);
+        if (alreadyHas) {
+            return STATUS_SUCCESS;
+        }
+
+        localTarget = existingTarget;
+        if (!NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
                 ctx->Device,
                 notif->SymbolicLinkName,
                 &GUID_RP1_CLK_BUS_INTERFACE,
-                &ctx->ClkTarget,
-                (PINTERFACE)&ctx->ClkIf,
-                sizeof(ctx->ClkIf)))) {
-            ctx->HasClkIf = TRUE;
+                &localTarget,
+                (PINTERFACE)&tmpClkIf,
+                sizeof(tmpClkIf)))) {
+            return STATUS_SUCCESS;
         }
-    } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_GPIO) && !ctx->HasGpioIf) {
-        if (NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
+        if (tmpClkIf.EnableClock == NULL) {
+            badDeref    = tmpClkIf.InterfaceHeader.InterfaceDereference;
+            badDerefCtx = tmpClkIf.InterfaceHeader.Context;
+            if (existingTarget == NULL) {
+                badTarget = localTarget;
+            } else {
+                WdfIoTargetClose(localTarget);
+            }
+        } else {
+            WdfWaitLockAcquire(stateLock, NULL);
+            if (!ctx->HasClkIf && (ctx->ClkTarget == NULL || ctx->ClkTarget == localTarget)) {
+                ctx->ClkTarget = localTarget;
+                ctx->ClkIf     = tmpClkIf;
+                ctx->HasClkIf  = TRUE;
+                Rp1EthTryBringUpLocked(ctx);
+            } else {
+                badDeref    = tmpClkIf.InterfaceHeader.InterfaceDereference;
+                badDerefCtx = tmpClkIf.InterfaceHeader.Context;
+                if (existingTarget == NULL && ctx->ClkTarget != localTarget) {
+                    badTarget = localTarget;
+                }
+            }
+            WdfWaitLockRelease(stateLock);
+        }
+    } else if (IsEqualGUID(&notif->InterfaceClassGuid, &GUID_DEVINTERFACE_RP1_GPIO)) {
+        RP1_GPIO_INTERFACE tmpGpioIf;
+        WDFIOTARGET existingTarget = NULL;
+        WDFIOTARGET localTarget = NULL;
+        BOOLEAN alreadyHas = FALSE;
+
+        WdfWaitLockAcquire(stateLock, NULL);
+        alreadyHas     = ctx->HasGpioIf;
+        existingTarget = ctx->GpioTarget;
+        WdfWaitLockRelease(stateLock);
+        if (alreadyHas) {
+            return STATUS_SUCCESS;
+        }
+
+        localTarget = existingTarget;
+        if (!NT_SUCCESS(Rp1EthOpenBusInterfaceTarget(
                 ctx->Device,
                 notif->SymbolicLinkName,
                 &GUID_RP1_GPIO_BUS_INTERFACE,
-                &ctx->GpioTarget,
-                (PINTERFACE)&ctx->GpioIf,
-                sizeof(ctx->GpioIf)))) {
-            if (ctx->GpioIf.ConfigurePin != NULL && ctx->GpioIf.SetLevel != NULL) {
-                ctx->HasGpioIf = TRUE;
+                &localTarget,
+                (PINTERFACE)&tmpGpioIf,
+                sizeof(tmpGpioIf)))) {
+            return STATUS_SUCCESS;
+        }
+        if (tmpGpioIf.ConfigurePin == NULL || tmpGpioIf.SetLevel == NULL) {
+            badDeref    = tmpGpioIf.InterfaceHeader.InterfaceDereference;
+            badDerefCtx = tmpGpioIf.InterfaceHeader.Context;
+            if (existingTarget == NULL) {
+                badTarget = localTarget;
             } else {
-                badDeref    = ctx->GpioIf.InterfaceHeader.InterfaceDereference;
-                badDerefCtx = ctx->GpioIf.InterfaceHeader.Context;
-                RtlZeroMemory(&ctx->GpioIf, sizeof(ctx->GpioIf));
-                badTarget = ctx->GpioTarget;
-                ctx->GpioTarget = NULL;
+                WdfIoTargetClose(localTarget);
             }
+        } else {
+            WdfWaitLockAcquire(stateLock, NULL);
+            if (!ctx->HasGpioIf && (ctx->GpioTarget == NULL || ctx->GpioTarget == localTarget)) {
+                ctx->GpioTarget = localTarget;
+                ctx->GpioIf     = tmpGpioIf;
+                ctx->HasGpioIf  = TRUE;
+                Rp1EthTryBringUpLocked(ctx);
+            } else {
+                badDeref    = tmpGpioIf.InterfaceHeader.InterfaceDereference;
+                badDerefCtx = tmpGpioIf.InterfaceHeader.Context;
+                if (existingTarget == NULL && ctx->GpioTarget != localTarget) {
+                    badTarget = localTarget;
+                }
+            }
+            WdfWaitLockRelease(stateLock);
         }
     }
-
-    Rp1EthTryBringUpLocked(ctx);
-    WdfWaitLockRelease(stateLock);
 
     if (badDeref != NULL) {
         badDeref(badDerefCtx);
@@ -3173,9 +3554,23 @@ Rp1EthDepInterfaceNotification(
     return STATUS_SUCCESS;
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static VOID
 Rp1EthCloseDependencies(_In_ PRP1_ETH_ADAPTER_CTX Ctx)
 {
+    WDFWAITLOCK stateLock = Ctx->StateLock;
+    PFN_RP1_ENABLE_INTERRUPT disableIrqFn = NULL;
+    PVOID disableIrqCtx = NULL;
+    PINTERFACE_DEREFERENCE coreDeref = NULL;
+    PVOID coreDerefCtx = NULL;
+    PINTERFACE_DEREFERENCE clkDeref = NULL;
+    PVOID clkDerefCtx = NULL;
+    PINTERFACE_DEREFERENCE gpioDeref = NULL;
+    PVOID gpioDerefCtx = NULL;
+    WDFIOTARGET coreTarget = NULL;
+    WDFIOTARGET clkTarget = NULL;
+    WDFIOTARGET gpioTarget = NULL;
+
     if (Ctx->CoreNotifyEntry != NULL) {
         (VOID)IoUnregisterPlugPlayNotificationEx(Ctx->CoreNotifyEntry);
         Ctx->CoreNotifyEntry = NULL;
@@ -3189,44 +3584,63 @@ Rp1EthCloseDependencies(_In_ PRP1_ETH_ADAPTER_CTX Ctx)
         Ctx->GpioNotifyEntry = NULL;
     }
 
-    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    WdfWaitLockAcquire(stateLock, NULL);
     if (Ctx->HasCoreIf) {
-        Ctx->CoreIf.EnableInterrupt(Ctx->CoreIf.InterfaceHeader.Context, RP1_ETH_LOCAL_IRQ_VEC, FALSE, FALSE);
-        if (Ctx->CoreIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->CoreIf.InterfaceHeader.InterfaceDereference(Ctx->CoreIf.InterfaceHeader.Context);
-        }
+        disableIrqFn  = Ctx->CoreIf.EnableInterrupt;
+        disableIrqCtx = Ctx->CoreIf.InterfaceHeader.Context;
+        coreDeref     = Ctx->CoreIf.InterfaceHeader.InterfaceDereference;
+        coreDerefCtx  = Ctx->CoreIf.InterfaceHeader.Context;
+        RtlZeroMemory(&Ctx->CoreIf, sizeof(Ctx->CoreIf));
         Ctx->HasCoreIf = FALSE;
     }
-    if (Ctx->CoreTarget != NULL) {
-        WdfIoTargetClose(Ctx->CoreTarget);
-        WdfObjectDelete(Ctx->CoreTarget);
-        Ctx->CoreTarget = NULL;
-    }
+    coreTarget      = Ctx->CoreTarget;
+    Ctx->CoreTarget = NULL;
 
     if (Ctx->HasClkIf) {
-        if (Ctx->ClkIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->ClkIf.InterfaceHeader.InterfaceDereference(Ctx->ClkIf.InterfaceHeader.Context);
-        }
+        clkDeref    = Ctx->ClkIf.InterfaceHeader.InterfaceDereference;
+        clkDerefCtx = Ctx->ClkIf.InterfaceHeader.Context;
+        RtlZeroMemory(&Ctx->ClkIf, sizeof(Ctx->ClkIf));
         Ctx->HasClkIf = FALSE;
     }
-    if (Ctx->ClkTarget != NULL) {
-        WdfIoTargetClose(Ctx->ClkTarget);
-        WdfObjectDelete(Ctx->ClkTarget);
-        Ctx->ClkTarget = NULL;
-    }
+    clkTarget      = Ctx->ClkTarget;
+    Ctx->ClkTarget = NULL;
 
     if (Ctx->HasGpioIf) {
-        if (Ctx->GpioIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->GpioIf.InterfaceHeader.InterfaceDereference(Ctx->GpioIf.InterfaceHeader.Context);
-        }
+        gpioDeref    = Ctx->GpioIf.InterfaceHeader.InterfaceDereference;
+        gpioDerefCtx = Ctx->GpioIf.InterfaceHeader.Context;
+        RtlZeroMemory(&Ctx->GpioIf, sizeof(Ctx->GpioIf));
         Ctx->HasGpioIf = FALSE;
     }
-    if (Ctx->GpioTarget != NULL) {
-        WdfIoTargetClose(Ctx->GpioTarget);
-        WdfObjectDelete(Ctx->GpioTarget);
-        Ctx->GpioTarget = NULL;
+    gpioTarget      = Ctx->GpioTarget;
+    Ctx->GpioTarget = NULL;
+    WdfWaitLockRelease(stateLock);
+
+    if (disableIrqFn != NULL) {
+        (VOID)disableIrqFn(disableIrqCtx, RP1_ETH_LOCAL_IRQ_VEC, FALSE, FALSE);
     }
-    WdfWaitLockRelease(Ctx->StateLock);
+    if (coreDeref != NULL) {
+        coreDeref(coreDerefCtx);
+    }
+    if (coreTarget != NULL) {
+        WdfIoTargetClose(coreTarget);
+        WdfObjectDelete(coreTarget);
+    }
+
+    if (clkDeref != NULL) {
+        clkDeref(clkDerefCtx);
+    }
+    if (clkTarget != NULL) {
+        WdfIoTargetClose(clkTarget);
+        WdfObjectDelete(clkTarget);
+    }
+
+    if (gpioDeref != NULL) {
+        gpioDeref(gpioDerefCtx);
+    }
+    if (gpioTarget != NULL) {
+        WdfIoTargetClose(gpioTarget);
+        WdfObjectDelete(gpioTarget);
+    }
 }
 
 static PVOID
@@ -3508,62 +3922,66 @@ Rp1EthEvtPrepareHardware(
     }
 
     /* Configure NetAdapterCx 2.1 capabilities, hardware offloads & start adapter */
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 1000000000ULL, 1000000000ULL);
-    NetAdapterSetLinkLayerCapabilities(ctx->Adapter, &linkCaps);
-    NetAdapterSetLinkLayerMtuSize(ctx->Adapter, ctx->MtuSize);
-    NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &permAddr);
-    NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &currAddr);
+    if (!ctx->AdapterCapsSet) {
+        NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 1000000000ULL, 1000000000ULL);
+        NetAdapterSetLinkLayerCapabilities(ctx->Adapter, &linkCaps);
+        NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &permAddr);
 
-    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&filterCaps, Rp1EthEvtSetReceiveFilter);
-    filterCaps.SupportedPacketFilters =
-        NetPacketFilterFlagDirected |
-        NetPacketFilterFlagMulticast |
-        NetPacketFilterFlagAllMulticast |
-        NetPacketFilterFlagBroadcast |
-        NetPacketFilterFlagPromiscuous;
-    filterCaps.MaximumMulticastAddresses = 64UL;
-    NetAdapterSetReceiveFilterCapabilities(ctx->Adapter, &filterCaps);
+        NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&filterCaps, Rp1EthEvtSetReceiveFilter);
+        filterCaps.SupportedPacketFilters =
+            NetPacketFilterFlagDirected |
+            NetPacketFilterFlagMulticast |
+            NetPacketFilterFlagAllMulticast |
+            NetPacketFilterFlagBroadcast |
+            NetPacketFilterFlagPromiscuous;
+        filterCaps.MaximumMulticastAddresses = 64UL;
+        NetAdapterSetReceiveFilterCapabilities(ctx->Adapter, &filterCaps);
 
-    NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1UL);
-    txCaps.FragmentRingNumberOfElementsHint = ctx->TxRingSize;
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, ctx->PktBufSize, 1UL);
-    rxCaps.FragmentRingNumberOfElementsHint = ctx->RxRingSize;
-    NetAdapterSetDataPathCapabilities(ctx->Adapter, &txCaps, &rxCaps);
+        NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1UL);
+        txCaps.FragmentRingNumberOfElementsHint = ctx->TxRingSize;
+        NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, ctx->PktBufSize, 1UL);
+        rxCaps.FragmentRingNumberOfElementsHint = ctx->RxRingSize;
+        NetAdapterSetDataPathCapabilities(ctx->Adapter, &txCaps, &rxCaps);
 
-    NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES_INIT(
-        &txCsumCaps,
-        NetAdapterOffloadLayer3FlagIPv4NoOptions |
-        NetAdapterOffloadLayer3FlagIPv4WithOptions |
-        NetAdapterOffloadLayer3FlagIPv6NoExtensions |
-        NetAdapterOffloadLayer3FlagIPv6WithExtensions,
-        Rp1EthEvtOffloadSetTxChecksum
-    );
-    txCsumCaps.Layer4Flags =
-        NetAdapterOffloadLayer4FlagTcpNoOptions |
-        NetAdapterOffloadLayer4FlagTcpWithOptions |
-        NetAdapterOffloadLayer4FlagUdp;
-    txCsumCaps.Layer3HeaderOffsetLimit = 127;
-    txCsumCaps.Layer4HeaderOffsetLimit = 255;
-    NetAdapterOffloadSetTxChecksumCapabilities(ctx->Adapter, &txCsumCaps);
-
-    NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES_INIT(&rxCsumCaps, Rp1EthEvtOffloadSetRxChecksum);
-    NetAdapterOffloadSetRxChecksumCapabilities(ctx->Adapter, &rxCsumCaps);
-
-    if (ctx->SupportsHwLso) {
-        NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
-            &gsoCaps,
+        NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES_INIT(
+            &txCsumCaps,
             NetAdapterOffloadLayer3FlagIPv4NoOptions |
             NetAdapterOffloadLayer3FlagIPv4WithOptions |
-            NetAdapterOffloadLayer3FlagIPv6NoExtensions,
-            NetAdapterOffloadLayer4FlagTcpNoOptions |
-            NetAdapterOffloadLayer4FlagTcpWithOptions,
-            RP1_ETH_MAX_GSO_SIZE,
-            2,
-            Rp1EthEvtOffloadSetGso
+            NetAdapterOffloadLayer3FlagIPv6NoExtensions |
+            NetAdapterOffloadLayer3FlagIPv6WithExtensions,
+            Rp1EthEvtOffloadSetTxChecksum
         );
-        gsoCaps.Layer4HeaderOffsetLimit = 255;
-        NetAdapterOffloadSetGsoCapabilities(ctx->Adapter, &gsoCaps);
+        txCsumCaps.Layer4Flags =
+            NetAdapterOffloadLayer4FlagTcpNoOptions |
+            NetAdapterOffloadLayer4FlagTcpWithOptions |
+            NetAdapterOffloadLayer4FlagUdp;
+        txCsumCaps.Layer3HeaderOffsetLimit = 127;
+        txCsumCaps.Layer4HeaderOffsetLimit = 255;
+        NetAdapterOffloadSetTxChecksumCapabilities(ctx->Adapter, &txCsumCaps);
+
+        NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES_INIT(&rxCsumCaps, Rp1EthEvtOffloadSetRxChecksum);
+        NetAdapterOffloadSetRxChecksumCapabilities(ctx->Adapter, &rxCsumCaps);
+
+        if (ctx->SupportsHwLso) {
+            NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
+                &gsoCaps,
+                NetAdapterOffloadLayer3FlagIPv4NoOptions |
+                NetAdapterOffloadLayer3FlagIPv4WithOptions |
+                NetAdapterOffloadLayer3FlagIPv6NoExtensions,
+                NetAdapterOffloadLayer4FlagTcpNoOptions |
+                NetAdapterOffloadLayer4FlagTcpWithOptions,
+                RP1_ETH_MAX_GSO_SIZE,
+                2,
+                Rp1EthEvtOffloadSetGso
+            );
+            gsoCaps.Layer4HeaderOffsetLimit = 255;
+            NetAdapterOffloadSetGsoCapabilities(ctx->Adapter, &gsoCaps);
+        }
+        ctx->AdapterCapsSet = TRUE;
     }
+
+    NetAdapterSetLinkLayerMtuSize(ctx->Adapter, ctx->MtuSize);
+    NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &currAddr);
 
     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&initLink);
     NetAdapterSetLinkState(ctx->Adapter, &initLink);

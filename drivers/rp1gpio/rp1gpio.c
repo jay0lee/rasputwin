@@ -95,6 +95,7 @@ typedef struct _RP1_GPIO_CONTEXT {
     PVOID              PadsVirt;
     SIZE_T             PadsLen;
     KSPIN_LOCK         HwLock;
+    KSPIN_LOCK         CoreIfLock;
     WDFIOTARGET        CoreTarget;
     RP1_CORE_INTERFACE CoreIf;
     BOOLEAN            HasCoreIf;
@@ -757,12 +758,22 @@ static EVT_WDF_IO_TARGET_REMOVE_COMPLETE Rp1GpioEvtCoreTargetRemoveComplete;
 static VOID
 Rp1GpioDropCoreIf(_In_ PRP1_GPIO_CONTEXT Ctx)
 {
+    RP1_CORE_INTERFACE oldIf;
+    BOOLEAN hadIf = FALSE;
+    KIRQL oldIrql;
+
+    RtlZeroMemory(&oldIf, sizeof(oldIf));
+    KeAcquireSpinLock(&Ctx->CoreIfLock, &oldIrql);
     if (Ctx->HasCoreIf) {
-        if (Ctx->CoreIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->CoreIf.InterfaceHeader.InterfaceDereference(Ctx->CoreIf.InterfaceHeader.Context);
-        }
+        oldIf = Ctx->CoreIf;
         RtlZeroMemory(&Ctx->CoreIf, sizeof(Ctx->CoreIf));
         Ctx->HasCoreIf = FALSE;
+        hadIf = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->CoreIfLock, oldIrql);
+
+    if (hadIf && oldIf.InterfaceHeader.InterfaceDereference != NULL) {
+        oldIf.InterfaceHeader.InterfaceDereference(oldIf.InterfaceHeader.Context);
     }
 }
 
@@ -784,20 +795,36 @@ Rp1GpioEvtCoreTargetRemoveCanceled(WDFIOTARGET IoTarget)
 {
     PRP1_GPIO_CONTEXT ctx = Rp1GpioGetFdoExt(WdfIoTargetGetDevice(IoTarget))->ActiveCtx;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CORE_INTERFACE tmpIf;
+    KIRQL oldIrql;
 
     if (ctx == NULL) {
         return;
     }
     WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
     if (NT_SUCCESS(WdfIoTargetOpen(IoTarget, &openParams))) {
-        RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         if (NT_SUCCESS(WdfIoTargetQueryForInterface(
                 IoTarget, &GUID_RP1_CORE_BUS_INTERFACE,
-                (PINTERFACE)&ctx->CoreIf, sizeof(ctx->CoreIf), 1, NULL)) &&
-            ctx->CoreIf.EnableInterrupt != NULL) {
-            ctx->HasCoreIf = TRUE;
-            ctx->CoreIf.EnableInterrupt(ctx->CoreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
+                (PINTERFACE)&tmpIf, sizeof(tmpIf), 1, NULL)) &&
+            tmpIf.EnableInterrupt != NULL) {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->CoreIfLock, &oldIrql);
+            if (!ctx->HasCoreIf) {
+                ctx->CoreIf    = tmpIf;
+                ctx->HasCoreIf = TRUE;
+                installed      = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->CoreIfLock, oldIrql);
+            if (installed) {
+                tmpIf.EnableInterrupt(tmpIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
         } else {
+            if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(IoTarget);
         }
     }
@@ -824,6 +851,9 @@ Rp1GpioCoreInterfaceNotification(
     PDEVICE_INTERFACE_CHANGE_NOTIFICATION notif = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
     PRP1_GPIO_CONTEXT ctx = (PRP1_GPIO_CONTEXT)Context;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CORE_INTERFACE tmpIf;
+    KIRQL oldIrql;
+    BOOLEAN alreadyHas;
     NTSTATUS status;
 
     if (notif == NULL || ctx == NULL || ctx->Device == NULL) {
@@ -840,7 +870,11 @@ Rp1GpioCoreInterfaceNotification(
         return STATUS_SUCCESS;
     }
 
-    if (!ctx->HasCoreIf) {
+    KeAcquireSpinLock(&ctx->CoreIfLock, &oldIrql);
+    alreadyHas = ctx->HasCoreIf;
+    KeReleaseSpinLock(&ctx->CoreIfLock, oldIrql);
+
+    if (!alreadyHas) {
         if (ctx->CoreTarget == NULL) {
             status = WdfIoTargetCreate(ctx->Device, WDF_NO_OBJECT_ATTRIBUTES, &ctx->CoreTarget);
             if (!NT_SUCCESS(status)) {
@@ -860,21 +894,38 @@ Rp1GpioCoreInterfaceNotification(
             return STATUS_SUCCESS;
         }
 
-        RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         status = WdfIoTargetQueryForInterface(
             ctx->CoreTarget,
             &GUID_RP1_CORE_BUS_INTERFACE,
-            (PINTERFACE)&ctx->CoreIf,
-            sizeof(ctx->CoreIf),
+            (PINTERFACE)&tmpIf,
+            sizeof(tmpIf),
             1,
             NULL
         );
-        if (!NT_SUCCESS(status) || ctx->CoreIf.EnableInterrupt == NULL) {
+        if (!NT_SUCCESS(status) || tmpIf.EnableInterrupt == NULL) {
+            if (NT_SUCCESS(status) && tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(ctx->CoreTarget);
             return STATUS_SUCCESS;
         }
-        ctx->HasCoreIf = TRUE;
-        ctx->CoreIf.EnableInterrupt(ctx->CoreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
+
+        {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->CoreIfLock, &oldIrql);
+            if (!ctx->HasCoreIf) {
+                ctx->CoreIf    = tmpIf;
+                ctx->HasCoreIf = TRUE;
+                installed      = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->CoreIfLock, oldIrql);
+            if (installed) {
+                tmpIf.EnableInterrupt(tmpIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -882,8 +933,17 @@ Rp1GpioCoreInterfaceNotification(
 static VOID
 Rp1ConnectCoreAndEnableIrqs(_In_ PRP1_GPIO_CONTEXT Ctx)
 {
-    if (Ctx->HasCoreIf) {
-        Ctx->CoreIf.EnableInterrupt(Ctx->CoreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
+    RP1_CORE_INTERFACE coreIf;
+    BOOLEAN hasIf;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Ctx->CoreIfLock, &oldIrql);
+    hasIf  = Ctx->HasCoreIf;
+    coreIf = Ctx->CoreIf;
+    KeReleaseSpinLock(&Ctx->CoreIfLock, oldIrql);
+
+    if (hasIf && coreIf.EnableInterrupt != NULL) {
+        coreIf.EnableInterrupt(coreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, TRUE, FALSE);
         return;
     }
 
@@ -939,6 +999,7 @@ Rp1GpioPrepareController(
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = Device;
     KeInitializeSpinLock(&ctx->HwLock);
+    KeInitializeSpinLock(&ctx->CoreIfLock);
 
     ULONG memIdx = 0;
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
@@ -1018,12 +1079,29 @@ Rp1GpioReleaseController(
         ctx->ControlDevice = NULL;
     }
 
-    if (ctx->HasCoreIf) {
-        ctx->CoreIf.EnableInterrupt(ctx->CoreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, FALSE, FALSE);
-        if (ctx->CoreIf.InterfaceHeader.InterfaceDereference != NULL) {
-            ctx->CoreIf.InterfaceHeader.InterfaceDereference(ctx->CoreIf.InterfaceHeader.Context);
+    {
+        RP1_CORE_INTERFACE oldCoreIf;
+        BOOLEAN hadCoreIf = FALSE;
+        KIRQL oldIrql;
+
+        RtlZeroMemory(&oldCoreIf, sizeof(oldCoreIf));
+        KeAcquireSpinLock(&ctx->CoreIfLock, &oldIrql);
+        if (ctx->HasCoreIf) {
+            oldCoreIf      = ctx->CoreIf;
+            RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
+            ctx->HasCoreIf = FALSE;
+            hadCoreIf      = TRUE;
         }
-        ctx->HasCoreIf = FALSE;
+        KeReleaseSpinLock(&ctx->CoreIfLock, oldIrql);
+
+        if (hadCoreIf) {
+            if (oldCoreIf.EnableInterrupt != NULL) {
+                oldCoreIf.EnableInterrupt(oldCoreIf.InterfaceHeader.Context, RP1_VEC_IO_BANK0, FALSE, FALSE);
+            }
+            if (oldCoreIf.InterfaceHeader.InterfaceDereference != NULL) {
+                oldCoreIf.InterfaceHeader.InterfaceDereference(oldCoreIf.InterfaceHeader.Context);
+            }
+        }
     }
 
     if (ctx->CoreTarget != NULL) {

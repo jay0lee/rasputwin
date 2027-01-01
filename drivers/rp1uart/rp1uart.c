@@ -102,6 +102,7 @@ typedef struct _RP1_UART_CONTEXT {
     ULONG               Rp1Vector;
     ULONG               UartClkHz;
 
+    KSPIN_LOCK          DepLock;
     WDFIOTARGET         CoreTarget;
     RP1_CORE_INTERFACE  CoreIf;
     BOOLEAN             HasCoreIf;
@@ -362,8 +363,20 @@ Rp1UartProgramHardwareLocked(_In_ PRP1_UART_CONTEXT Ctx)
 static VOID
 Rp1UartEnableCoreIrq(_In_ PRP1_UART_CONTEXT Ctx, _In_ BOOLEAN Enable)
 {
-    if (Ctx->HasCoreIf && Ctx->CoreIf.EnableInterrupt != NULL && Ctx->Rp1Vector != RP1_INVALID_VECTOR) {
-        (VOID)Ctx->CoreIf.EnableInterrupt(Ctx->CoreIf.InterfaceHeader.Context, Ctx->Rp1Vector, Enable, FALSE);
+    RP1_CORE_INTERFACE coreIf;
+    BOOLEAN hasIf;
+    KIRQL oldIrql;
+
+    if (Ctx->Rp1Vector == RP1_INVALID_VECTOR) {
+        return;
+    }
+    KeAcquireSpinLock(&Ctx->DepLock, &oldIrql);
+    hasIf  = Ctx->HasCoreIf;
+    coreIf = Ctx->CoreIf;
+    KeReleaseSpinLock(&Ctx->DepLock, oldIrql);
+
+    if (hasIf && coreIf.EnableInterrupt != NULL) {
+        (VOID)coreIf.EnableInterrupt(coreIf.InterfaceHeader.Context, Ctx->Rp1Vector, Enable, FALSE);
     }
 }
 
@@ -701,24 +714,44 @@ Rp1UartReleaseAllPins(_In_ PRP1_UART_CONTEXT Ctx)
 static VOID
 Rp1UartDropCoreIf(_In_ PRP1_UART_CONTEXT Ctx)
 {
+    RP1_CORE_INTERFACE oldIf;
+    BOOLEAN hadIf = FALSE;
+    KIRQL oldIrql;
+
+    RtlZeroMemory(&oldIf, sizeof(oldIf));
+    KeAcquireSpinLock(&Ctx->DepLock, &oldIrql);
     if (Ctx->HasCoreIf) {
-        if (Ctx->CoreIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->CoreIf.InterfaceHeader.InterfaceDereference(Ctx->CoreIf.InterfaceHeader.Context);
-        }
+        oldIf = Ctx->CoreIf;
         RtlZeroMemory(&Ctx->CoreIf, sizeof(Ctx->CoreIf));
         Ctx->HasCoreIf = FALSE;
+        hadIf = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->DepLock, oldIrql);
+
+    if (hadIf && oldIf.InterfaceHeader.InterfaceDereference != NULL) {
+        oldIf.InterfaceHeader.InterfaceDereference(oldIf.InterfaceHeader.Context);
     }
 }
 
 static VOID
 Rp1UartDropClkIf(_In_ PRP1_UART_CONTEXT Ctx)
 {
+    RP1_CLK_INTERFACE oldIf;
+    BOOLEAN hadIf = FALSE;
+    KIRQL oldIrql;
+
+    RtlZeroMemory(&oldIf, sizeof(oldIf));
+    KeAcquireSpinLock(&Ctx->DepLock, &oldIrql);
     if (Ctx->HasClkIf) {
-        if (Ctx->ClkIf.InterfaceHeader.InterfaceDereference != NULL) {
-            Ctx->ClkIf.InterfaceHeader.InterfaceDereference(Ctx->ClkIf.InterfaceHeader.Context);
-        }
+        oldIf = Ctx->ClkIf;
         RtlZeroMemory(&Ctx->ClkIf, sizeof(Ctx->ClkIf));
         Ctx->HasClkIf = FALSE;
+        hadIf = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->DepLock, oldIrql);
+
+    if (hadIf && oldIf.InterfaceHeader.InterfaceDereference != NULL) {
+        oldIf.InterfaceHeader.InterfaceDereference(oldIf.InterfaceHeader.Context);
     }
 }
 
@@ -738,17 +771,33 @@ Rp1UartEvtCoreTargetRemoveCanceled(WDFIOTARGET IoTarget)
 {
     PRP1_UART_CONTEXT ctx = Rp1UartGetContext(WdfIoTargetGetDevice(IoTarget));
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CORE_INTERFACE tmpIf;
+    KIRQL oldIrql;
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
     if (NT_SUCCESS(WdfIoTargetOpen(IoTarget, &openParams))) {
-        RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         if (NT_SUCCESS(WdfIoTargetQueryForInterface(
                 IoTarget, &GUID_RP1_CORE_BUS_INTERFACE,
-                (PINTERFACE)&ctx->CoreIf, sizeof(ctx->CoreIf), 1, NULL)) &&
-            ctx->CoreIf.EnableInterrupt != NULL) {
-            ctx->HasCoreIf = TRUE;
-            Rp1UartEnableCoreIrq(ctx, TRUE);
+                (PINTERFACE)&tmpIf, sizeof(tmpIf), 1, NULL)) &&
+            tmpIf.EnableInterrupt != NULL) {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+            if (!ctx->HasCoreIf) {
+                ctx->CoreIf    = tmpIf;
+                ctx->HasCoreIf = TRUE;
+                installed      = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+            if (installed) {
+                Rp1UartEnableCoreIrq(ctx, TRUE);
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
         } else {
+            if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(IoTarget);
         }
     }
@@ -779,16 +828,41 @@ Rp1UartEvtClkTargetRemoveCanceled(WDFIOTARGET IoTarget)
 {
     PRP1_UART_CONTEXT ctx = Rp1UartGetContext(WdfIoTargetGetDevice(IoTarget));
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CLK_INTERFACE tmpIf;
+    KIRQL oldIrql;
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
     if (NT_SUCCESS(WdfIoTargetOpen(IoTarget, &openParams))) {
-        RtlZeroMemory(&ctx->ClkIf, sizeof(ctx->ClkIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         if (NT_SUCCESS(WdfIoTargetQueryForInterface(
                 IoTarget, &GUID_RP1_CLK_BUS_INTERFACE,
-                (PINTERFACE)&ctx->ClkIf, sizeof(ctx->ClkIf), 1, NULL)) &&
-            ctx->ClkIf.GetClockRate != NULL) {
-            ctx->HasClkIf = TRUE;
+                (PINTERFACE)&tmpIf, sizeof(tmpIf), 1, NULL)) &&
+            tmpIf.GetClockRate != NULL) {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+            if (!ctx->HasClkIf) {
+                ctx->ClkIf    = tmpIf;
+                ctx->HasClkIf = TRUE;
+                installed     = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+            if (installed) {
+                if (tmpIf.EnableClock != NULL) {
+                    (VOID)tmpIf.EnableClock(tmpIf.InterfaceHeader.Context, RP1_CLK_ID_UART, TRUE);
+                }
+                ULONG rate = tmpIf.GetClockRate(tmpIf.InterfaceHeader.Context, RP1_CLK_ID_UART);
+                if (rate > 0UL) {
+                    WdfInterruptAcquireLock(ctx->Interrupt);
+                    ctx->UartClkHz = rate;
+                    WdfInterruptReleaseLock(ctx->Interrupt);
+                }
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
         } else {
+            if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(IoTarget);
         }
     }
@@ -813,6 +887,9 @@ Rp1UartCoreNotification(
     PDEVICE_INTERFACE_CHANGE_NOTIFICATION notif = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
     PRP1_UART_CONTEXT ctx = (PRP1_UART_CONTEXT)Context;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CORE_INTERFACE tmpIf;
+    KIRQL oldIrql;
+    BOOLEAN alreadyHas;
     NTSTATUS status;
 
     if (notif == NULL || ctx == NULL || ctx->Device == NULL) {
@@ -829,7 +906,11 @@ Rp1UartCoreNotification(
         return STATUS_SUCCESS;
     }
 
-    if (!ctx->HasCoreIf) {
+    KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+    alreadyHas = ctx->HasCoreIf;
+    KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+
+    if (!alreadyHas) {
         if (ctx->CoreTarget == NULL) {
             status = WdfIoTargetCreate(ctx->Device, WDF_NO_OBJECT_ATTRIBUTES, &ctx->CoreTarget);
             if (!NT_SUCCESS(status)) {
@@ -845,15 +926,31 @@ Rp1UartCoreNotification(
         if (!NT_SUCCESS(WdfIoTargetOpen(ctx->CoreTarget, &openParams))) {
             return STATUS_SUCCESS;
         }
-        RtlZeroMemory(&ctx->CoreIf, sizeof(ctx->CoreIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         status = WdfIoTargetQueryForInterface(
-            ctx->CoreTarget, &GUID_RP1_CORE_BUS_INTERFACE, (PINTERFACE)&ctx->CoreIf, sizeof(ctx->CoreIf), 1, NULL);
-        if (!NT_SUCCESS(status) || ctx->CoreIf.EnableInterrupt == NULL) {
+            ctx->CoreTarget, &GUID_RP1_CORE_BUS_INTERFACE, (PINTERFACE)&tmpIf, sizeof(tmpIf), 1, NULL);
+        if (!NT_SUCCESS(status) || tmpIf.EnableInterrupt == NULL) {
+            if (NT_SUCCESS(status) && tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(ctx->CoreTarget);
             return STATUS_SUCCESS;
         }
-        ctx->HasCoreIf = TRUE;
-        Rp1UartEnableCoreIrq(ctx, TRUE);
+        {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+            if (!ctx->HasCoreIf) {
+                ctx->CoreIf    = tmpIf;
+                ctx->HasCoreIf = TRUE;
+                installed      = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+            if (installed) {
+                Rp1UartEnableCoreIrq(ctx, TRUE);
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -868,6 +965,9 @@ Rp1UartClkNotification(
     PDEVICE_INTERFACE_CHANGE_NOTIFICATION notif = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
     PRP1_UART_CONTEXT ctx = (PRP1_UART_CONTEXT)Context;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CLK_INTERFACE tmpIf;
+    KIRQL oldIrql;
+    BOOLEAN alreadyHas;
     NTSTATUS status;
 
     if (notif == NULL || ctx == NULL || ctx->Device == NULL) {
@@ -884,7 +984,11 @@ Rp1UartClkNotification(
         return STATUS_SUCCESS;
     }
 
-    if (!ctx->HasClkIf) {
+    KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+    alreadyHas = ctx->HasClkIf;
+    KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+
+    if (!alreadyHas) {
         if (ctx->ClkTarget == NULL) {
             status = WdfIoTargetCreate(ctx->Device, WDF_NO_OBJECT_ATTRIBUTES, &ctx->ClkTarget);
             if (!NT_SUCCESS(status)) {
@@ -900,23 +1004,38 @@ Rp1UartClkNotification(
         if (!NT_SUCCESS(WdfIoTargetOpen(ctx->ClkTarget, &openParams))) {
             return STATUS_SUCCESS;
         }
-        RtlZeroMemory(&ctx->ClkIf, sizeof(ctx->ClkIf));
+        RtlZeroMemory(&tmpIf, sizeof(tmpIf));
         status = WdfIoTargetQueryForInterface(
-            ctx->ClkTarget, &GUID_RP1_CLK_BUS_INTERFACE, (PINTERFACE)&ctx->ClkIf, sizeof(ctx->ClkIf), 1, NULL);
-        if (!NT_SUCCESS(status) || ctx->ClkIf.GetClockRate == NULL) {
+            ctx->ClkTarget, &GUID_RP1_CLK_BUS_INTERFACE, (PINTERFACE)&tmpIf, sizeof(tmpIf), 1, NULL);
+        if (!NT_SUCCESS(status) || tmpIf.GetClockRate == NULL) {
+            if (NT_SUCCESS(status) && tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
             WdfIoTargetClose(ctx->ClkTarget);
             return STATUS_SUCCESS;
         }
-        ctx->HasClkIf = TRUE;
-
-        if (ctx->ClkIf.EnableClock != NULL) {
-            (VOID)ctx->ClkIf.EnableClock(ctx->ClkIf.InterfaceHeader.Context, RP1_CLK_ID_UART, TRUE);
-        }
-        ULONG rate = ctx->ClkIf.GetClockRate(ctx->ClkIf.InterfaceHeader.Context, RP1_CLK_ID_UART);
-        if (rate > 0UL) {
-            WdfInterruptAcquireLock(ctx->Interrupt);
-            ctx->UartClkHz = rate;
-            WdfInterruptReleaseLock(ctx->Interrupt);
+        {
+            BOOLEAN installed = FALSE;
+            KeAcquireSpinLock(&ctx->DepLock, &oldIrql);
+            if (!ctx->HasClkIf) {
+                ctx->ClkIf    = tmpIf;
+                ctx->HasClkIf = TRUE;
+                installed     = TRUE;
+            }
+            KeReleaseSpinLock(&ctx->DepLock, oldIrql);
+            if (installed) {
+                if (tmpIf.EnableClock != NULL) {
+                    (VOID)tmpIf.EnableClock(tmpIf.InterfaceHeader.Context, RP1_CLK_ID_UART, TRUE);
+                }
+                ULONG rate = tmpIf.GetClockRate(tmpIf.InterfaceHeader.Context, RP1_CLK_ID_UART);
+                if (rate > 0UL) {
+                    WdfInterruptAcquireLock(ctx->Interrupt);
+                    ctx->UartClkHz = rate;
+                    WdfInterruptReleaseLock(ctx->Interrupt);
+                }
+            } else if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+                tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -2188,24 +2307,14 @@ Rp1UartEvtReleaseHardware(
         (VOID)IoUnregisterPlugPlayNotificationEx(ctx->ClkNotifyEntry);
         ctx->ClkNotifyEntry = NULL;
     }
-    if (ctx->HasCoreIf) {
-        Rp1UartEnableCoreIrq(ctx, FALSE);
-        if (ctx->CoreIf.InterfaceHeader.InterfaceDereference != NULL) {
-            ctx->CoreIf.InterfaceHeader.InterfaceDereference(ctx->CoreIf.InterfaceHeader.Context);
-        }
-        ctx->HasCoreIf = FALSE;
-    }
+    Rp1UartEnableCoreIrq(ctx, FALSE);
+    Rp1UartDropCoreIf(ctx);
     if (ctx->CoreTarget != NULL) {
         WdfIoTargetClose(ctx->CoreTarget);
         WdfObjectDelete(ctx->CoreTarget);
         ctx->CoreTarget = NULL;
     }
-    if (ctx->HasClkIf) {
-        if (ctx->ClkIf.InterfaceHeader.InterfaceDereference != NULL) {
-            ctx->ClkIf.InterfaceHeader.InterfaceDereference(ctx->ClkIf.InterfaceHeader.Context);
-        }
-        ctx->HasClkIf = FALSE;
-    }
+    Rp1UartDropClkIf(ctx);
     if (ctx->ClkTarget != NULL) {
         WdfIoTargetClose(ctx->ClkTarget);
         WdfObjectDelete(ctx->ClkTarget);
@@ -2325,6 +2434,7 @@ Rp1UartEvtDeviceAdd(
     ctx->LineControl.Parity     = NO_PARITY;
     ctx->SpecialChars.XonChar   = 0x11;
     ctx->SpecialChars.XoffChar  = 0x13;
+    KeInitializeSpinLock(&ctx->DepLock);
     KeInitializeSpinLock(&ctx->PinMuxLock);
 
     Rp1UartSetupComPortIdentity(device, ctx);

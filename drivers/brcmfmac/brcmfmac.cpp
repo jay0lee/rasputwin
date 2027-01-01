@@ -495,6 +495,7 @@ typedef struct _BRCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN         RadioUp;
     BOOLEAN         Associated;
     BOOLEAN         PortCreated;
+    BOOLEAN         WifiCapsRegistered;
     UINT16          PortId;
     CHAR            FwVersion[128];
 
@@ -1052,13 +1053,17 @@ static NTSTATUS BrcmBcdcCmd(
     }
     WdfSpinLockRelease(Ctx->CdcRespLock);
 
-    if (waitSt == STATUS_TIMEOUT && !respCompleted) {
-        Ctx->BcdcTimeoutCount++;
-        Ctx->ConsecutiveBcdcTimeouts++;
+    if (!respCompleted) {
+        BOOLEAN stopping = (InterlockedCompareExchange(&Ctx->StopThread, 0, 0) != 0);
+        UNREFERENCED_PARAMETER(waitSt);
+        if (!stopping) {
+            Ctx->BcdcTimeoutCount++;
+            Ctx->ConsecutiveBcdcTimeouts++;
+        }
         Ctx->LastBcdcFailCmd = Cmd;
-        Ctx->LastBcdcFailStatus = (ULONG)STATUS_IO_TIMEOUT;
+        Ctx->LastBcdcFailStatus = (ULONG)(stopping ? STATUS_DEVICE_NOT_READY : STATUS_IO_TIMEOUT);
         WdfWaitLockRelease(Ctx->CmdLock);
-        return STATUS_IO_TIMEOUT;
+        return stopping ? STATUS_DEVICE_NOT_READY : STATUS_IO_TIMEOUT;
     }
 
     Ctx->ConsecutiveBcdcTimeouts = 0;
@@ -6905,6 +6910,7 @@ static VOID BrcmTeardownFn2Hardware(_In_ PBRCM_WIFI_DEVICE_CONTEXT ctx, _In_ BOO
     }
 
     InterlockedExchange(&ctx->StopThread, 1);
+    KeSetEvent(&ctx->CdcCompleteEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&ctx->SdioWakeEvent, IO_NO_INCREMENT, FALSE);
     if (ctx->SdioThreadObj != NULL) {
         KeWaitForSingleObject(ctx->SdioThreadObj, Executive, KernelMode, FALSE, NULL);
@@ -7263,9 +7269,12 @@ NTSTATUS BrcmEvtDevicePrepareHardware(
         return status;
     }
 
-    status = BrcmRegisterWifiCapabilities(ctx);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!ctx->WifiCapsRegistered) {
+        status = BrcmRegisterWifiCapabilities(ctx);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        ctx->WifiCapsRegistered = TRUE;
     }
 
     if (ctx->ControlDevice == NULL) {

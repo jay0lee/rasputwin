@@ -219,6 +219,37 @@ Rp1CoreResetControl(
     return STATUS_IO_TIMEOUT;
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID
+Rp1CoreUnmapWindows(_Inout_ PRP1_CORE_CONTEXT Ctx)
+{
+    PVOID savedVirt[RP1_CORE_NUM_WINDOWS] = { NULL, NULL, NULL };
+    BOOLEAN anyMapped = FALSE;
+
+    for (ULONG i = 0; i < RP1_CORE_NUM_WINDOWS; i++) {
+        savedVirt[i] = InterlockedExchangePointer(&Ctx->Win[i].Virt, NULL);
+        if (savedVirt[i] != NULL) {
+            anyMapped = TRUE;
+        }
+    }
+
+    if (anyMapped) {
+        /*
+         * KeFlushQueuedDpcs queues and drains a barrier DPC across every active CPU;
+         * since DIRQL > DISPATCH_LEVEL, any concurrent DIRQL ISR or DPC that observed
+         * a non-NULL Win[i].Virt via ReadPointerAcquire is guaranteed to have exited
+         * before MmUnmapIoSpace unmaps the BAR windows.
+         */
+        __dsb(_ARM64_BARRIER_SY);
+        KeFlushQueuedDpcs();
+        for (ULONG i = 0; i < RP1_CORE_NUM_WINDOWS; i++) {
+            if (savedVirt[i] != NULL) {
+                MmUnmapIoSpace(savedVirt[i], Ctx->Win[i].Length);
+            }
+        }
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Rp1CoreEvtDevicePrepareHardware(
@@ -241,6 +272,7 @@ Rp1CoreEvtDevicePrepareHardware(
             ctx->Win[winIdx].Virt   = MmMapIoSpaceEx(
                 desc->u.Memory.Start, desc->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
             if (ctx->Win[winIdx].Virt == NULL) {
+                Rp1CoreUnmapWindows(ctx);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             winIdx++;
@@ -248,6 +280,7 @@ Rp1CoreEvtDevicePrepareHardware(
     }
 
     if (winIdx < 3UL || ctx->Win[0].Length < 0x08UL || ctx->Win[2].Length < 0x1000UL) {
+        Rp1CoreUnmapWindows(ctx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -258,6 +291,7 @@ Rp1CoreEvtDevicePrepareHardware(
         KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
             "RasPutWin rp1core: Unexpected RP1 ChipId=0x%08x (expected 0x%08x)\n",
             ctx->ChipId, RP1_C0_CHIP_ID));
+        Rp1CoreUnmapWindows(ctx);
         return STATUS_DEVICE_DATA_ERROR;
     }
 
@@ -276,15 +310,7 @@ Rp1CoreEvtDeviceReleaseHardware(
 )
 {
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    PRP1_CORE_CONTEXT ctx = Rp1CoreGetContext(Device);
-
-    for (ULONG i = 0; i < RP1_CORE_NUM_WINDOWS; i++) {
-        PVOID virt = InterlockedExchangePointer(&ctx->Win[i].Virt, NULL);
-        if (virt != NULL) {
-            __dsb(_ARM64_BARRIER_SY);
-            MmUnmapIoSpace(virt, ctx->Win[i].Length);
-        }
-    }
+    Rp1CoreUnmapWindows(Rp1CoreGetContext(Device));
     return STATUS_SUCCESS;
 }
 

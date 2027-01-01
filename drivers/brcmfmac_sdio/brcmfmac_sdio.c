@@ -213,6 +213,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BRCM_SDIO_CONTEXT, BrcmSdioGetContext)
 
 static WDFSPINLOCK        g_Fn1CtlLock   = NULL;
 static WDFDEVICE          g_Fn1CtlDevice = NULL;
+static WDFQUEUE           g_Fn1CtlQueue  = NULL;
 static PBRCM_SDIO_CONTEXT g_ActiveFn1Ctx = NULL;
 static WCHAR              g_DriverPkgDir[260] = { 0 };
 
@@ -1794,6 +1795,7 @@ BrcmEnsureFn1CtlDevice(
     WDF_IO_QUEUE_CONFIG qCfg;
     UNICODE_STRING devName, symName;
     WDFDEVICE ctlDev = NULL;
+    WDFQUEUE ctlQueue = NULL;
     NTSTATUS status;
 
     WdfSpinLockAcquire(g_Fn1CtlLock);
@@ -1833,7 +1835,7 @@ BrcmEnsureFn1CtlDevice(
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.EvtIoDeviceControl = BrcmSdioCtlEvtIoDeviceControl;
-    status = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    status = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctlQueue);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(ctlDev);
         return;
@@ -1844,6 +1846,7 @@ BrcmEnsureFn1CtlDevice(
     WdfSpinLockAcquire(g_Fn1CtlLock);
     if (g_Fn1CtlDevice == NULL) {
         g_Fn1CtlDevice = ctlDev;
+        g_Fn1CtlQueue  = ctlQueue;
         ctlDev = NULL;
     }
     WdfSpinLockRelease(g_Fn1CtlLock);
@@ -1926,11 +1929,32 @@ BrcmSdioEvtDriverUnload(
     _In_ WDFDRIVER Driver
     )
 {
+    WDFSPINLOCK ctlLock     = g_Fn1CtlLock;
+    WDFDEVICE   ctlToDelete = NULL;
+    WDFQUEUE    qToPurge    = NULL;
+
     UNREFERENCED_PARAMETER(Driver);
 
-    if (g_Fn1CtlDevice != NULL) {
-        WdfObjectDelete(g_Fn1CtlDevice);
+    if (ctlLock != NULL) {
+        WdfSpinLockAcquire(ctlLock);
+        g_ActiveFn1Ctx = NULL;
+        ctlToDelete    = g_Fn1CtlDevice;
         g_Fn1CtlDevice = NULL;
+        qToPurge       = g_Fn1CtlQueue;
+        g_Fn1CtlQueue  = NULL;
+        WdfSpinLockRelease(ctlLock);
+    } else {
+        ctlToDelete    = g_Fn1CtlDevice;
+        g_Fn1CtlDevice = NULL;
+        qToPurge       = g_Fn1CtlQueue;
+        g_Fn1CtlQueue  = NULL;
+    }
+
+    if (qToPurge != NULL) {
+        WdfIoQueuePurgeSynchronously(qToPurge);
+    }
+    if (ctlToDelete != NULL) {
+        WdfObjectDelete(ctlToDelete);
     }
 }
 
@@ -1972,14 +1996,20 @@ BrcmSdioEvtDeviceAdd(
         }
     }
 
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->IoLock);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
 
-    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->IrqCbLock);
-    if (!NT_SUCCESS(status)) {
-        return status;
+        status = WdfWaitLockCreate(&lockAttrs, &ctx->IoLock);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->IrqCbLock);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     status = SdBusOpenInterface(WdfDeviceWdmGetPhysicalDevice(device),
@@ -2073,22 +2103,31 @@ BrcmSdioEvtReleaseHardware(
 {
     PBRCM_SDIO_CONTEXT ctx = BrcmSdioGetContext(Device);
     WDFDEVICE ctlToDelete = NULL;
+    WDFQUEUE  qToPurge    = NULL;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     if (ctx->FuncNum == 1) {
+        WDFSPINLOCK ctlLock = g_Fn1CtlLock;
         WdfDeviceSetDeviceInterfaceState(Device, &GUID_DEVINTERFACE_BRCMFMAC_FN1, NULL, FALSE);
         WdfWaitLockAcquire(ctx->IoLock, NULL);
         ctx->FirmwareLoaded = FALSE;
         WdfWaitLockRelease(ctx->IoLock);
-        WdfSpinLockAcquire(g_Fn1CtlLock);
+        WdfSpinLockAcquire(ctlLock);
         if (g_ActiveFn1Ctx == ctx) {
             g_ActiveFn1Ctx = NULL;
         }
-        ctlToDelete = g_Fn1CtlDevice;
+        ctlToDelete    = g_Fn1CtlDevice;
         g_Fn1CtlDevice = NULL;
-        WdfSpinLockRelease(g_Fn1CtlLock);
+        qToPurge       = g_Fn1CtlQueue;
+        g_Fn1CtlQueue  = NULL;
+        WdfSpinLockRelease(ctlLock);
 
+        /* Purge parallel control queue synchronously BEFORE deleting ControlDevice or
+         * allowing WDF to tear down ctx / Cmd53DmaBuf in BrcmSdioEvtDeviceCleanup. */
+        if (qToPurge != NULL) {
+            WdfIoQueuePurgeSynchronously(qToPurge);
+        }
         if (ctlToDelete != NULL) {
             WdfObjectDelete(ctlToDelete);
         }

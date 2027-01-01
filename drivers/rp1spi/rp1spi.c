@@ -78,6 +78,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RP1_SPI_CONTEXT, Rp1SpiGetContext);
 typedef struct _RP1_SPI_CTL_CONTEXT {
     KSPIN_LOCK       Lock;
     PRP1_SPI_CONTEXT SpiCtx;
+    ULONG            RawBusClaimCount;
+    ULONG            RawCsClaimCount[4];
 } RP1_SPI_CTL_CONTEXT, *PRP1_SPI_CTL_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RP1_SPI_CTL_CONTEXT, Rp1SpiGetCtlContext);
@@ -1227,8 +1229,21 @@ Rp1SpiCtlEvtFileCreate(
             if (NT_SUCCESS(status)) {
                 status = Rp1SpiClaimPins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex), pins, 4UL);
                 if (NT_SUCCESS(status)) {
-                    fctx->BusPinsClaimed = TRUE;
-                    fctx->CsClaimedMask  = 0x01U;
+                    BOOLEAN keepClaim = FALSE;
+                    KeAcquireSpinLock(&ctlCtx->Lock, &oldIrql);
+                    if (ctlCtx->SpiCtx == ctx) {
+                        fctx->BusPinsClaimed = TRUE;
+                        fctx->CsClaimedMask  = 0x01U;
+                        ctlCtx->RawBusClaimCount++;
+                        ctlCtx->RawCsClaimCount[0]++;
+                        keepClaim = TRUE;
+                    }
+                    KeReleaseSpinLock(&ctlCtx->Lock, oldIrql);
+                    if (!keepClaim) {
+                        ULONG relNums[4] = { pins[0].Pin, pins[1].Pin, pins[2].Pin, pins[3].Pin };
+                        Rp1SpiReleasePins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex), relNums, 4UL);
+                        status = STATUS_DEVICE_NOT_READY;
+                    }
                 }
             }
         }
@@ -1253,6 +1268,9 @@ Rp1SpiCtlEvtFileClose(
         PRP1_SPI_CONTEXT ctx = ctlCtx->SpiCtx;
         ULONG ownerTag = RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex);
         RP1_PINMUX_PIN_DESC basePins[4];
+        if (ctlCtx->RawBusClaimCount > 0UL) {
+            ctlCtx->RawBusClaimCount--;
+        }
         if (NT_SUCCESS(Rp1SpiGetPinSet(ctx->ControllerIndex, 0UL, basePins))) {
             ULONG busPinNums[3] = { basePins[1].Pin, basePins[2].Pin, basePins[3].Pin };
             Rp1SpiReleasePins(ctx, ownerTag, busPinNums, 3UL);
@@ -1260,6 +1278,9 @@ Rp1SpiCtlEvtFileClose(
         for (ULONG cs = 0; cs < 4UL; cs++) {
             if ((fctx->CsClaimedMask & (1U << cs)) != 0U) {
                 RP1_PINMUX_PIN_DESC csPins[4];
+                if (ctlCtx->RawCsClaimCount[cs] > 0UL) {
+                    ctlCtx->RawCsClaimCount[cs]--;
+                }
                 if (NT_SUCCESS(Rp1SpiGetPinSet(ctx->ControllerIndex, cs, csPins))) {
                     ULONG csNum = csPins[0].Pin;
                     Rp1SpiReleasePins(ctx, ownerTag, &csNum, 1UL);
@@ -1327,6 +1348,7 @@ Rp1SpiCtlEvtIoDeviceControl(
                     status = STATUS_NOT_SUPPORTED;
                 } else {
                     PRP1_SPI_FILE_CONTEXT fctx = Rp1SpiGetFileContext(fileObj);
+                    PRP1_SPI_CTL_CONTEXT ctlCtx = Rp1SpiGetCtlContext(ctlDev);
                     if ((fctx->CsClaimedMask & (1U << hdr->ChipSelect)) == 0U) {
                         RP1_PINMUX_PIN_DESC csPins[4];
                         status = Rp1SpiGetPinSet(ctx->ControllerIndex, hdr->ChipSelect, csPins);
@@ -1335,7 +1357,25 @@ Rp1SpiCtlEvtIoDeviceControl(
                                                      RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex),
                                                      &csPins[0], 1UL);
                             if (NT_SUCCESS(status)) {
-                                fctx->CsClaimedMask |= (UCHAR)(1U << hdr->ChipSelect);
+                                BOOLEAN keepCs = FALSE;
+                                KIRQL csIrql;
+                                KeAcquireSpinLock(&ctlCtx->Lock, &csIrql);
+                                if (ctlCtx->SpiCtx == ctx &&
+                                    (fctx->CsClaimedMask & (1U << hdr->ChipSelect)) == 0U) {
+                                    fctx->CsClaimedMask |= (UCHAR)(1U << hdr->ChipSelect);
+                                    ctlCtx->RawCsClaimCount[hdr->ChipSelect]++;
+                                    keepCs = TRUE;
+                                }
+                                KeReleaseSpinLock(&ctlCtx->Lock, csIrql);
+                                if (!keepCs) {
+                                    ULONG csNum = csPins[0].Pin;
+                                    Rp1SpiReleasePins(ctx,
+                                                      RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex),
+                                                      &csNum, 1UL);
+                                    if (ctlCtx->SpiCtx == NULL) {
+                                        status = STATUS_DEVICE_NOT_READY;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1540,6 +1580,8 @@ Rp1SpiEvtReleaseHardware(
     if (ctx->ControlDevice != NULL) {
         PRP1_SPI_CTL_CONTEXT ctlCtx = Rp1SpiGetCtlContext(ctx->ControlDevice);
         ULONG ownerTag = RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_SPI_RAW, ctx->ControllerIndex);
+        ULONG busClaims = 0UL;
+        ULONG csClaims[4] = { 0UL, 0UL, 0UL, 0UL };
         RP1_PINMUX_PIN_DESC pins[4];
         KIRQL oldIrql;
 
@@ -1548,16 +1590,26 @@ Rp1SpiEvtReleaseHardware(
             ctx->ControlQueue = NULL;
         }
         KeAcquireSpinLock(&ctlCtx->Lock, &oldIrql);
+        busClaims = ctlCtx->RawBusClaimCount;
+        ctlCtx->RawBusClaimCount = 0UL;
+        for (ULONG cs = 0UL; cs < 4UL; cs++) {
+            csClaims[cs] = ctlCtx->RawCsClaimCount[cs];
+            ctlCtx->RawCsClaimCount[cs] = 0UL;
+        }
         ctlCtx->SpiCtx = NULL;
         KeReleaseSpinLock(&ctlCtx->Lock, oldIrql);
 
         if (!ctx->IsSlaveOnly && NT_SUCCESS(Rp1SpiGetPinSet(ctx->ControllerIndex, 0UL, pins))) {
             ULONG busPinNums[3] = { pins[1].Pin, pins[2].Pin, pins[3].Pin };
-            Rp1SpiReleasePins(ctx, ownerTag, busPinNums, 3UL);
+            for (ULONG r = 0UL; r < busClaims; r++) {
+                Rp1SpiReleasePins(ctx, ownerTag, busPinNums, 3UL);
+            }
             for (ULONG cs = 0; cs < 4UL; cs++) {
-                if (NT_SUCCESS(Rp1SpiGetPinSet(ctx->ControllerIndex, cs, pins))) {
+                if (csClaims[cs] > 0UL && NT_SUCCESS(Rp1SpiGetPinSet(ctx->ControllerIndex, cs, pins))) {
                     ULONG csNum = pins[0].Pin;
-                    Rp1SpiReleasePins(ctx, ownerTag, &csNum, 1UL);
+                    for (ULONG r = 0UL; r < csClaims[cs]; r++) {
+                        Rp1SpiReleasePins(ctx, ownerTag, &csNum, 1UL);
+                    }
                 }
             }
         }
