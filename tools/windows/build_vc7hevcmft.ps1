@@ -1,6 +1,8 @@
 param(
     [string]$RepoRoot = "",
-    [string]$SymStoreDir = ""
+    [string]$SymStoreDir = "",
+    [switch]$Analyze,
+    [switch]$StrictAnalyze
 )
 $ErrorActionPreference = "Stop"
 
@@ -24,7 +26,7 @@ $cert = Get-ChildItem Cert:\LocalMachine\My |
 if (-not $cert) { throw "RasPutWin Kernel Driver Signing CA not found in LocalMachine\My" }
 
 . (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
-$tc       = Resolve-RasPutWinToolchain -RequireWdk
+$tc       = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre
 $msvcRoot = $tc.MsvcRoot
 $clExe    = $tc.ClExe
 $linkExe  = $tc.LinkExe
@@ -43,7 +45,7 @@ if (-not $cppFiles) { throw "No .c/.cpp source files found in $srcDir" }
 # =============================================================================
 # 1. Compile vc7hevcmft sources (MSVC ARM64 /O2 /MT /W4 /WX /EHs-c- /GR-)
 # =============================================================================
-Write-Host "=== [1/4] Compiling vc7hevcmft.dll (ARM64 /MT /W4 /WX) ===" -ForegroundColor Cyan
+Write-Host "=== [1/4] Compiling vc7hevcmft.dll (ARM64 /MT /W4 /WX /Qspectre) ===" -ForegroundColor Cyan
 $objFiles = @()
 foreach ($src in $cppFiles) {
     $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
@@ -51,7 +53,7 @@ foreach ($src in $cppFiles) {
     $objFiles += $obj
 
     $clArgs = @(
-        "/nologo", "/c", "/Zi", "/O2", "/MT", "/W4", "/WX",
+        "/nologo", "/c", "/Zi", "/O2", "/MT", "/W4", "/WX", "/Qspectre",
         "/wd4201", "/wd4214", "/EHs-c-", "/GR-", "/Zc:sizedDealloc-",
         "/Gy", "/GF", "/utf-8",
         "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_UNICODE", "/DUNICODE",
@@ -60,7 +62,15 @@ foreach ($src in $cppFiles) {
         "/external:I$msvcRoot\include",
         "/external:I$kitInc\um",
         "/external:I$kitInc\shared",
-        "/external:I$kitInc\ucrt",
+        "/external:I$kitInc\ucrt"
+    )
+    if ($Analyze -or $StrictAnalyze) {
+        $clArgs += @("/analyze", "/analyze:external-")
+        if (-not $StrictAnalyze) {
+            $clArgs += "/analyze:WX-"
+        }
+    }
+    $clArgs += @(
         "/Fo$obj",
         "/Fd$outDir\vc7hevcmft.pdb",
         $src
@@ -92,6 +102,7 @@ $linkArgs = @(
     "/DEF:$defFile",
     "/NODEFAULTLIB:msvcrt", "/NODEFAULTLIB:msvcprt",
     "/NODEFAULTLIB:vcruntime", "/NODEFAULTLIB:ucrt",
+    "/LIBPATH:$msvcRoot\lib\spectre\arm64",
     "/LIBPATH:$msvcRoot\lib\arm64",
     "/LIBPATH:$kitLib\um\arm64",
     "/LIBPATH:$kitLib\ucrt\arm64",
@@ -157,7 +168,7 @@ Write-Host "=== [4/4] Signing vc7hevcmft.dll & Archiving Symbols ===" -Foregroun
 Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", $dllPath) -FailureContext "signtool sign vc7hevcmft.dll"
 Invoke-QuietTool -FilePath $signTool -ToolArgs @("verify", "/pa", "/v", $dllPath) -FailureContext "signtool verify /pa vc7hevcmft.dll"
 
-Remove-Item "$outDir\*.obj","$outDir\*.exp","$outDir\*.lib" -Force -ErrorAction SilentlyContinue
+Remove-Item "$outDir\*.obj","$outDir\*.exp","$outDir\*.lib","$outDir\*.nativecodeanalysis.xml" -Force -ErrorAction SilentlyContinue
 if ($SymStoreDir -and (Test-Path $symStore)) {
     New-Item -ItemType Directory -Force -Path $SymStoreDir | Out-Null
     & $symStore add /f $dllPath /s $SymStoreDir /t "RasPutWin" /c "vc7hevcmft" | Out-Null
