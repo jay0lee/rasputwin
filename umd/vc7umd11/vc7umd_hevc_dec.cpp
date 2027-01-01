@@ -80,6 +80,8 @@ static const UCHAR kDefaultScaling8x8InterDiag[64] = {
 #define VC7_HEVC_PIC_BO_MAX_BYTES    (512u * 1024u)
 #define VC7_HEVC_BS_BO_INIT_BYTES    (1u * 1024u * 1024u)   /* 1 MB/slot x 4 = 4 MB initial */
 #define VC7_HEVC_BS_BO_MAX_BYTES     (4u * 1024u * 1024u)   /* 4 MB/slot x 4 = 16 MB max    */
+#define VC7_HEVC_SCRATCH_SLICES      16u
+#define VC7_HEVC_SCRATCH_PIC_BYTES   (sizeof(VC7_HEVC_PIC_DESC) + (VC7_HEVC_SCRATCH_SLICES - 1u) * sizeof(VC7_HEVC_SLICE_DESC))
 
 typedef struct _VC7_HEVC_RING_SLOT {
     VC7_UMD_BO CmdBo;
@@ -132,6 +134,7 @@ typedef struct _VC7_UMD_HEVC_DECODER {
     UINT32                        StageBsBytes;
     const UINT8                  *DirectBsPtr;
     UINT32                        DirectBsBytes;
+    UINT64                        ScratchPicDesc[(VC7_HEVC_SCRATCH_PIC_BYTES + 7u) / 8u];
 } VC7_UMD_HEVC_DECODER;
 
 static inline UINT32 AlignUp32(UINT32 Val, UINT32 Align)
@@ -829,6 +832,9 @@ static HRESULT WaitHevcFenceValueCpu(
     if (pFenceCpuVa && *pFenceCpuVa >= TargetValue) {
         return S_OK;
     }
+    if (Dev->DeviceLost) {
+        return D3DDDIERR_DEVICEREMOVED;
+    }
 
     /* Spin-poll up to 200 us for micro-frame bursts, then Sleep(1)-poll up to 250 ms before
      * kernel wait so 4K playback stays < 1% decode CPU without registering VidSch wait blocks
@@ -844,6 +850,9 @@ static HRESULT WaitHevcFenceValueCpu(
             if (maxTicks < spinTicks) maxTicks = spinTicks;
             if (settleTicks < 1LL) settleTicks = 1LL;
             do {
+                if (Dev->DeviceLost) {
+                    return D3DDDIERR_DEVICEREMOVED;
+                }
                 for (UINT32 s = 0u; s < 64u; ++s) {
                     if (*pFenceCpuVa >= TargetValue) {
                         LARGE_INTEGER tDone, tCur;
@@ -867,6 +876,9 @@ static HRESULT WaitHevcFenceValueCpu(
         if (*pFenceCpuVa >= TargetValue) {
             return S_OK;
         }
+        if (Dev->DeviceLost) {
+            return D3DDDIERR_DEVICEREMOVED;
+        }
     }
 
     if (!Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
@@ -879,7 +891,12 @@ static HRESULT WaitHevcFenceValueCpu(
     wait.ObjectHandleArray = &hFence;
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
-    return Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
+        Dev->DeviceLost = TRUE;
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+    return hrWait;
 }
 
 static BOOL EnsureStageBsCapacity(VC7_UMD_HEVC_DECODER *Dec, UINT32 NeededBytes)
@@ -887,18 +904,22 @@ static BOOL EnsureStageBsCapacity(VC7_UMD_HEVC_DECODER *Dec, UINT32 NeededBytes)
     if (NeededBytes <= Dec->StageBsCap && Dec->StageBs != NULL) {
         return TRUE;
     }
+    if (NeededBytes == 0u) {
+        NeededBytes = 4096u;
+    }
     UINT32 newCap = (Dec->StageBsCap > 0u) ? Dec->StageBsCap : (512u * 1024u);
     while (newCap < NeededBytes) {
-        newCap *= 2u;
-        if (newCap > (16u * 1024u * 1024u)) {
+        if (newCap > (8u * 1024u * 1024u)) {
             newCap = NeededBytes;
             break;
         }
+        newCap *= 2u;
     }
-    UINT8 *nb = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, newCap);
+    UINT8 *nb = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)newCap);
     if (!nb) return FALSE;
     if (Dec->StageBs && Dec->StageBsBytes > 0u) {
-        memcpy(nb, Dec->StageBs, Dec->StageBsBytes);
+        SIZE_T copyBytes = (Dec->StageBsBytes <= newCap) ? (SIZE_T)Dec->StageBsBytes : (SIZE_T)newCap;
+        memcpy(nb, Dec->StageBs, copyBytes);
     }
     if (Dec->StageBs) {
         HeapFree(GetProcessHeap(), 0, Dec->StageBs);
@@ -1713,12 +1734,22 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
         return;
     }
 
-    /* Build PicDesc in cached heap/stack first (zero WC reads while parsing slices!) */
-    VC7_HEVC_PIC_DESC *pic = (VC7_HEVC_PIC_DESC *)HeapAlloc(
-        GetProcessHeap(), HEAP_ZERO_MEMORY, picDescBytes);
-    if (!pic) {
-        Vc7UmdSetError(dev, E_OUTOFMEMORY);
-        return;
+    /* Build PicDesc in embedded decoder scratch (<= 16 slices, zero HeapAlloc/HeapFree per frame)
+     * or cached heap fallback for multi-slice (> 16) frames (zero WC reads while parsing slices!) */
+    BOOL picOnHeap = FALSE;
+    VC7_HEVC_PIC_DESC *pic = NULL;
+    if (dec->NumSlices <= VC7_HEVC_SCRATCH_SLICES &&
+        picDescBytes <= (UINT32)sizeof(dec->ScratchPicDesc)) {
+        memset(dec->ScratchPicDesc, 0, picDescBytes);
+        pic = (VC7_HEVC_PIC_DESC *)dec->ScratchPicDesc;
+    } else {
+        pic = (VC7_HEVC_PIC_DESC *)HeapAlloc(
+            GetProcessHeap(), HEAP_ZERO_MEMORY, picDescBytes);
+        if (!pic) {
+            Vc7UmdSetError(dev, E_OUTOFMEMORY);
+            return;
+        }
+        picOnHeap = TRUE;
     }
 
     pic->Magic     = VC7_HEVC_PIC_DESC_MAGIC;
@@ -1877,7 +1908,9 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
         VC7_HEVC_SLICE_DESC *dstSl = &pic->Slices[validSlices];
         HEVC_PARSED_SLICE_OUT meta;
         if (!ParseHevcSliceHeader(pp, nalPtr, rawLen, picCtbW, picCtbH, lastIndep, dstSl, &meta)) {
-            HeapFree(GetProcessHeap(), 0, pic);
+            if (picOnHeap) {
+                HeapFree(GetProcessHeap(), 0, pic);
+            }
             Vc7UmdSetError(dev, E_FAIL);
             return;
         }
@@ -1906,7 +1939,9 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
          * (cabacPhys & 63ULL) in HEVC_P1_BS_CTRL[5:0] (0x0048), so pass full CabacByteOffset >= 2 intact. */
         bsWritePos = AlignUp32(bsWritePos, 64u);
         if ((UINT64)bsWritePos + (UINT64)rawLen + 64ull > slot->BitstreamBo.SizeBytes) {
-            HeapFree(GetProcessHeap(), 0, pic);
+            if (picOnHeap) {
+                HeapFree(GetProcessHeap(), 0, pic);
+            }
             Vc7UmdSetError(dev, E_OUTOFMEMORY);
             return;
         }
@@ -1933,7 +1968,9 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     }
 
     if (validSlices == 0u) {
-        HeapFree(GetProcessHeap(), 0, pic);
+        if (picOnHeap) {
+            HeapFree(GetProcessHeap(), 0, pic);
+        }
         return;
     }
 
@@ -1954,7 +1991,9 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     pic->TotalBytes = finalPicDescBytes;
 
     memcpy(slot->PicDescBo.CpuPtr, pic, finalPicDescBytes);
-    HeapFree(GetProcessHeap(), 0, pic);
+    if (picOnHeap) {
+        HeapFree(GetProcessHeap(), 0, pic);
+    }
 
     /* 8. Emit Vc7CmdHevcDecode on Node 1 & signal per-decoder monitored fence */
     VC7_CMD_STREAM_HEADER *hdr = (VC7_CMD_STREAM_HEADER *)slot->CmdBo.CpuPtr;

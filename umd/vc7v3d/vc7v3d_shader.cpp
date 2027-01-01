@@ -64,11 +64,76 @@ extern "C" {
 #include "broadcom/compiler/v3d_compiler.h"
 }
 
+#define VC7_NIR_CACHE_SLOTS       64u
+#define VC7_QPU_STAGE_CACHE_SLOTS 64u
+#define VC7_NIR_CACHE_MAX_WORDS   65536u
+
+struct Vc7StageMaps {
+    uint8_t ImageFormats[VC7_MAX_UAVS];
+    uint8_t UboSlot[VC7_MAX_CBVS];
+    uint8_t UboCount;
+    uint8_t TexSlot[VC7_MAX_SRVS];
+    uint8_t TexCount;
+    uint8_t SampSlot[VC7_MAX_SAMPLERS];
+    uint8_t SampCount;
+    uint8_t SsboSlot[VC7_MAX_SSBOS];
+    uint8_t SsboCount;
+    uint8_t ImgSlot[VC7_MAX_UAVS];
+    uint8_t ImgCount;
+    uint8_t UcpEnables;
+};
+
+struct Vc7PreparedNirEntry {
+    void        *RallocCtx;
+    nir_shader  *Nir;
+    uint32_t    *SpirvCopy;
+    uint32_t     WordCount;
+    uint32_t     SpirvCrc32;
+    uint64_t     LastUseTick;
+    uint8_t      Stage;
+    uint8_t      DualSourceBlend;
+    uint8_t      AlphaOnlyMask;
+    uint8_t      ImageFormats[VC7_MAX_UAVS];
+    char         EntryName[32];
+    Vc7StageMaps Maps;
+};
+
+enum Vc7QpuCacheKind : uint8_t {
+    Vc7QpuKindNone  = 0,
+    Vc7QpuKindFs    = 1,
+    Vc7QpuKindVs    = 2,
+    Vc7QpuKindCoord = 3
+};
+
+struct Vc7QpuStageCacheEntry {
+    uint64_t             *Code;
+    uint32_t              CodeBytes;
+    struct v3d_prog_data *ProgData; /* ralloc-owned by v3d_compile; immutable once cached */
+    uint32_t             *SpirvCopy;
+    uint32_t              WordCount;
+    uint32_t              SpirvCrc32;
+    uint64_t              LastUseTick;
+    Vc7QpuCacheKind       Kind;
+    uint8_t               DualSourceBlend;
+    uint8_t               AlphaOnlyMask;
+    uint8_t               ImageFormats[VC7_MAX_UAVS];
+    char                  EntryName[32];
+    union {
+        struct v3d_fs_key Fs;
+        struct v3d_vs_key Vs;
+    } Key;
+    Vc7StageMaps          Maps;
+};
+
 struct _VC7_V3D_COMPILER {
     SRWLOCK Lock;
     struct v3d_device_info DevInfo;
     const struct v3d_compiler *Compiler;
     int NextProgramId;
+    uint64_t NirCacheTick;
+    Vc7PreparedNirEntry NirCache[VC7_NIR_CACHE_SLOTS];
+    uint64_t QpuCacheTick;
+    Vc7QpuStageCacheEntry QpuCache[VC7_QPU_STAGE_CACHE_SLOTS];
 };
 
 static void
@@ -204,6 +269,27 @@ Vc7V3dCompilerDestroy(PVC7_V3D_COMPILER Compiler)
 {
     if (Compiler == nullptr) {
         return;
+    }
+    for (uint32_t i = 0u; i < VC7_NIR_CACHE_SLOTS; ++i) {
+        if (Compiler->NirCache[i].RallocCtx != nullptr) {
+            ralloc_free(Compiler->NirCache[i].RallocCtx);
+            Compiler->NirCache[i].RallocCtx = nullptr;
+            Compiler->NirCache[i].Nir       = nullptr;
+            Compiler->NirCache[i].SpirvCopy = nullptr;
+        }
+    }
+    for (uint32_t i = 0u; i < VC7_QPU_STAGE_CACHE_SLOTS; ++i) {
+        Vc7QpuStageCacheEntry *qe = &Compiler->QpuCache[i];
+        if (qe->Code != nullptr) {
+            free(qe->Code);
+        }
+        if (qe->ProgData != nullptr) {
+            ralloc_free(qe->ProgData);
+        }
+        if (qe->SpirvCopy != nullptr) {
+            free(qe->SpirvCopy);
+        }
+        memset(qe, 0, sizeof(*qe));
     }
     if (Compiler->Compiler != nullptr) {
         v3d_compiler_free(Compiler->Compiler);
@@ -507,20 +593,6 @@ Vc7V3dSpirvUsesStorageImages(
 /* =========================================================================
  * NIR Lowering & V3D 7.1.6 Descriptor Remapping
  * ========================================================================= */
-
-struct Vc7StageMaps {
-    uint8_t ImageFormats[VC7_MAX_UAVS];
-    uint8_t UboSlot[VC7_MAX_CBVS];
-    uint8_t UboCount;
-    uint8_t TexSlot[VC7_MAX_SRVS];
-    uint8_t TexCount;
-    uint8_t SampSlot[VC7_MAX_SAMPLERS];
-    uint8_t SampCount;
-    uint8_t SsboSlot[VC7_MAX_SSBOS];
-    uint8_t SsboCount;
-    uint8_t ImgSlot[VC7_MAX_UAVS];
-    uint8_t ImgCount;
-};
 
 static enum pipe_format
 Vc7ToImagePipeFormat(VC7_PIXEL_FORMAT Fmt, const nir_intrinsic_instr *Intr)
@@ -1222,6 +1294,27 @@ SpirvToPreparedNir(
     if (OutMaps->ImgCount > nir->info.num_images) {
         nir->info.num_images = OutMaps->ImgCount;
     }
+    if (Stage == MESA_SHADER_VERTEX || Stage == MESA_SHADER_GEOMETRY) {
+        uint8_t ucpEnables = 0u;
+        nir_foreach_shader_out_variable(var, nir) {
+            if (var->data.location == VARYING_SLOT_CLIP_DIST0) {
+                if (var->data.compact && glsl_type_is_array(var->type)) {
+                    unsigned len = glsl_get_length(var->type);
+                    if (len > 8u) len = 8u;
+                    ucpEnables |= (uint8_t)((((1u << len) - 1u) << var->data.location_frac) & 0xFFu);
+                } else {
+                    unsigned comps = glsl_get_vector_elements(var->type);
+                    if (comps == 0u) comps = 4u;
+                    ucpEnables |= (uint8_t)((((1u << comps) - 1u) << var->data.location_frac) & 0xFFu);
+                }
+            } else if (var->data.location == VARYING_SLOT_CLIP_DIST1) {
+                unsigned comps = glsl_get_vector_elements(var->type);
+                if (comps == 0u) comps = 4u;
+                ucpEnables |= (uint8_t)((((1u << comps) - 1u) << (4u + var->data.location_frac)) & 0xFFu);
+            }
+        }
+        OutMaps->UcpEnables = ucpEnables;
+    }
     if (Stage == MESA_SHADER_FRAGMENT) {
         /* V3D's ntq_setup_fs_inputs still iterates nir_var_shader_in variables, and
          * nir_lower_clip_fs (run in v3d_nir_lower_fs_late) only creates the compact
@@ -1231,6 +1324,155 @@ SpirvToPreparedNir(
 
     (void)Compiler;
     return nir;
+}
+
+/*
+ * Caller MUST hold Compiler->Lock exclusively.
+ * Caches up to 16 prepared NIR stage templates (each owned by an isolated ralloc root
+ * context and NEVER mutated after insertion) and returns a fresh nir_shader_clone(nullptr, ...)
+ * so shared VS reuse and FS blend/format/MSAA variant compiles skip spirv_to_nir + 25 NIR passes.
+ */
+static bool
+PeekStageMapsInNirCacheLocked(
+    PVC7_V3D_COMPILER Compiler,
+    const uint32_t *Words,
+    uint32_t WordCount,
+    uint32_t SpirvCrc32,
+    mesa_shader_stage Stage,
+    const char *EntryName,
+    Vc7StageMaps *OutMaps
+)
+{
+    if (!Compiler || !Words || WordCount == 0u || WordCount > VC7_NIR_CACHE_MAX_WORDS || !EntryName || !OutMaps) {
+        return false;
+    }
+    const size_t byteBytes = (size_t)WordCount * sizeof(uint32_t);
+    uint8_t zeroImgFmt[VC7_MAX_UAVS] = {};
+    for (uint32_t i = 0u; i < VC7_NIR_CACHE_SLOTS; ++i) {
+        Vc7PreparedNirEntry *e = &Compiler->NirCache[i];
+        if (e->Nir != nullptr &&
+            e->Stage == (uint8_t)Stage &&
+            e->WordCount == WordCount &&
+            e->SpirvCrc32 == SpirvCrc32 &&
+            e->DualSourceBlend == 0u &&
+            e->AlphaOnlyMask == 0u &&
+            memcmp(e->ImageFormats, zeroImgFmt, VC7_MAX_UAVS) == 0 &&
+            strcmp(e->EntryName, EntryName) == 0 &&
+            memcmp(e->SpirvCopy, Words, byteBytes) == 0) {
+            e->LastUseTick = ++Compiler->NirCacheTick;
+            *OutMaps       = e->Maps;
+            return true;
+        }
+    }
+    return false;
+}
+
+static nir_shader *
+GetOrPrepareStageNirLocked(
+    PVC7_V3D_COMPILER Compiler,
+    const uint32_t *Words,
+    uint32_t WordCount,
+    mesa_shader_stage Stage,
+    const char *EntryPoint,
+    bool DualSourceBlend,
+    uint8_t AlphaOnlyMask,
+    const uint8_t *ImageFormats,
+    Vc7StageMaps *OutMaps,
+    char *ErrBuf,
+    size_t ErrBufSize
+)
+{
+    const char *ep = (EntryPoint && EntryPoint[0] != '\0') ? EntryPoint : "main";
+    size_t epLen   = strlen(ep);
+    if (!Compiler || !Words || WordCount == 0u || !OutMaps) {
+        SetErr(ErrBuf, ErrBufSize, "Invalid arguments to GetOrPrepareStageNirLocked");
+        return nullptr;
+    }
+
+    if (WordCount > VC7_NIR_CACHE_MAX_WORDS || epLen >= sizeof(Compiler->NirCache[0].EntryName)) {
+        return SpirvToPreparedNir(
+            Compiler->Compiler, Words, WordCount, Stage, ep,
+            DualSourceBlend, AlphaOnlyMask, ImageFormats, OutMaps, ErrBuf, ErrBufSize);
+    }
+
+    uint8_t imgFmt[VC7_MAX_UAVS];
+    if (ImageFormats != nullptr) {
+        memcpy(imgFmt, ImageFormats, VC7_MAX_UAVS);
+    } else {
+        memset(imgFmt, 0, VC7_MAX_UAVS);
+    }
+    const uint8_t swFlag   = DualSourceBlend ? 1u : 0u;
+    const size_t byteBytes = (size_t)WordCount * sizeof(uint32_t);
+    const uint32_t crc     = util_hash_crc32(Words, byteBytes);
+
+    for (uint32_t i = 0u; i < VC7_NIR_CACHE_SLOTS; ++i) {
+        Vc7PreparedNirEntry *e = &Compiler->NirCache[i];
+        if (e->Nir != nullptr &&
+            e->Stage == (uint8_t)Stage &&
+            e->WordCount == WordCount &&
+            e->SpirvCrc32 == crc &&
+            e->DualSourceBlend == swFlag &&
+            e->AlphaOnlyMask == AlphaOnlyMask &&
+            memcmp(e->ImageFormats, imgFmt, VC7_MAX_UAVS) == 0 &&
+            strcmp(e->EntryName, ep) == 0 &&
+            memcmp(e->SpirvCopy, Words, byteBytes) == 0) {
+            nir_shader *cloned = nir_shader_clone(nullptr, e->Nir);
+            if (!cloned) {
+                SetErr(ErrBuf, ErrBufSize, "Out of memory cloning cached NIR stage");
+                return nullptr;
+            }
+            e->LastUseTick = ++Compiler->NirCacheTick;
+            *OutMaps       = e->Maps;
+            return cloned;
+        }
+    }
+
+    nir_shader *prepared = SpirvToPreparedNir(
+        Compiler->Compiler, Words, WordCount, Stage, ep,
+        DualSourceBlend, AlphaOnlyMask, ImageFormats, OutMaps, ErrBuf, ErrBufSize);
+    if (!prepared) {
+        return nullptr;
+    }
+
+    void *rctx = ralloc_context(nullptr);
+    uint32_t *spvCopy = rctx ? ralloc_array(rctx, uint32_t, WordCount) : nullptr;
+    nir_shader *tmpl  = (rctx && spvCopy) ? nir_shader_clone(rctx, prepared) : nullptr;
+    if (tmpl != nullptr) {
+        uint32_t victimIdx = 0u;
+        uint64_t oldestTick = Compiler->NirCache[0].Nir ? Compiler->NirCache[0].LastUseTick : 0ull;
+        for (uint32_t i = 0u; i < VC7_NIR_CACHE_SLOTS; ++i) {
+            if (Compiler->NirCache[i].Nir == nullptr) {
+                victimIdx = i;
+                break;
+            }
+            if (Compiler->NirCache[i].LastUseTick < oldestTick) {
+                oldestTick = Compiler->NirCache[i].LastUseTick;
+                victimIdx  = i;
+            }
+        }
+        Vc7PreparedNirEntry *dst = &Compiler->NirCache[victimIdx];
+        if (dst->RallocCtx != nullptr) {
+            ralloc_free(dst->RallocCtx);
+        }
+        memset(dst, 0, sizeof(*dst));
+        memcpy(spvCopy, Words, byteBytes);
+        memcpy(dst->EntryName, ep, epLen + 1u);
+        memcpy(dst->ImageFormats, imgFmt, VC7_MAX_UAVS);
+        dst->RallocCtx       = rctx;
+        dst->Nir             = tmpl;
+        dst->SpirvCopy       = spvCopy;
+        dst->WordCount       = WordCount;
+        dst->SpirvCrc32      = crc;
+        dst->LastUseTick     = ++Compiler->NirCacheTick;
+        dst->Stage           = (uint8_t)Stage;
+        dst->DualSourceBlend = swFlag;
+        dst->AlphaOnlyMask   = AlphaOnlyMask;
+        dst->Maps            = *OutMaps;
+    } else if (rctx != nullptr) {
+        ralloc_free(rctx);
+    }
+
+    return prepared;
 }
 
 static void
@@ -1435,6 +1677,144 @@ Vc7ToPipeBlendFactor(VC7_BLEND_FACTOR Bf)
     }
 }
 
+/*
+ * Per-stage compiled QPU binary cache (FS, VS, COORD).
+ * Caller MUST hold Compiler->Lock exclusively.
+ * On hit, CopyProgDataToBinary deep-copies QPU bytes & uniforms into caller-owned memory
+ * before Compiler->Lock is released, so LRU eviction never frees memory under an in-flight caller.
+ */
+static Vc7QpuStageCacheEntry *
+FindQpuStageCacheLocked(
+    PVC7_V3D_COMPILER Compiler,
+    Vc7QpuCacheKind Kind,
+    const uint32_t *Words,
+    uint32_t WordCount,
+    uint32_t SpirvCrc32,
+    const char *EntryName,
+    const void *KeyBytes,
+    size_t KeySize,
+    uint8_t DualSourceBlend,
+    uint8_t AlphaOnlyMask,
+    const uint8_t ImageFormats[VC7_MAX_UAVS]
+)
+{
+    if (!Compiler || !Words || WordCount == 0u || WordCount > VC7_NIR_CACHE_MAX_WORDS || !EntryName || !KeyBytes) {
+        return nullptr;
+    }
+    const size_t spvBytes = (size_t)WordCount * sizeof(uint32_t);
+    for (uint32_t i = 0u; i < VC7_QPU_STAGE_CACHE_SLOTS; ++i) {
+        Vc7QpuStageCacheEntry *e = &Compiler->QpuCache[i];
+        if (e->Kind != Kind ||
+            e->Code == nullptr ||
+            e->ProgData == nullptr ||
+            e->WordCount != WordCount ||
+            e->SpirvCrc32 != SpirvCrc32 ||
+            e->DualSourceBlend != DualSourceBlend ||
+            e->AlphaOnlyMask != AlphaOnlyMask) {
+            continue;
+        }
+        const void *entryKey = (Kind == Vc7QpuKindFs) ? (const void *)&e->Key.Fs : (const void *)&e->Key.Vs;
+        if (memcmp(entryKey, KeyBytes, KeySize) != 0) {
+            continue;
+        }
+        if (Kind == Vc7QpuKindFs && ImageFormats != nullptr &&
+            memcmp(e->ImageFormats, ImageFormats, VC7_MAX_UAVS) != 0) {
+            continue;
+        }
+        if (strcmp(e->EntryName, EntryName) != 0) {
+            continue;
+        }
+        if (memcmp(e->SpirvCopy, Words, spvBytes) != 0) {
+            continue;
+        }
+        e->LastUseTick = ++Compiler->QpuCacheTick;
+        return e;
+    }
+    return nullptr;
+}
+
+static bool
+InsertQpuStageCacheLocked(
+    PVC7_V3D_COMPILER Compiler,
+    Vc7QpuCacheKind Kind,
+    const uint32_t *Words,
+    uint32_t WordCount,
+    uint32_t SpirvCrc32,
+    const char *EntryName,
+    const void *KeyBytes,
+    size_t KeySize,
+    uint8_t DualSourceBlend,
+    uint8_t AlphaOnlyMask,
+    const uint8_t ImageFormats[VC7_MAX_UAVS],
+    uint64_t *Code,
+    uint32_t CodeBytes,
+    struct v3d_prog_data *ProgData,
+    const Vc7StageMaps *Maps
+)
+{
+    if (!Compiler || !Words || WordCount == 0u || WordCount > VC7_NIR_CACHE_MAX_WORDS ||
+        !EntryName || !KeyBytes || !Code || !ProgData || !Maps) {
+        return false;
+    }
+    size_t epLen = strlen(EntryName);
+    if (epLen >= sizeof(Compiler->QpuCache[0].EntryName)) {
+        return false;
+    }
+    const size_t spvBytes = (size_t)WordCount * sizeof(uint32_t);
+    uint32_t *spvCopy = (uint32_t *)malloc(spvBytes);
+    if (!spvCopy) {
+        return false;
+    }
+    memcpy(spvCopy, Words, spvBytes);
+
+    uint32_t victimIdx = 0u;
+    uint64_t oldestTick = (Compiler->QpuCache[0].Kind != Vc7QpuKindNone) ? Compiler->QpuCache[0].LastUseTick : 0ull;
+    for (uint32_t i = 0u; i < VC7_QPU_STAGE_CACHE_SLOTS; ++i) {
+        if (Compiler->QpuCache[i].Kind == Vc7QpuKindNone) {
+            victimIdx = i;
+            break;
+        }
+        if (Compiler->QpuCache[i].LastUseTick < oldestTick) {
+            oldestTick = Compiler->QpuCache[i].LastUseTick;
+            victimIdx  = i;
+        }
+    }
+
+    Vc7QpuStageCacheEntry *dst = &Compiler->QpuCache[victimIdx];
+    if (dst->Code != nullptr) {
+        free(dst->Code);
+    }
+    if (dst->ProgData != nullptr) {
+        ralloc_free(dst->ProgData);
+    }
+    if (dst->SpirvCopy != nullptr) {
+        free(dst->SpirvCopy);
+    }
+    memset(dst, 0, sizeof(*dst));
+
+    dst->Code            = Code;
+    dst->CodeBytes       = CodeBytes;
+    dst->ProgData        = ProgData;
+    dst->SpirvCopy       = spvCopy;
+    dst->WordCount       = WordCount;
+    dst->SpirvCrc32      = SpirvCrc32;
+    dst->LastUseTick     = ++Compiler->QpuCacheTick;
+    dst->Kind            = Kind;
+    dst->DualSourceBlend = DualSourceBlend;
+    dst->AlphaOnlyMask   = AlphaOnlyMask;
+    if (ImageFormats != nullptr) {
+        memcpy(dst->ImageFormats, ImageFormats, VC7_MAX_UAVS);
+    }
+    memcpy(dst->EntryName, EntryName, epLen + 1u);
+    if (Kind == Vc7QpuKindFs) {
+        memcpy(&dst->Key.Fs, KeyBytes, KeySize);
+    } else {
+        memcpy(&dst->Key.Vs, KeyBytes, KeySize);
+    }
+    dst->Maps = *Maps;
+    return true;
+}
+
 extern "C" bool
 Vc7V3dCompileGraphicsSpirvEx(
     PVC7_V3D_COMPILER Compiler,
@@ -1453,67 +1833,94 @@ Vc7V3dCompileGraphicsSpirvEx(
     }
     memset(OutProg, 0, sizeof(*OutProg));
 
-    const bool hasGs = (GsSpirv != nullptr && GsWords > 0u);
-    const bool swBlend = (Key != nullptr && Key->SoftwareBlend);
+    const bool hasGs            = (GsSpirv != nullptr && GsWords > 0u);
+    const bool swBlend          = (Key != nullptr && Key->SoftwareBlend);
+    const uint8_t swFlag        = swBlend ? 1u : 0u;
     const uint8_t alphaOnlyMask = Key ? Key->AlphaOnlyMask : 0u;
+    const char *vsEp            = (VsEntry && VsEntry[0] != '\0') ? VsEntry : "main";
+    const char *fsEp            = (FsEntry && FsEntry[0] != '\0') ? FsEntry : "main";
+    uint8_t fsImgFormats[VC7_MAX_UAVS];
+    if (Key != nullptr) {
+        memcpy(fsImgFormats, Key->ImageFormats, VC7_MAX_UAVS);
+    } else {
+        memset(fsImgFormats, 0, VC7_MAX_UAVS);
+    }
+    const bool canCacheVs = (VsWords > 0u && VsWords <= VC7_NIR_CACHE_MAX_WORDS &&
+                             strlen(vsEp) < sizeof(Compiler->QpuCache[0].EntryName));
+    const bool canCacheFs = (FsWords > 0u && FsWords <= VC7_NIR_CACHE_MAX_WORDS &&
+                             strlen(fsEp) < sizeof(Compiler->QpuCache[0].EntryName));
+    const uint32_t vsCrc  = canCacheVs ? util_hash_crc32(VsSpirv, (size_t)VsWords * sizeof(uint32_t)) : 0u;
+    const uint32_t fsCrc  = canCacheFs ? util_hash_crc32(FsSpirv, (size_t)FsWords * sizeof(uint32_t)) : 0u;
 
     AcquireSRWLockExclusive(&Compiler->Lock);
 
     Vc7StageMaps vsMaps = {}, gsMaps = {}, fsMaps = {};
-    nir_shader *vsNir = SpirvToPreparedNir(
-        Compiler->Compiler, VsSpirv, VsWords, MESA_SHADER_VERTEX, VsEntry, false, 0u, nullptr, &vsMaps, ErrBuf, ErrBufSize);
-    if (!vsNir) {
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        return false;
-    }
+    nir_shader *vsNir    = nullptr;
+    nir_shader *coordNir = nullptr;
+    nir_shader *gsNir    = nullptr;
+    nir_shader *gsBinNir = nullptr;
+    nir_shader *fsNir    = nullptr;
 
-    nir_shader *gsNir = nullptr;
+    struct v3d_prog_data *fsProgData    = nullptr;
+    struct v3d_prog_data *gsProgData    = nullptr;
+    struct v3d_prog_data *gsBinProgData = nullptr;
+    struct v3d_prog_data *vsProgData    = nullptr;
+    struct v3d_prog_data *csProgData    = nullptr;
+    uint64_t *fsCode    = nullptr;
+    uint64_t *gsCode    = nullptr;
+    uint64_t *gsBinCode = nullptr;
+    uint64_t *vsCode    = nullptr;
+    uint64_t *csCode    = nullptr;
+    uint32_t fsCodeBytes = 0u, gsCodeBytes = 0u, gsBinCodeBytes = 0u, vsCodeBytes = 0u, csCodeBytes = 0u;
+    bool fsFromCache = false, vsFromCache = false, csFromCache = false;
+    int progId = Compiler->NextProgramId++;
+
+    auto cleanupAll = [&]() {
+        if (!csFromCache) { free(csCode); if (csProgData) ralloc_free(csProgData); }
+        if (!vsFromCache) { free(vsCode); if (vsProgData) ralloc_free(vsProgData); }
+        if (!fsFromCache) { free(fsCode); if (fsProgData) ralloc_free(fsProgData); }
+        if (gsBinCode)    { free(gsBinCode); }
+        if (gsBinProgData){ ralloc_free(gsBinProgData); }
+        if (gsCode)       { free(gsCode); }
+        if (gsProgData)   { ralloc_free(gsProgData); }
+        if (gsBinNir)     { ralloc_free(gsBinNir); }
+        if (gsNir)        { ralloc_free(gsNir); }
+        if (coordNir)     { ralloc_free(coordNir); }
+        if (vsNir)        { ralloc_free(vsNir); }
+        if (fsNir)        { ralloc_free(fsNir); }
+        ReleaseSRWLockExclusive(&Compiler->Lock);
+    };
+
     if (hasGs) {
-        gsNir = SpirvToPreparedNir(
-            Compiler->Compiler, GsSpirv, GsWords, MESA_SHADER_GEOMETRY, GsEntry, false, 0u, nullptr, &gsMaps, ErrBuf, ErrBufSize);
+        gsNir = GetOrPrepareStageNirLocked(
+            Compiler, GsSpirv, GsWords, MESA_SHADER_GEOMETRY, GsEntry, false, 0u, nullptr, &gsMaps, ErrBuf, ErrBufSize);
         if (!gsNir) {
-            ralloc_free(vsNir);
-            ReleaseSRWLockExclusive(&Compiler->Lock);
+            cleanupAll();
             return false;
         }
     }
 
-    nir_shader *fsNir = SpirvToPreparedNir(
-        Compiler->Compiler, FsSpirv, FsWords, MESA_SHADER_FRAGMENT, FsEntry, swBlend, alphaOnlyMask,
-        Key ? Key->ImageFormats : nullptr, &fsMaps, ErrBuf, ErrBufSize);
-    if (!fsNir) {
-        if (gsNir) ralloc_free(gsNir);
-        ralloc_free(vsNir);
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        return false;
-    }
-
-    /* 1. Compile Fragment Shader first so we get fs_prog_data->input_slots for upstream varying packing!
+    /* 1. Compile (or fetch cached) Fragment Shader first so we get fs_prog_data->input_slots!
      * V3D 7.1 has no fixed-function user clip plane hardware; extract active SV_ClipDistance planes
-     * from the last pre-rasterizer stage so v3d_nir_lower_fs_late emits clip discards. */
+     * from the last pre-rasterizer stage (peeking NirCache without cloning when warm). */
     uint8_t ucpEnables = 0u;
-    {
-        const nir_shader *lastGeomNir = (hasGs && gsNir) ? gsNir : vsNir;
-        nir_foreach_shader_out_variable(var, lastGeomNir) {
-            if (var->data.location == VARYING_SLOT_CLIP_DIST0) {
-                if (var->data.compact && glsl_type_is_array(var->type)) {
-                    unsigned len = glsl_get_length(var->type);
-                    if (len > 8u) len = 8u;
-                    ucpEnables |= (uint8_t)((((1u << len) - 1u) << var->data.location_frac) & 0xFFu);
-                } else {
-                    unsigned comps = glsl_get_vector_elements(var->type);
-                    if (comps == 0u) comps = 4u;
-                    ucpEnables |= (uint8_t)((((1u << comps) - 1u) << var->data.location_frac) & 0xFFu);
-                }
-            } else if (var->data.location == VARYING_SLOT_CLIP_DIST1) {
-                unsigned comps = glsl_get_vector_elements(var->type);
-                if (comps == 0u) comps = 4u;
-                ucpEnables |= (uint8_t)((((1u << comps) - 1u) << (4u + var->data.location_frac)) & 0xFFu);
-            }
+    if (hasGs) {
+        ucpEnables = gsMaps.UcpEnables;
+    } else if (canCacheVs &&
+               PeekStageMapsInNirCacheLocked(Compiler, VsSpirv, VsWords, vsCrc, MESA_SHADER_VERTEX, vsEp, &vsMaps)) {
+        ucpEnables = vsMaps.UcpEnables;
+    } else {
+        vsNir = GetOrPrepareStageNirLocked(
+            Compiler, VsSpirv, VsWords, MESA_SHADER_VERTEX, vsEp, false, 0u, nullptr, &vsMaps, ErrBuf, ErrBufSize);
+        if (!vsNir) {
+            cleanupAll();
+            return false;
         }
+        ucpEnables = vsMaps.UcpEnables;
     }
 
-    struct v3d_fs_key fsKey = {};
+    struct v3d_fs_key fsKey;
+    memset(&fsKey, 0, sizeof(fsKey));
     fsKey.base.sampler_is_32b = (Key && Key->SamplerIs32b != 0) ? Key->SamplerIs32b : 0xFFFFFFFFu;
     fsKey.cbufs               = (Key && Key->CbufMask != 0) ? Key->CbufMask : 0x1u;
     fsKey.swap_color_rb       = Key ? Key->SwapColorRbMask : 0u;
@@ -1570,54 +1977,56 @@ Vc7V3dCompileGraphicsSpirvEx(
         }
     }
 
-    struct v3d_prog_data *fsProgData = nullptr;
-    uint32_t fsCodeBytes = 0;
-    int progId = Compiler->NextProgramId++;
-    uint64_t *fsCode = v3d_compile(
-        Compiler->Compiler,
-        &fsKey.base,
-        &fsProgData,
-        fsNir,
-        QuietV3dDebug,
-        nullptr,
-        progId, 0,
-        &fsCodeBytes
-    );
-    if (!fsCode || !fsProgData) {
-        free(fsCode);
-        if (fsProgData) ralloc_free(fsProgData);
-        if (gsNir) ralloc_free(gsNir);
-        ralloc_free(vsNir);
-        ralloc_free(fsNir);
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        SetErr(ErrBuf, ErrBufSize, "v3d_compile(FS) failed");
-        return false;
+    if (canCacheFs) {
+        Vc7QpuStageCacheEntry *hit = FindQpuStageCacheLocked(
+            Compiler, Vc7QpuKindFs, FsSpirv, FsWords, fsCrc, fsEp,
+            &fsKey, sizeof(fsKey), swFlag, alphaOnlyMask, fsImgFormats);
+        if (hit != nullptr) {
+            fsCode      = hit->Code;
+            fsCodeBytes = hit->CodeBytes;
+            fsProgData  = hit->ProgData;
+            fsMaps      = hit->Maps;
+            fsFromCache = true;
+        }
+    }
+    if (!fsFromCache) {
+        fsNir = GetOrPrepareStageNirLocked(
+            Compiler, FsSpirv, FsWords, MESA_SHADER_FRAGMENT, fsEp, swBlend, alphaOnlyMask,
+            Key ? Key->ImageFormats : nullptr, &fsMaps, ErrBuf, ErrBufSize);
+        if (!fsNir) {
+            cleanupAll();
+            return false;
+        }
+        fsCode = v3d_compile(
+            Compiler->Compiler,
+            &fsKey.base,
+            &fsProgData,
+            fsNir,
+            QuietV3dDebug,
+            nullptr,
+            progId, 0,
+            &fsCodeBytes
+        );
+        if (!fsCode || !fsProgData) {
+            cleanupAll();
+            SetErr(ErrBuf, ErrBufSize, "v3d_compile(FS) failed");
+            return false;
+        }
     }
     struct v3d_fs_prog_data *fsData = (struct v3d_fs_prog_data *)fsProgData;
 
     /* 2. Optional Geometry Shader (RCL + BCL binning) matched to FS input_slots */
-    nir_shader *gsBinNir = nullptr;
-    struct v3d_prog_data *gsProgData = nullptr;
-    struct v3d_prog_data *gsBinProgData = nullptr;
-    uint64_t *gsCode = nullptr;
-    uint64_t *gsBinCode = nullptr;
-    uint32_t gsCodeBytes = 0, gsBinCodeBytes = 0;
-
     if (hasGs) {
         gsBinNir = nir_shader_clone(nullptr, gsNir);
         if (!gsBinNir) {
-            free(fsCode);
-            ralloc_free(fsProgData);
-            ralloc_free(gsNir);
-            ralloc_free(vsNir);
-            ralloc_free(fsNir);
-            ReleaseSRWLockExclusive(&Compiler->Lock);
+            cleanupAll();
             SetErr(ErrBuf, ErrBufSize, "Out of memory cloning GS NIR");
             return false;
         }
         const bool gsWritesPsiz = (gsNir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
 
-        struct v3d_gs_key gsKey = {};
+        struct v3d_gs_key gsKey;
+        memset(&gsKey, 0, sizeof(gsKey));
         gsKey.base.sampler_is_32b         = fsKey.base.sampler_is_32b;
         gsKey.base.is_last_geometry_stage = true;
         gsKey.is_coord                    = false;
@@ -1638,20 +2047,13 @@ Vc7V3dCompileGraphicsSpirvEx(
             &gsCodeBytes
         );
         if (!gsCode || !gsProgData) {
-            free(gsCode);
-            if (gsProgData) ralloc_free(gsProgData);
-            free(fsCode);
-            ralloc_free(fsProgData);
-            ralloc_free(gsBinNir);
-            ralloc_free(gsNir);
-            ralloc_free(vsNir);
-            ralloc_free(fsNir);
-            ReleaseSRWLockExclusive(&Compiler->Lock);
+            cleanupAll();
             SetErr(ErrBuf, ErrBufSize, "v3d_compile(GS) failed");
             return false;
         }
 
-        struct v3d_gs_key gsBinKey = {};
+        struct v3d_gs_key gsBinKey;
+        memset(&gsBinKey, 0, sizeof(gsBinKey));
         gsBinKey.base.sampler_is_32b         = fsKey.base.sampler_is_32b;
         gsBinKey.base.is_last_geometry_stage = true;
         gsBinKey.is_coord                    = true;
@@ -1669,137 +2071,138 @@ Vc7V3dCompileGraphicsSpirvEx(
             &gsBinCodeBytes
         );
         if (!gsBinCode || !gsBinProgData) {
-            free(gsBinCode);
-            if (gsBinProgData) ralloc_free(gsBinProgData);
-            free(gsCode);
-            ralloc_free(gsProgData);
-            free(fsCode);
-            ralloc_free(fsProgData);
-            ralloc_free(gsBinNir);
-            ralloc_free(gsNir);
-            ralloc_free(vsNir);
-            ralloc_free(fsNir);
-            ReleaseSRWLockExclusive(&Compiler->Lock);
+            cleanupAll();
             SetErr(ErrBuf, ErrBufSize, "v3d_compile(GS_BIN) failed");
             return false;
         }
     }
 
-    /* 3. Compile Vertex Shader (RCL) matched to GS (if present) or FS input_slots */
-    nir_shader *coordNir = nir_shader_clone(nullptr, vsNir);
-    if (!coordNir) {
-        if (gsBinCode) { free(gsBinCode); ralloc_free(gsBinProgData); }
-        if (gsCode)    { free(gsCode);    ralloc_free(gsProgData); }
-        free(fsCode);
-        ralloc_free(fsProgData);
-        if (gsBinNir) ralloc_free(gsBinNir);
-        if (gsNir)    ralloc_free(gsNir);
-        ralloc_free(vsNir);
-        ralloc_free(fsNir);
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        SetErr(ErrBuf, ErrBufSize, "Out of memory cloning VS NIR");
-        return false;
-    }
-    const bool vsWritesPsiz = (vsNir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
+    /* 3. Build VS & COORD lookup keys (per_vertex_point_size is a pure function of VsSpirv+vsEp) */
     const uint32_t shiftedVaSwapMask = Key
         ? (uint32_t)(((uint64_t)Key->VaSwapRbMask) << (uint32_t)VERT_ATTRIB_GENERIC0)
         : 0u;
 
-    struct v3d_vs_key vsKey = {};
-    vsKey.base.sampler_is_32b         = fsKey.base.sampler_is_32b;
-    vsKey.base.is_last_geometry_stage = !hasGs;
-    vsKey.is_coord                    = false;
-    vsKey.per_vertex_point_size       = vsWritesPsiz;
-    vsKey.va_swap_rb_mask             = shiftedVaSwapMask;
-    vsKey.clamp_color                 = Key ? Key->ClampColor : false;
+    struct v3d_vs_key vsLookupKey;
+    memset(&vsLookupKey, 0, sizeof(vsLookupKey));
+    vsLookupKey.base.sampler_is_32b         = fsKey.base.sampler_is_32b;
+    vsLookupKey.base.is_last_geometry_stage = !hasGs;
+    vsLookupKey.is_coord                    = false;
+    vsLookupKey.va_swap_rb_mask             = shiftedVaSwapMask;
+    vsLookupKey.clamp_color                 = Key ? Key->ClampColor : false;
     if (hasGs) {
         const struct v3d_gs_prog_data *gsData = (const struct v3d_gs_prog_data *)gsProgData;
-        vsKey.num_used_outputs = gsData->num_inputs;
+        vsLookupKey.num_used_outputs = gsData->num_inputs;
         for (uint32_t i = 0; i < gsData->num_inputs && i < V3D_MAX_ANY_STAGE_INPUTS; i++) {
-            vsKey.used_outputs[i] = gsData->input_slots[i];
+            vsLookupKey.used_outputs[i] = gsData->input_slots[i];
         }
     } else {
-        vsKey.num_used_outputs = fsData->num_inputs;
+        vsLookupKey.num_used_outputs = fsData->num_inputs;
         for (uint32_t i = 0; i < fsData->num_inputs && i < V3D_MAX_ANY_STAGE_INPUTS; i++) {
-            vsKey.used_outputs[i] = fsData->input_slots[i];
+            vsLookupKey.used_outputs[i] = fsData->input_slots[i];
         }
     }
 
-    struct v3d_prog_data *vsProgData = nullptr;
-    uint32_t vsCodeBytes = 0;
-    uint64_t *vsCode = v3d_compile(
-        Compiler->Compiler,
-        &vsKey.base,
-        &vsProgData,
-        vsNir,
-        QuietV3dDebug,
-        nullptr,
-        progId, 1,
-        &vsCodeBytes
-    );
-    if (!vsCode || !vsProgData) {
-        free(vsCode);
-        if (vsProgData) ralloc_free(vsProgData);
-        if (gsBinCode) { free(gsBinCode); ralloc_free(gsBinProgData); }
-        if (gsCode)    { free(gsCode);    ralloc_free(gsProgData); }
-        free(fsCode);
-        ralloc_free(fsProgData);
-        if (gsBinNir) ralloc_free(gsBinNir);
-        if (gsNir)    ralloc_free(gsNir);
-        ralloc_free(vsNir);
-        ralloc_free(coordNir);
-        ralloc_free(fsNir);
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        SetErr(ErrBuf, ErrBufSize, "v3d_compile(VS) failed");
-        return false;
-    }
-
-    /* 4. Compile Coordinate Shader (BCL binning) */
-    struct v3d_vs_key csKey = {};
-    csKey.base.sampler_is_32b         = vsKey.base.sampler_is_32b;
-    csKey.base.is_last_geometry_stage = !hasGs;
-    csKey.is_coord                    = true;
-    csKey.per_vertex_point_size       = vsWritesPsiz;
-    csKey.va_swap_rb_mask             = vsKey.va_swap_rb_mask;
+    struct v3d_vs_key csLookupKey;
+    memset(&csLookupKey, 0, sizeof(csLookupKey));
+    csLookupKey.base.sampler_is_32b         = vsLookupKey.base.sampler_is_32b;
+    csLookupKey.base.is_last_geometry_stage = !hasGs;
+    csLookupKey.is_coord                    = true;
+    csLookupKey.va_swap_rb_mask             = vsLookupKey.va_swap_rb_mask;
     if (hasGs) {
         const struct v3d_gs_prog_data *gsBinData = (const struct v3d_gs_prog_data *)gsBinProgData;
-        csKey.num_used_outputs = gsBinData->num_inputs;
+        csLookupKey.num_used_outputs = gsBinData->num_inputs;
         for (uint32_t i = 0; i < gsBinData->num_inputs && i < V3D_MAX_ANY_STAGE_INPUTS; i++) {
-            csKey.used_outputs[i] = gsBinData->input_slots[i];
+            csLookupKey.used_outputs[i] = gsBinData->input_slots[i];
         }
     } else {
-        csKey.num_used_outputs = 0;
+        csLookupKey.num_used_outputs = 0;
     }
 
-    struct v3d_prog_data *csProgData = nullptr;
-    uint32_t csCodeBytes = 0;
-    uint64_t *csCode = v3d_compile(
-        Compiler->Compiler,
-        &csKey.base,
-        &csProgData,
-        coordNir,
-        QuietV3dDebug,
-        nullptr,
-        progId, 2,
-        &csCodeBytes
-    );
-    if (!csCode || !csProgData) {
-        free(csCode);
-        if (csProgData) ralloc_free(csProgData);
-        free(vsCode);
-        ralloc_free(vsProgData);
-        if (gsBinCode) { free(gsBinCode); ralloc_free(gsBinProgData); }
-        if (gsCode)    { free(gsCode);    ralloc_free(gsProgData); }
-        free(fsCode);
-        ralloc_free(fsProgData);
-        if (gsBinNir) ralloc_free(gsBinNir);
-        if (gsNir)    ralloc_free(gsNir);
-        ralloc_free(vsNir);
-        ralloc_free(coordNir);
-        ralloc_free(fsNir);
-        ReleaseSRWLockExclusive(&Compiler->Lock);
-        SetErr(ErrBuf, ErrBufSize, "v3d_compile(COORD) failed");
-        return false;
+    if (canCacheVs) {
+        Vc7QpuStageCacheEntry *vsHit = FindQpuStageCacheLocked(
+            Compiler, Vc7QpuKindVs, VsSpirv, VsWords, vsCrc, vsEp,
+            &vsLookupKey, sizeof(vsLookupKey), 0u, 0u, nullptr);
+        if (vsHit != nullptr) {
+            vsCode      = vsHit->Code;
+            vsCodeBytes = vsHit->CodeBytes;
+            vsProgData  = vsHit->ProgData;
+            vsMaps      = vsHit->Maps;
+            vsFromCache = true;
+        }
+        Vc7QpuStageCacheEntry *csHit = FindQpuStageCacheLocked(
+            Compiler, Vc7QpuKindCoord, VsSpirv, VsWords, vsCrc, vsEp,
+            &csLookupKey, sizeof(csLookupKey), 0u, 0u, nullptr);
+        if (csHit != nullptr) {
+            csCode      = csHit->Code;
+            csCodeBytes = csHit->CodeBytes;
+            csProgData  = csHit->ProgData;
+            if (!vsFromCache) {
+                vsMaps = csHit->Maps;
+            }
+            csFromCache = true;
+        }
+    }
+
+    if (!vsFromCache || !csFromCache) {
+        if (vsNir == nullptr) {
+            vsNir = GetOrPrepareStageNirLocked(
+                Compiler, VsSpirv, VsWords, MESA_SHADER_VERTEX, vsEp, false, 0u, nullptr, &vsMaps, ErrBuf, ErrBufSize);
+            if (!vsNir) {
+                cleanupAll();
+                return false;
+            }
+        }
+        const bool vsWritesPsiz = (vsNir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
+
+        if (!vsFromCache && !csFromCache) {
+            coordNir = nir_shader_clone(nullptr, vsNir);
+            if (!coordNir) {
+                cleanupAll();
+                SetErr(ErrBuf, ErrBufSize, "Out of memory cloning VS NIR");
+                return false;
+            }
+        }
+
+        if (!vsFromCache) {
+            struct v3d_vs_key vsKey = vsLookupKey;
+            vsKey.per_vertex_point_size = vsWritesPsiz;
+            vsCode = v3d_compile(
+                Compiler->Compiler,
+                &vsKey.base,
+                &vsProgData,
+                vsNir,
+                QuietV3dDebug,
+                nullptr,
+                progId, 1,
+                &vsCodeBytes
+            );
+            if (!vsCode || !vsProgData) {
+                cleanupAll();
+                SetErr(ErrBuf, ErrBufSize, "v3d_compile(VS) failed");
+                return false;
+            }
+        }
+
+        if (!csFromCache) {
+            nir_shader *coordInput = coordNir ? coordNir : vsNir;
+            struct v3d_vs_key csKey = csLookupKey;
+            csKey.per_vertex_point_size = vsWritesPsiz;
+            csCode = v3d_compile(
+                Compiler->Compiler,
+                &csKey.base,
+                &csProgData,
+                coordInput,
+                QuietV3dDebug,
+                nullptr,
+                progId, 2,
+                &csCodeBytes
+            );
+            if (!csCode || !csProgData) {
+                cleanupAll();
+                SetErr(ErrBuf, ErrBufSize, "v3d_compile(COORD) failed");
+                return false;
+            }
+        }
     }
 
     /* Compute V3D 7.1 VPM allocation config via Mesa v3d_compute_vpm_config */
@@ -1847,20 +2250,33 @@ Vc7V3dCompileGraphicsSpirvEx(
     OutProg->VpmGd         = vpmVs.Gd;
     OutProg->VpmGv         = vpmVs.Gv;
 
-    free(csCode);
-    free(vsCode);
-    free(fsCode);
-    if (gsBinCode) { free(gsBinCode); ralloc_free(gsBinProgData); }
-    if (gsCode)    { free(gsCode);    ralloc_free(gsProgData); }
-    ralloc_free(csProgData);
-    ralloc_free(vsProgData);
-    ralloc_free(fsProgData);
-    if (gsBinNir) ralloc_free(gsBinNir);
-    if (gsNir)    ralloc_free(gsNir);
-    ralloc_free(vsNir);
-    ralloc_free(coordNir);
-    ralloc_free(fsNir);
-    ReleaseSRWLockExclusive(&Compiler->Lock);
+    /* Insert newly-compiled stages AFTER CopyProgDataToBinary completes so LRU eviction
+     * can never touch an in-flight pointer. */
+    if (copyOk) {
+        if (!fsFromCache && canCacheFs &&
+            InsertQpuStageCacheLocked(
+                Compiler, Vc7QpuKindFs, FsSpirv, FsWords, fsCrc, fsEp,
+                &fsKey, sizeof(fsKey), swFlag, alphaOnlyMask, fsImgFormats,
+                fsCode, fsCodeBytes, fsProgData, &fsMaps)) {
+            fsFromCache = true;
+        }
+        if (!vsFromCache && canCacheVs &&
+            InsertQpuStageCacheLocked(
+                Compiler, Vc7QpuKindVs, VsSpirv, VsWords, vsCrc, vsEp,
+                &vsLookupKey, sizeof(vsLookupKey), 0u, 0u, nullptr,
+                vsCode, vsCodeBytes, vsProgData, &vsMaps)) {
+            vsFromCache = true;
+        }
+        if (!csFromCache && canCacheVs &&
+            InsertQpuStageCacheLocked(
+                Compiler, Vc7QpuKindCoord, VsSpirv, VsWords, vsCrc, vsEp,
+                &csLookupKey, sizeof(csLookupKey), 0u, 0u, nullptr,
+                csCode, csCodeBytes, csProgData, &vsMaps)) {
+            csFromCache = true;
+        }
+    }
+
+    cleanupAll();
     if (!copyOk) {
         Vc7V3dFreeGraphics(OutProg);
         SetErr(ErrBuf, ErrBufSize, "Out of memory copying QPU graphics binary");
@@ -1978,8 +2394,8 @@ Vc7V3dCompileComputeSpirvEx(
 
     AcquireSRWLockExclusive(&Compiler->Lock);
     Vc7StageMaps csMaps = {};
-    nir_shader *csNir = SpirvToPreparedNir(
-        Compiler->Compiler, CsSpirv, CsWords, MESA_SHADER_COMPUTE, CsEntry, false, 0u,
+    nir_shader *csNir = GetOrPrepareStageNirLocked(
+        Compiler, CsSpirv, CsWords, MESA_SHADER_COMPUTE, CsEntry, false, 0u,
         Key ? Key->ImageFormats : nullptr, &csMaps, ErrBuf, ErrBufSize);
     if (!csNir) {
         ReleaseSRWLockExclusive(&Compiler->Lock);
@@ -2139,24 +2555,38 @@ struct Vc7BlobHeader {
     uint32_t VpmGsWidth,    VpmGd,    VpmGv;
 };
 
+static size_t
+QpuBinSerializedSize(const VC7_QPU_BINARY &Bin)
+{
+    size_t n = sizeof(VC7_QPU_BINARY);
+    if (Bin.CodeBytes > 0u && Bin.Code != nullptr) {
+        n += (size_t)Bin.CodeBytes;
+    }
+    if (Bin.UniformCount > 0u && Bin.UniformContents != nullptr && Bin.UniformData != nullptr) {
+        n += (size_t)Bin.UniformCount * 2u * sizeof(uint32_t);
+    }
+    return n;
+}
+
 static void
-AppendQpuBin(std::vector<uint8_t> &Out, const VC7_QPU_BINARY &Bin)
+WriteQpuBin(uint8_t *Dst, size_t &Off, const VC7_QPU_BINARY &Bin)
 {
     VC7_QPU_BINARY hdr = Bin;
     hdr.Code = nullptr;
     hdr.UniformContents = nullptr;
     hdr.UniformData = nullptr;
-    const uint8_t *p = (const uint8_t *)&hdr;
-    Out.insert(Out.end(), p, p + sizeof(hdr));
-    if (Bin.CodeBytes > 0 && Bin.Code != nullptr) {
-        const uint8_t *c = (const uint8_t *)Bin.Code;
-        Out.insert(Out.end(), c, c + Bin.CodeBytes);
+    memcpy(Dst + Off, &hdr, sizeof(hdr));
+    Off += sizeof(hdr);
+    if (Bin.CodeBytes > 0u && Bin.Code != nullptr) {
+        memcpy(Dst + Off, Bin.Code, Bin.CodeBytes);
+        Off += Bin.CodeBytes;
     }
-    if (Bin.UniformCount > 0 && Bin.UniformContents != nullptr && Bin.UniformData != nullptr) {
-        const uint8_t *uc = (const uint8_t *)Bin.UniformContents;
-        const uint8_t *ud = (const uint8_t *)Bin.UniformData;
-        Out.insert(Out.end(), uc, uc + Bin.UniformCount * sizeof(uint32_t));
-        Out.insert(Out.end(), ud, ud + Bin.UniformCount * sizeof(uint32_t));
+    if (Bin.UniformCount > 0u && Bin.UniformContents != nullptr && Bin.UniformData != nullptr) {
+        const size_t ub = (size_t)Bin.UniformCount * sizeof(uint32_t);
+        memcpy(Dst + Off, Bin.UniformContents, ub);
+        Off += ub;
+        memcpy(Dst + Off, Bin.UniformData, ub);
+        Off += ub;
     }
 }
 
@@ -2203,19 +2633,34 @@ extern "C" bool
 Vc7V3dSerializeGraphics(const VC7_COMPILED_GRAPHICS *Prog, uint8_t **OutBlob, uint32_t *OutBytes)
 {
     if (!Prog || !OutBlob || !OutBytes) return false;
-    std::vector<uint8_t> buf(sizeof(Vc7BlobHeader), 0u);
-    AppendQpuBin(buf, Prog->Coord);
-    AppendQpuBin(buf, Prog->Vs);
-    AppendQpuBin(buf, Prog->Fs);
+    size_t totalBytes = sizeof(Vc7BlobHeader) +
+                        QpuBinSerializedSize(Prog->Coord) +
+                        QpuBinSerializedSize(Prog->Vs) +
+                        QpuBinSerializedSize(Prog->Fs);
     if (Prog->HasGs) {
-        AppendQpuBin(buf, Prog->GsBin);
-        AppendQpuBin(buf, Prog->Gs);
+        totalBytes += QpuBinSerializedSize(Prog->GsBin) +
+                      QpuBinSerializedSize(Prog->Gs);
+    }
+    if (totalBytes > (size_t)UINT32_MAX) {
+        return false;
+    }
+
+    uint8_t *out = (uint8_t *)malloc(totalBytes);
+    if (!out) return false;
+
+    size_t off = sizeof(Vc7BlobHeader);
+    WriteQpuBin(out, off, Prog->Coord);
+    WriteQpuBin(out, off, Prog->Vs);
+    WriteQpuBin(out, off, Prog->Fs);
+    if (Prog->HasGs) {
+        WriteQpuBin(out, off, Prog->GsBin);
+        WriteQpuBin(out, off, Prog->Gs);
     }
 
     Vc7BlobHeader hdr = {};
     hdr.Magic         = VC7_BLOB_MAGIC;
     hdr.Version       = VC7_BLOB_VERSION;
-    hdr.TotalBytes    = (uint32_t)buf.size();
+    hdr.TotalBytes    = (uint32_t)totalBytes;
     hdr.HasGs         = Prog->HasGs ? 1u : 0u;
     hdr.VpmBinAs      = Prog->VpmBinAs;
     hdr.VpmBinVc      = Prog->VpmBinVc;
@@ -2229,14 +2674,11 @@ Vc7V3dSerializeGraphics(const VC7_COMPILED_GRAPHICS *Prog, uint8_t **OutBlob, ui
     hdr.VpmGsWidth    = Prog->VpmGsWidth;
     hdr.VpmGd         = Prog->VpmGd;
     hdr.VpmGv         = Prog->VpmGv;
-    hdr.Crc32         = util_hash_crc32(buf.data() + sizeof(hdr), buf.size() - sizeof(hdr));
-    memcpy(buf.data(), &hdr, sizeof(hdr));
+    hdr.Crc32         = util_hash_crc32(out + sizeof(hdr), totalBytes - sizeof(hdr));
+    memcpy(out, &hdr, sizeof(hdr));
 
-    uint8_t *out = (uint8_t *)malloc(buf.size());
-    if (!out) return false;
-    memcpy(out, buf.data(), buf.size());
-    *OutBlob = out;
-    *OutBytes = (uint32_t)buf.size();
+    *OutBlob  = out;
+    *OutBytes = (uint32_t)totalBytes;
     return true;
 }
 
@@ -2306,21 +2748,25 @@ Vc7V3dSerializeCompute(const VC7_COMPILED_COMPUTE *Prog, uint8_t **OutBlob, uint
     *OutBlob = nullptr;
     *OutBytes = 0;
 
-    std::vector<uint8_t> buf(sizeof(Vc7ComputeBlobHeader), 0u);
-    AppendQpuBin(buf, Prog->Cs);
+    size_t totalBytes = sizeof(Vc7ComputeBlobHeader) + QpuBinSerializedSize(Prog->Cs);
+    if (totalBytes > (size_t)UINT32_MAX) {
+        return false;
+    }
+    uint8_t *out = (uint8_t *)malloc(totalBytes);
+    if (!out) return false;
+
+    size_t off = sizeof(Vc7ComputeBlobHeader);
+    WriteQpuBin(out, off, Prog->Cs);
 
     Vc7ComputeBlobHeader hdr = {};
     hdr.Magic      = VC7_COMPUTE_BLOB_MAGIC;
     hdr.Version    = VC7_COMPUTE_BLOB_VERSION;
-    hdr.TotalBytes = (uint32_t)buf.size();
-    hdr.Crc32      = util_hash_crc32(buf.data() + sizeof(hdr), buf.size() - sizeof(hdr));
-    memcpy(buf.data(), &hdr, sizeof(hdr));
+    hdr.TotalBytes = (uint32_t)totalBytes;
+    hdr.Crc32      = util_hash_crc32(out + sizeof(hdr), totalBytes - sizeof(hdr));
+    memcpy(out, &hdr, sizeof(hdr));
 
-    uint8_t *out = (uint8_t *)malloc(buf.size());
-    if (!out) return false;
-    memcpy(out, buf.data(), buf.size());
-    *OutBlob = out;
-    *OutBytes = (uint32_t)buf.size();
+    *OutBlob  = out;
+    *OutBytes = (uint32_t)totalBytes;
     return true;
 }
 

@@ -179,6 +179,9 @@ static HRESULT LockResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, BOOL DoNotWai
     if (Bo->Locked && Bo->CpuPtr) {
         return S_OK;
     }
+    if (Dev->DeviceLost) {
+        return D3DDDIERR_DEVICEREMOVED;
+    }
     if (!Bo->Resident) {
         (void)Vc7UmdEnsureBoResident(Dev, Bo);
     }
@@ -186,12 +189,12 @@ static HRESULT LockResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, BOOL DoNotWai
     memset(&lk, 0, sizeof(lk));
     lk.hAllocation = Bo->hAllocation;
     HRESULT hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lk);
-    if ((FAILED(hr) || !lk.pData) && !DoNotWait &&
+    if ((FAILED(hr) || !lk.pData) && !DoNotWait && !Dev->DeviceLost && !Vc7UmdIsDeviceRemovedHr(hr) &&
         (hr == (HRESULT)0xC01E010CL || hr == E_OUTOFMEMORY || hr == (HRESULT)0xC0000017L)) {
         /* Under heavy system page trimming (e.g. Driver Verifier Force IRQL / MmTrim),
          * VidMm Lock2 on large Segment 2 staging surfaces can transiently return
          * STATUS_GRAPHICS_CANT_LOCK_MEMORY; re-pin residency and retry with brief backoff. */
-        for (UINT32 retry = 0u; retry < 6u && (FAILED(hr) || !lk.pData); ++retry) {
+        for (UINT32 retry = 0u; retry < 6u && (FAILED(hr) || !lk.pData) && !Dev->DeviceLost; ++retry) {
             Sleep(2u + retry * 2u);
             if (Dev->KTCallbacks.pfnMakeResidentCb && Dev->hPagingQueue) {
                 D3DDDI_MAKERESIDENT mr;
@@ -200,7 +203,7 @@ static HRESULT LockResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, BOOL DoNotWai
                 mr.NumAllocations = 1;
                 mr.AllocationList = &Bo->hAllocation;
                 HRESULT hrMr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
-                if ((SUCCEEDED(hrMr) || hrMr == E_PENDING || hrMr == STATUS_PENDING) &&
+                if ((SUCCEEDED(hrMr) || Vc7UmdIsPendingHr(hrMr)) &&
                     mr.PagingFenceValue > 0ull) {
                     (void)Vc7UmdWaitPagingFence(Dev, mr.PagingFenceValue);
                 }
@@ -208,9 +211,16 @@ static HRESULT LockResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, BOOL DoNotWai
             memset(&lk, 0, sizeof(lk));
             lk.hAllocation = Bo->hAllocation;
             hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lk);
+            if (Vc7UmdIsDeviceRemovedHr(hr)) {
+                break;
+            }
         }
     }
     if (FAILED(hr) || !lk.pData) {
+        if (Vc7UmdIsDeviceRemovedHr(hr) || Dev->DeviceLost) {
+            Dev->DeviceLost = TRUE;
+            return D3DDDIERR_DEVICEREMOVED;
+        }
         return DoNotWait ? DXGI_DDI_ERR_WASSTILLDRAWING : E_OUTOFMEMORY;
     }
     Bo->CpuPtr = lk.pData;
@@ -260,19 +270,27 @@ static HRESULT MakeResidentAndMapBo(
     mr.AllocationList = &OutBo->hAllocation;
 
     HRESULT hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
-    BOOL mrPending = (hr == E_PENDING || hr == STATUS_PENDING);
-    if (FAILED(hr) && !mrPending && Tier == Vc7TierCachedReadback) {
-        for (UINT32 retry = 0u; retry < 4u && FAILED(hr) && !mrPending; ++retry) {
+    BOOL mrPending = Vc7UmdIsPendingHr(hr);
+    if (FAILED(hr) && !mrPending && Tier == Vc7TierCachedReadback &&
+        !Dev->DeviceLost && !Vc7UmdIsDeviceRemovedHr(hr)) {
+        for (UINT32 retry = 0u; retry < 4u && FAILED(hr) && !mrPending && !Dev->DeviceLost; ++retry) {
             Sleep(2u + retry * 2u);
             memset(&mr, 0, sizeof(mr));
             mr.hPagingQueue   = Dev->hPagingQueue;
             mr.NumAllocations = 1;
             mr.AllocationList = &OutBo->hAllocation;
             hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
-            mrPending = (hr == E_PENDING || hr == STATUS_PENDING);
+            mrPending = Vc7UmdIsPendingHr(hr);
+            if (Vc7UmdIsDeviceRemovedHr(hr)) {
+                break;
+            }
         }
     }
     if (FAILED(hr) && !mrPending) {
+        if (Vc7UmdIsDeviceRemovedHr(hr) || Dev->DeviceLost) {
+            Dev->DeviceLost = TRUE;
+            return D3DDDIERR_DEVICEREMOVED;
+        }
         return E_OUTOFMEMORY;
     }
     OutBo->Resident = TRUE;
@@ -294,7 +312,7 @@ static HRESULT MakeResidentAndMapBo(
     mapVa.Protection.Write = 1;
 
     hr = Dev->KTCallbacks.pfnMapGpuVirtualAddressCb(Dev->hRTDevice.handle, &mapVa);
-    BOOL mapPending = (hr == E_PENDING || hr == STATUS_PENDING);
+    BOOL mapPending = Vc7UmdIsPendingHr(hr);
     if (FAILED(hr) && !mapPending) {
         return hr;
     }
@@ -2968,12 +2986,30 @@ extern "C" VOID APIENTRY Vc7CheckCounter(
     (void)Query;
     if (pCounterType) { *pCounterType = (D3D10DDI_COUNTER_TYPE)0; }
     if (pActiveCounters) { *pActiveCounters = 0u; }
-    if (pName && pNameLength && *pNameLength > 0u) { pName[0] = '\0'; }
-    if (pNameLength) { *pNameLength = 0u; }
-    if (pUnits && pUnitsLength && *pUnitsLength > 0u) { pUnits[0] = '\0'; }
-    if (pUnitsLength) { *pUnitsLength = 0u; }
-    if (pDescription && pDescriptionLength && *pDescriptionLength > 0u) { pDescription[0] = '\0'; }
-    if (pDescriptionLength) { *pDescriptionLength = 0u; }
+
+    if (pName && pNameLength && *pNameLength > 0u) {
+        pName[0]     = '\0';
+        *pNameLength = 1u;
+    } else {
+        if (pNameLength) { *pNameLength = pName ? 0u : 1u; }
+        if (pName)       { _Analysis_assume_nullterminated_(pName); }
+    }
+
+    if (pUnits && pUnitsLength && *pUnitsLength > 0u) {
+        pUnits[0]     = '\0';
+        *pUnitsLength = 1u;
+    } else {
+        if (pUnitsLength) { *pUnitsLength = pUnits ? 0u : 1u; }
+        if (pUnits)       { _Analysis_assume_nullterminated_(pUnits); }
+    }
+
+    if (pDescription && pDescriptionLength && *pDescriptionLength > 0u) {
+        pDescription[0]     = '\0';
+        *pDescriptionLength = 1u;
+    } else {
+        if (pDescriptionLength) { *pDescriptionLength = pDescription ? 0u : 1u; }
+        if (pDescription)       { _Analysis_assume_nullterminated_(pDescription); }
+    }
 }
 
 /* =========================================================================
@@ -3155,7 +3191,8 @@ extern "C" VOID APIENTRY Vc7OpenResource(
                 res->ArraySize, res->IsCube ? true : false,
                 false, 1u,
                 res->InternalFormat, true, &res->Layout)) {
-            Vc7UmdSetError(dev, E_FAIL);
+            res->Magic = 0u;
+            Vc7UmdSetError(dev, E_INVALIDARG);
             return;
         }
         res->TilingMode = res->Layout.Slices[0].Tiling;
@@ -3291,27 +3328,44 @@ extern "C" VOID APIENTRY Vc7DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_H
         res->DecoderSysBuf = NULL;
     }
 
-    /* Wait for any pending Node 1 (HEVC) or Node 0 (V3D) GPU work referencing this resource */
-    BOOL waitedGpu = FALSE;
-    if (res->IsHevcDpb) {
-        (void)Vc7UmdFlushCommandStream(dev, TRUE);
-        waitedGpu = TRUE;
-    }
-    if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
-        (void)Vc7UmdWaitHevcFenceCpu(dev, res, 0xFFFFFFFFu);
-        waitedGpu = TRUE;
+    /* Wait for any genuinely in-flight Node 1 (HEVC) or Node 0 (V3D) GPU work referencing
+     * this resource. Never call Sleep(1) (~15.6 ms) on already-retired resources or during TDR! */
+    BOOL actuallyWaitedGpu = FALSE;
+    if (!dev->DeviceLost) {
+        if (res->IsHevcDpb) {
+            BOOL hadPendingNode0 = dev->RingInitialized &&
+                                   (dev->ActivePass.Active ||
+                                    dev->Ring[dev->CurRingSlot].PacketCount > 0u ||
+                                    (dev->NextFenceValue > 0ull &&
+                                     (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < dev->NextFenceValue)));
+            (void)Vc7UmdFlushCommandStream(dev, TRUE);
+            if (hadPendingNode0) {
+                actuallyWaitedGpu = TRUE;
+            }
+        }
+        if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
+            BOOL hevcBusy = (!res->LastHevcFenceCpuVa ||
+                             *(volatile UINT64 *)res->LastHevcFenceCpuVa < res->LastHevcWriteFence);
+            (void)Vc7UmdWaitHevcFenceCpu(dev, res, 0xFFFFFFFFu);
+            if (hevcBusy) {
+                actuallyWaitedGpu = TRUE;
+            }
+        }
     }
     if (res->IsHevcDpb) {
         UnlinkHevcDpbResource(dev, res);
     }
-    UINT64 waitFence = (res->LastWriteFence > res->LastReadFence)
-        ? res->LastWriteFence : res->LastReadFence;
-    if (waitFence > 0ull) {
-        (void)Vc7UmdWaitFenceValue(dev, waitFence);
-        waitedGpu = TRUE;
-    }
-    if (waitedGpu) {
-        Sleep(1);
+    if (!dev->DeviceLost) {
+        UINT64 waitFence = (res->LastWriteFence > res->LastReadFence)
+            ? res->LastWriteFence : res->LastReadFence;
+        if (waitFence > 0ull &&
+            (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < waitFence)) {
+            (void)Vc7UmdWaitFenceValue(dev, waitFence);
+            actuallyWaitedGpu = TRUE;
+        }
+        if (actuallyWaitedGpu && !dev->DeviceLost) {
+            Vc7UmdYieldShortWait(dev);
+        }
     }
 
     DestroyResourceAllocation(dev, res);
@@ -3399,7 +3453,10 @@ static void MarkDynamicBufferDirty(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *
     if (Res->BindFlags & D3D10_DDI_BIND_INDEX_BUFFER) {
         Dev->DirtyFlags |= VC7_DIRTY_IB;
     }
-    if (Res->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) {
+    if ((Res->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0u &&
+        (Dev->State.VsStage.MaxSrvBoundPlus1 > 0u ||
+         Dev->State.PsStage.MaxSrvBoundPlus1 > 0u ||
+         Dev->State.GsStage.MaxSrvBoundPlus1 > 0u)) {
         Dev->DirtyFlags |= VC7_DIRTY_SRV;
     }
 }
@@ -3434,11 +3491,18 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
     D3D10_DDI_MAP MapType, UINT MapFlags, _Out_ D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)
 {
     (void)SubResource;
+    if (pMappedSubResource) {
+        memset(pMappedSubResource, 0, sizeof(*pMappedSubResource));
+    }
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
     VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hResource.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC || !res ||
         res->Magic != VC7_UMD_RESOURCE_MAGIC || !pMappedSubResource) {
         Vc7UmdSetError(dev, E_INVALIDARG);
+        return;
+    }
+    if (dev->DeviceLost) {
+        Vc7UmdSetError(dev, D3DDDIERR_DEVICEREMOVED);
         return;
     }
 
@@ -3483,10 +3547,11 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
         }
     }
 
-    /* 2. Zero-copy persistent 4-slot BO ring for > 16 KB streaming DYNAMIC VB/IBs (ANGLE & Skia GaneshGL):
+    /* 2. Zero-copy persistent 16-slot BO ring for > 16 KB streaming DYNAMIC VB/IBs (ANGLE, Dolphin & Skia GaneshGL):
      *    Eliminates cross-frame MapNoOverwrite WC memcpy stalls completely! */
     if (IsStreamingBoRingBuffer(res) && dev->RingInitialized) {
         BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
+        D3DGPU_VIRTUAL_ADDRESS prevGpuVa = res->ActiveGpuVa;
         Vc7UmdUntrackArenaRenamed(dev, res);
         res->ArenaRenamed      = FALSE;
         res->MappedViaCbShadow = FALSE;
@@ -3544,8 +3609,9 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
                         Vc7UmdSetError(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
                         return;
                     }
-                    if (FAILED(Vc7UmdWaitFenceValue(dev, waitF))) {
-                        Vc7UmdSetError(dev, E_FAIL);
+                    HRESULT hrWait = Vc7UmdWaitFenceValue(dev, waitF);
+                    if (FAILED(hrWait)) {
+                        Vc7UmdSetError(dev, hrWait);
                         return;
                     }
                 }
@@ -3574,7 +3640,9 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
         pMappedSubResource->pData      = res->Bo.CpuPtr;
         pMappedSubResource->RowPitch   = (UINT)res->SizeBytes;
         pMappedSubResource->DepthPitch = (UINT)res->SizeBytes;
-        MarkDynamicBufferDirty(dev, res);
+        if (res->ActiveGpuVa != prevGpuVa) {
+            MarkDynamicBufferDirty(dev, res);
+        }
         return;
     }
 
@@ -3586,11 +3654,18 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapNoOverwrite(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT SubResource,
     D3D10_DDI_MAP MapType, UINT MapFlags, _Out_ D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)
 {
+    if (pMappedSubResource) {
+        memset(pMappedSubResource, 0, sizeof(*pMappedSubResource));
+    }
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
     VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hResource.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC || !res ||
         res->Magic != VC7_UMD_RESOURCE_MAGIC || !pMappedSubResource) {
         Vc7UmdSetError(dev, E_INVALIDARG);
+        return;
+    }
+    if (dev->DeviceLost) {
+        Vc7UmdSetError(dev, D3DDDIERR_DEVICEREMOVED);
         return;
     }
 
@@ -3717,6 +3792,9 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT SubResource,
     D3D10_DDI_MAP MapType, UINT MapFlags, _Out_ D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)
 {
+    if (pMappedSubResource) {
+        memset(pMappedSubResource, 0, sizeof(*pMappedSubResource));
+    }
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
     VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hResource.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC || !res ||
@@ -3724,8 +3802,10 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
         Vc7UmdSetError(dev, E_INVALIDARG);
         return;
     }
-
-    memset(pMappedSubResource, 0, sizeof(*pMappedSubResource));
+    if (dev->DeviceLost) {
+        Vc7UmdSetError(dev, D3DDDIERR_DEVICEREMOVED);
+        return;
+    }
 
     if (res->DecoderSysBuf != NULL) {
         res->MapRefCount++;

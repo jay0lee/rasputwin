@@ -54,8 +54,12 @@ extern "C" VOID Vc7UmdYieldShortWait(VC7_UMD_DEVICE *Dev)
     }
     if (!Dev->HiWaitTimerTried) {
         Dev->HiWaitTimerTried = TRUE;
+        const DWORD kTimerAccess = TIMER_MODIFY_STATE | SYNCHRONIZE;
         HANDLE h = CreateWaitableTimerExW(
-            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, kTimerAccess);
+        if (h == NULL) {
+            h = CreateWaitableTimerExW(NULL, NULL, 0u, kTimerAccess);
+        }
         if (h != NULL) {
             if (InterlockedCompareExchangePointer(&Dev->hHiWaitTimer, h, NULL) != NULL) {
                 CloseHandle(h);
@@ -84,6 +88,9 @@ static inline BOOL Vc7UmdSpinPollFenceVa(
     if (*FenceVa >= TargetValue) {
         return TRUE;
     }
+    if (Dev && Dev->DeviceLost) {
+        return FALSE;
+    }
 
     /* Fast user-mode spin up to ~200 us, then brief cached high-res timer yields up to 12 ms
      * (< 1 VSync frame) before falling back to kernel WaitForSynchronizationObjectFromCpuCb. */
@@ -104,6 +111,9 @@ static inline BOOL Vc7UmdSpinPollFenceVa(
             if (spinTicks < 1LL) spinTicks = 1LL;
             if (maxTicks < spinTicks) maxTicks = spinTicks;
             do {
+                if (Dev && Dev->DeviceLost) {
+                    return FALSE;
+                }
                 for (UINT32 spin = 0; spin < 64u; ++spin) {
                     if (*FenceVa >= TargetValue) {
                         return TRUE;
@@ -136,6 +146,9 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     if (Vc7UmdSpinPollFenceVa(Dev, Dev->pPagingFenceCpuVa, TargetValue)) {
         return S_OK;
     }
+    if (Dev->DeviceLost) {
+        return D3DDDIERR_DEVICEREMOVED;
+    }
     if (!Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
         return E_FAIL;
     }
@@ -146,7 +159,12 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     wait.ObjectHandleArray = &Dev->hPagingFence;
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
-    return Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
+        Dev->DeviceLost = TRUE;
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+    return hrWait;
 }
 
 extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
@@ -169,6 +187,9 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
     if (Vc7UmdSpinPollFenceVa(Dev, Dev->pFenceCpuVa, TargetValue)) {
         return S_OK;
     }
+    if (Dev->DeviceLost) {
+        return D3DDDIERR_DEVICEREMOVED;
+    }
     if (!Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
         return E_FAIL;
     }
@@ -179,7 +200,12 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
     wait.ObjectHandleArray = &Dev->hMonitoredFence;
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
-    return Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
+        Dev->DeviceLost = TRUE;
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+    return hrWait;
 }
 
 /* =========================================================================
@@ -248,7 +274,7 @@ extern "C" HRESULT Vc7UmdBoCreate(
     mr.NumAllocations = 1;
     mr.AllocationList = &OutBo->hAllocation;
     hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
-    BOOL mrPending = (hr == E_PENDING || hr == STATUS_PENDING);
+    BOOL mrPending = Vc7UmdIsPendingHr(hr);
     if (FAILED(hr) && !mrPending) {
         Vc7UmdBoDestroy(Dev, OutBo);
         return hr;
@@ -274,7 +300,7 @@ extern "C" HRESULT Vc7UmdBoCreate(
     mapVa.Protection.Write  = 1;
 
     hr = Dev->KTCallbacks.pfnMapGpuVirtualAddressCb(Dev->hRTDevice.handle, &mapVa);
-    BOOL mapPending = (hr == E_PENDING || hr == STATUS_PENDING);
+    BOOL mapPending = Vc7UmdIsPendingHr(hr);
     if (FAILED(hr) && !mapPending) {
         Vc7UmdBoDestroy(Dev, OutBo);
         return hr;
@@ -351,7 +377,7 @@ extern "C" HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
     mr.NumAllocations = 1u;
     mr.AllocationList = &Bo->hAllocation;
     HRESULT hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
-    BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+    BOOL pending = Vc7UmdIsPendingHr(hr);
     if (FAILED(hr) && !pending) {
         return E_OUTOFMEMORY;
     }
@@ -417,11 +443,17 @@ extern "C" VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
  * Persistent QPU ShaderSlab Allocator (2 MB WC Slabs)
  * ========================================================================= */
 
-static HRESULT Vc7UmdShaderSlabAddLocked(VC7_UMD_DEVICE *Dev, UINT32 MinBytes)
+static HRESULT Vc7UmdShaderSlabAddLocked(_In_ VC7_UMD_DEVICE *Dev, UINT32 MinBytes)
 {
-    UINT64 allocBytes = (MinBytes > VC7_UMD_SHADER_SLAB_BYTES)
+    if (!Dev) {
+        return E_INVALIDARG;
+    }
+    UINT32 slabFloor = (Dev->SlabHead == NULL)
+        ? VC7_UMD_SHADER_SLAB_INIT_BYTES
+        : VC7_UMD_SHADER_SLAB_BYTES;
+    UINT64 allocBytes = (MinBytes > slabFloor)
         ? AlignUp64((UINT64)MinBytes, 4096ull)
-        : (UINT64)VC7_UMD_SHADER_SLAB_BYTES;
+        : (UINT64)slabFloor;
 
     VC7_SHADER_SLAB *slab = (VC7_SHADER_SLAB *)HeapAlloc(
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VC7_SHADER_SLAB));
@@ -464,6 +496,10 @@ extern "C" HRESULT Vc7UmdShaderSlabUpload(
         }
         slab       = Dev->SlabHead;
         alignedOff = 0u;
+    }
+    if (!slab || !slab->Bo.CpuPtr) {
+        ReleaseSRWLockExclusive(&Dev->SlabLock);
+        return E_OUTOFMEMORY;
     }
 
     UINT8 *dst = (UINT8 *)slab->Bo.CpuPtr + alignedOff;
@@ -540,6 +576,12 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
     for (VC7_UMD_RESOURCE *r = slot->RenamedHead; r != NULL; r = r->RenamedNext) {
         Vc7UmdFlushRenamedBufferShadow(r);
     }
+    if (Dev->DeviceLost) {
+        if (slot->PacketCount > 0u || slot->RenamedHead != NULL || slot->Arena.Offset > 0u) {
+            Vc7UmdDiscardFailedRingSlot(Dev, slot);
+        }
+        return D3DDDIERR_DEVICEREMOVED;
+    }
     if (slot->PacketCount > 0) {
         if (!Dev->KTCallbacks.pfnSubmitCommandCb ||
             !Dev->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb) {
@@ -567,10 +609,12 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
         HRESULT hr = Dev->KTCallbacks.pfnSubmitCommandCb(Dev->hRTDevice.handle, &submit);
         if (FAILED(hr)) {
             /* Always discard rejected command packets & arena state so subsequent void-returning
-             * D3D11 DDIs cannot spin at 100% CPU re-submitting a poisoned CmdBo! */
+             * D3D11 DDIs cannot spin at 100% CPU re-submitting a poisoned CmdBo, and notify
+             * d3d11.dll immediately via pfnSetErrorCb(D3DDDIERR_DEVICEREMOVED). */
             Vc7UmdDiscardFailedRingSlot(Dev, slot);
             Dev->DeviceLost = TRUE;
-            return hr;
+            Vc7UmdSetError(Dev, D3DDDIERR_DEVICEREMOVED);
+            return Vc7UmdIsDeviceRemovedHr(hr) ? D3DDDIERR_DEVICEREMOVED : hr;
         }
 
         UINT64 fenceVal = ++Dev->NextFenceValue;
@@ -589,12 +633,13 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
         if (FAILED(hr)) {
             Vc7UmdDiscardFailedRingSlot(Dev, slot);
             Dev->DeviceLost = TRUE;
-            return hr;
+            Vc7UmdSetError(Dev, D3DDDIERR_DEVICEREMOVED);
+            return Vc7UmdIsDeviceRemovedHr(hr) ? D3DDDIERR_DEVICEREMOVED : hr;
         }
 
         /* Rotate to next ring slot and wait if GPU has not retired it yet */
-        Dev->CurRingSlot = (Dev->CurRingSlot + 1u) & (VC7_UMD_RING_SLOTS - 1u);
-        VC7_RING_SLOT *nextSlot = &Dev->Ring[Dev->CurRingSlot];
+        UINT32 candIdx = (Dev->CurRingSlot + 1u) & (VC7_UMD_RING_SLOTS - 1u);
+        VC7_RING_SLOT *nextSlot = &Dev->Ring[candIdx];
         if (nextSlot->RetireFenceValue > 0 &&
             (!Dev->pFenceCpuVa || *(volatile UINT64 *)Dev->pFenceCpuVa < nextSlot->RetireFenceValue)) {
             hr = Vc7UmdWaitFenceValue(Dev, nextSlot->RetireFenceValue);
@@ -602,6 +647,40 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
                 return hr;
             }
         }
+
+        /* Lazy-allocate Ring[2..7].ArenaBo on first rotation into this slot so idle / 2-frame
+         * desktop & WebView2 processes save 6 x 512 KB (3 MB) of Segment-2 WC memory.
+         * On OOM, wrap back to Ring[0] (eagerly allocated at CreateDevice) so CurRingSlot
+         * NEVER points at a NULL ArenaBo. */
+        if (nextSlot->ArenaBo.hAllocation == 0) {
+            UINT32 allocArenaBytes = (Dev->TargetArenaBytes >= VC7_UMD_ARENA_INIT_BYTES)
+                ? Dev->TargetArenaBytes
+                : VC7_UMD_ARENA_INIT_BYTES;
+            HRESULT hrArena = Vc7UmdBoCreate(Dev, allocArenaBytes, Vc7TierWriteCombined,
+                                             0, TRUE, FALSE, &nextSlot->ArenaBo);
+            if (FAILED(hrArena) && allocArenaBytes > VC7_UMD_ARENA_INIT_BYTES) {
+                allocArenaBytes = VC7_UMD_ARENA_INIT_BYTES;
+                hrArena = Vc7UmdBoCreate(Dev, allocArenaBytes, Vc7TierWriteCombined,
+                                         0, TRUE, FALSE, &nextSlot->ArenaBo);
+            }
+            if (SUCCEEDED(hrArena)) {
+                nextSlot->Arena.CpuBase   = (UINT8 *)nextSlot->ArenaBo.CpuPtr;
+                nextSlot->Arena.GpuVaBase = (UINT32)nextSlot->ArenaBo.GpuVa;
+                nextSlot->Arena.Capacity  = allocArenaBytes;
+                nextSlot->Arena.Offset    = 0u;
+            } else {
+                candIdx  = 0u;
+                nextSlot = &Dev->Ring[0];
+                if (nextSlot->RetireFenceValue > 0 &&
+                    (!Dev->pFenceCpuVa || *(volatile UINT64 *)Dev->pFenceCpuVa < nextSlot->RetireFenceValue)) {
+                    hr = Vc7UmdWaitFenceValue(Dev, nextSlot->RetireFenceValue);
+                    if (FAILED(hr)) {
+                        return hr;
+                    }
+                }
+            }
+        }
+        Dev->CurRingSlot = candIdx;
         /* Promote any cold Arena-renamed buffers still residing in nextSlot back to their
          * permanent backing BO BEFORE resetting nextSlot->Arena.Offset = 0! */
         while (nextSlot->RenamedHead != NULL) {
@@ -631,6 +710,25 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
     return S_OK;
 }
 
+extern "C" HRESULT Vc7UmdEnsurePacketHeadroom(VC7_UMD_DEVICE *Dev, UINT32 NeededPackets)
+{
+    if (!Dev || !Dev->RingInitialized) {
+        return E_INVALIDARG;
+    }
+    UINT32 reserve = NeededPackets + (Dev->ActivePass.Active ? 1u : 0u);
+    if (reserve > VC7_CMD_MAX_PACKETS) {
+        reserve = VC7_CMD_MAX_PACKETS;
+    }
+    VC7_RING_SLOT *slot = &Dev->Ring[Dev->CurRingSlot];
+    if (slot->PacketCount + reserve > VC7_CMD_MAX_PACKETS) {
+        HRESULT hr = Vc7UmdFlushCommandStream(Dev, FALSE);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    return S_OK;
+}
+
 extern "C" HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET *Packet)
 {
     if (!Dev || !Packet || !Dev->RingInitialized) {
@@ -638,7 +736,8 @@ extern "C" HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET 
     }
 
     VC7_RING_SLOT *slot = &Dev->Ring[Dev->CurRingSlot];
-    if (slot->PacketCount >= VC7_CMD_MAX_PACKETS) {
+    const UINT32 maxAllowed = Dev->ActivePass.Active ? (VC7_CMD_MAX_PACKETS - 1u) : VC7_CMD_MAX_PACKETS;
+    if (slot->PacketCount >= maxAllowed) {
         HRESULT hr = Vc7UmdFlushCommandStream(Dev, FALSE);
         if (FAILED(hr)) {
             return hr;
@@ -731,26 +830,29 @@ extern "C" VOID Vc7UmdUntrackArenaRenamed(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
         Vc7UmdFlushRenamedBufferShadow(Res);
         Vc7UmdWcWriteBarrier();
     }
+    if (Res->TrackedRingSlotPlus1 == 0u) {
+        return;
+    }
+    UINT32 slotIdx = (UINT32)(Res->TrackedRingSlotPlus1 - 1u);
     if (Res->RenamedPrev) {
         Res->RenamedPrev->RenamedNext = Res->RenamedNext;
-    } else {
-        for (UINT32 s = 0u; s < VC7_UMD_RING_SLOTS; ++s) {
-            if (Dev->Ring[s].RenamedHead == Res) {
-                Dev->Ring[s].RenamedHead = Res->RenamedNext;
-                break;
-            }
-        }
+    } else if (slotIdx < VC7_UMD_RING_SLOTS && Dev->Ring[slotIdx].RenamedHead == Res) {
+        Dev->Ring[slotIdx].RenamedHead = Res->RenamedNext;
     }
     if (Res->RenamedNext) {
         Res->RenamedNext->RenamedPrev = Res->RenamedPrev;
     }
-    Res->RenamedPrev = NULL;
-    Res->RenamedNext = NULL;
+    Res->RenamedPrev          = NULL;
+    Res->RenamedNext          = NULL;
+    Res->TrackedRingSlotPlus1 = 0u;
 }
 
 extern "C" VOID Vc7UmdTrackArenaRenamed(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT32 SlotIdx)
 {
     if (!Dev || !Res || SlotIdx >= VC7_UMD_RING_SLOTS) {
+        return;
+    }
+    if (Res->TrackedRingSlotPlus1 == (UINT8)(SlotIdx + 1u)) {
         return;
     }
     Vc7UmdUntrackArenaRenamed(Dev, Res);
@@ -761,6 +863,7 @@ extern "C" VOID Vc7UmdTrackArenaRenamed(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *R
         head->RenamedPrev = Res;
     }
     Dev->Ring[SlotIdx].RenamedHead = Res;
+    Res->TrackedRingSlotPlus1      = (UINT8)(SlotIdx + 1u);
 }
 
 extern "C" VOID Vc7UmdFlushRenamedBufferShadow(VC7_UMD_RESOURCE *Res)
@@ -1189,7 +1292,7 @@ static VOID APIENTRY Vc7StubSetHardwareProtectionState(D3D10DDI_HDEVICE h, BOOL 
 }
 
 static VOID APIENTRY Vc7AcquireResource(
-    D3D10DDI_HDEVICE hDevice, _In_opt_ D3D10DDI_HRESOURCE hResource, HANDLE hSyncToken)
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, HANDLE hSyncToken)
 {
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC) {
@@ -1212,7 +1315,7 @@ static VOID APIENTRY Vc7AcquireResource(
 }
 
 static VOID APIENTRY Vc7ReleaseResource(
-    D3D10DDI_HDEVICE hDevice, _In_opt_ D3D10DDI_HRESOURCE hResource, HANDLE hSyncToken)
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, HANDLE hSyncToken)
 {
     (void)hResource;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
@@ -1941,9 +2044,14 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
     }
 
     if (dev->RingInitialized) {
+        BOOL hadPendingGpu = (!dev->DeviceLost) &&
+                             (dev->ActivePass.Active ||
+                              dev->Ring[dev->CurRingSlot].PacketCount > 0u ||
+                              (dev->NextFenceValue > 0ull &&
+                               (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < dev->NextFenceValue)));
         (void)Vc7UmdFlushCommandStream(dev, TRUE);
-        if (dev->NextFenceValue > 0ull) {
-            Sleep(1);
+        if (hadPendingGpu && !dev->DeviceLost) {
+            Vc7UmdYieldShortWait(dev);
         }
         dev->RingInitialized = FALSE;
     }
@@ -2207,7 +2315,7 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
     dev->FenceGpuVa      = cso.Info.MonitoredFence.FenceValueGPUVirtualAddress;
     dev->NextFenceValue  = 0;
 
-    /* 4. 8-slot rolling CmdBo (64 KB in Seg 1 LocalVram) + tiered ArenaBo (512 KB initial -> 4 MB -> 16 MB) */
+    /* 4. 8-slot rolling CmdBo (64 KB in Seg 1 LocalVram) + tiered ArenaBo (slots 0..1 eager, 2..7 lazy) */
     dev->TargetArenaBytes = VC7_UMD_ARENA_INIT_BYTES;
     for (UINT32 i = 0; i < VC7_UMD_RING_SLOTS; ++i) {
         hr = Vc7UmdBoCreate(dev, VC7_UMD_CMD_BO_BYTES, Vc7TierWriteCombined,
@@ -2220,26 +2328,28 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
             CleanupDeviceResources(dev);
             return hr;
         }
-        hr = Vc7UmdBoCreate(dev, VC7_UMD_ARENA_INIT_BYTES, Vc7TierWriteCombined,
-                            0, TRUE, FALSE, &dev->Ring[i].ArenaBo);
-        if (FAILED(hr)) {
-            CleanupDeviceResources(dev);
-            return hr;
+        if (i < VC7_UMD_RING_EAGER_ARENAS) {
+            hr = Vc7UmdBoCreate(dev, VC7_UMD_ARENA_INIT_BYTES, Vc7TierWriteCombined,
+                                0, TRUE, FALSE, &dev->Ring[i].ArenaBo);
+            if (FAILED(hr)) {
+                CleanupDeviceResources(dev);
+                return hr;
+            }
+            dev->Ring[i].Arena.CpuBase   = (UINT8 *)dev->Ring[i].ArenaBo.CpuPtr;
+            dev->Ring[i].Arena.GpuVaBase = (UINT32)dev->Ring[i].ArenaBo.GpuVa;
+            dev->Ring[i].Arena.Capacity  = VC7_UMD_ARENA_INIT_BYTES;
         }
-        dev->Ring[i].Arena.CpuBase   = (UINT8 *)dev->Ring[i].ArenaBo.CpuPtr;
-        dev->Ring[i].Arena.GpuVaBase = (UINT32)dev->Ring[i].ArenaBo.GpuVa;
-        dev->Ring[i].Arena.Capacity  = VC7_UMD_ARENA_INIT_BYTES;
-        dev->Ring[i].Arena.Offset    = 0;
-        dev->Ring[i].PacketCount     = 0;
+        dev->Ring[i].Arena.Offset     = 0;
+        dev->Ring[i].PacketCount      = 0;
         dev->Ring[i].RetireFenceValue = 0;
     }
 
     /* 5. QmaBo (2 MB) + QtsBo (256 KB -> 1 MB) deferred lazily until first TBDR pass
      *    so pure DXGI/compute/query devices allocate 0 B of tile memory. */
 
-    /* 6. Initial 512 KB persistent QPU ShaderSlab (chains additional slabs on demand) */
+    /* 6. Initial 128 KB persistent QPU ShaderSlab (chains 512 KB slabs on demand) */
     AcquireSRWLockExclusive(&dev->SlabLock);
-    hr = Vc7UmdShaderSlabAddLocked(dev, VC7_UMD_SHADER_SLAB_BYTES);
+    hr = Vc7UmdShaderSlabAddLocked(dev, VC7_UMD_SHADER_SLAB_INIT_BYTES);
     ReleaseSRWLockExclusive(&dev->SlabLock);
     if (FAILED(hr)) {
         CleanupDeviceResources(dev);

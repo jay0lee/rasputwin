@@ -1265,30 +1265,44 @@ WriteUniformStream(
     uint32_t BaseInstance,
     uint32_t DrawId,
     const uint32_t CsGroups[3],
-    uint32_t CsSharedGpuVa
+    uint32_t CsSharedGpuVa,
+    uint32_t *InOutZeroUnifGpuVa,
+    VC7_UNIF_STREAM_CACHE *UnifCache
 )
 {
     (void)BaseInstance;
     uint32_t count = Bin->UniformCount;
     uint32_t gpuVa = 0;
-    uint32_t *out;
+    uint32_t *out = NULL;
     float halfW = Vp ? (Vp->Width * 0.5f) : 0.0f;
     float halfH = Vp ? (Vp->FlipYForD3d ? (-Vp->Height * 0.5f) : (Vp->Height * 0.5f)) : 0.0f;
     float zScale = Vp ? (Vp->MaxDepth - Vp->MinDepth) : 1.0f;
     float zOff   = Vp ? Vp->MinDepth : 0.0f;
 
     if (count == 0) {
-        /* Always provide a valid mapped 4-byte address */
+        if (InOutZeroUnifGpuVa && *InOutZeroUnifGpuVa != 0u) {
+            return *InOutZeroUnifGpuVa;
+        }
+        /* Always provide a valid mapped 4-byte address (cached once per pass) */
         out = (uint32_t *)Vc7V3dArenaAlloc(Arena, 16u, 16u, &gpuVa);
-        if (out) out[0] = 0;
+        if (out) {
+            out[0] = 0;
+            if (InOutZeroUnifGpuVa) {
+                *InOutZeroUnifGpuVa = gpuVa;
+            }
+        }
         return gpuVa;
     }
 
-    out = (uint32_t *)Vc7V3dArenaAlloc(Arena, count * 4u, 16u, &gpuVa);
-    if (!out) return 0;
-
     uint32_t stackUnifs[128];
-    uint32_t *dstWords = (count <= 128u) ? stackUnifs : out;
+    uint32_t *dstWords = NULL;
+    if (count <= 128u) {
+        dstWords = stackUnifs;
+    } else {
+        out = (uint32_t *)Vc7V3dArenaAlloc(Arena, count * 4u, 16u, &gpuVa);
+        if (!out) return 0;
+        dstWords = out;
+    }
 
     /* Scratch spill area (Mesa v3dv: 4 threads * qpu_count * spill_size, qpu_count = 16 on V3D 7.1.6).
      * Share one spill region across all draws in the pass to avoid exhausting Arena on Ubershaders. */
@@ -1570,11 +1584,34 @@ WriteUniformStream(
         dstWords[i] = word;
     }
 
-    if (!failed && dstWords == stackUnifs) {
-        memcpy(out, stackUnifs, (size_t)count * sizeof(uint32_t));
+    if (failed) {
+        return 0u;
     }
 
-    return failed ? 0u : gpuVa;
+    if (dstWords == stackUnifs) {
+        const bool canCache = (UnifCache != NULL && Bin->SpillSize == 0u && count <= VC7_UNIF_CACHE_MAX_WORDS);
+        if (canCache &&
+            UnifCache->Valid &&
+            UnifCache->Bin == Bin &&
+            UnifCache->Count == count &&
+            memcmp(UnifCache->Words, stackUnifs, (size_t)count * sizeof(uint32_t)) == 0) {
+            return UnifCache->GpuVa;
+        }
+        out = (uint32_t *)Vc7V3dArenaAlloc(Arena, count * 4u, 16u, &gpuVa);
+        if (!out) {
+            return 0u;
+        }
+        memcpy(out, stackUnifs, (size_t)count * sizeof(uint32_t));
+        if (canCache) {
+            UnifCache->Bin   = Bin;
+            UnifCache->GpuVa = gpuVa;
+            UnifCache->Count = count;
+            memcpy(UnifCache->Words, stackUnifs, (size_t)count * sizeof(uint32_t));
+            UnifCache->Valid = true;
+        }
+    }
+
+    return gpuVa;
 }
 
 /* =========================================================================
@@ -2017,6 +2054,8 @@ Vc7V3dPassEmitDraw(
                          (Pass->Ds.Format == VC7_FMT_D32_FLOAT_S8X24_UINT && Pass->Ds.HasSeparateStencil);
     bool stencilEn     = Pass->Ds.Enabled && hasStencil && Draw->Depth.StencilEnable;
 
+    const uint32_t stateMask = (Draw->StateDirtyMask != 0u) ? Draw->StateDirtyMask : VC7_DRAW_DIRTY_ALL;
+
     if (Draw->PipelineClean &&
         Pass->HasClipWindow &&
         Pass->HasViewport &&
@@ -2029,14 +2068,14 @@ Vc7V3dPassEmitDraw(
     }
 
     /* 1. Scissor (CLIP_WINDOW) — deduplicate identical packed bytes across draws in pass */
-    uint32_t scL = Draw->Scissor.Left;
-    uint32_t scT = Draw->Scissor.Top;
-    uint32_t scR = (Draw->Scissor.Right  > scL) ? Draw->Scissor.Right  : Pass->Rt.Width;
-    uint32_t scB = (Draw->Scissor.Bottom > scT) ? Draw->Scissor.Bottom : Pass->Rt.Height;
-    if (scR > Pass->Rt.Width)  scR = Pass->Rt.Width;
-    if (scB > Pass->Rt.Height) scB = Pass->Rt.Height;
+    if (!Pass->HasClipWindow || (stateMask & VC7_DRAW_DIRTY_CLIP) != 0u) {
+        uint32_t scL = Draw->Scissor.Left;
+        uint32_t scT = Draw->Scissor.Top;
+        uint32_t scR = (Draw->Scissor.Right  > scL) ? Draw->Scissor.Right  : Pass->Rt.Width;
+        uint32_t scB = (Draw->Scissor.Bottom > scT) ? Draw->Scissor.Bottom : Pass->Rt.Height;
+        if (scR > Pass->Rt.Width)  scR = Pass->Rt.Width;
+        if (scB > Pass->Rt.Height) scB = Pass->Rt.Height;
 
-    {
         uint8_t cwPkt[V3D71_CLIP_WINDOW_length] = { 0 };
         VC7_PACK(cwPkt, CLIP_WINDOW, cw) {
             cw.clip_window_left_pixel_coordinate   = scL;
@@ -2056,13 +2095,14 @@ Vc7V3dPassEmitDraw(
 
     /* 2. Viewport & Clipper scaling (V3D 7.1 uses 1/64th pixel granularity!) */
     if (!Pass->HasViewport ||
-        Draw->Viewport.TopLeftX != Pass->LastViewport.TopLeftX ||
-        Draw->Viewport.TopLeftY != Pass->LastViewport.TopLeftY ||
-        Draw->Viewport.Width != Pass->LastViewport.Width ||
-        Draw->Viewport.Height != Pass->LastViewport.Height ||
-        Draw->Viewport.MinDepth != Pass->LastViewport.MinDepth ||
-        Draw->Viewport.MaxDepth != Pass->LastViewport.MaxDepth ||
-        Draw->Viewport.FlipYForD3d != Pass->LastViewport.FlipYForD3d) {
+        ((stateMask & VC7_DRAW_DIRTY_VIEWPORT) != 0u &&
+         (Draw->Viewport.TopLeftX != Pass->LastViewport.TopLeftX ||
+          Draw->Viewport.TopLeftY != Pass->LastViewport.TopLeftY ||
+          Draw->Viewport.Width != Pass->LastViewport.Width ||
+          Draw->Viewport.Height != Pass->LastViewport.Height ||
+          Draw->Viewport.MinDepth != Pass->LastViewport.MinDepth ||
+          Draw->Viewport.MaxDepth != Pass->LastViewport.MaxDepth ||
+          Draw->Viewport.FlipYForD3d != Pass->LastViewport.FlipYForD3d))) {
         float vpHalfW = Draw->Viewport.Width * 0.5f;
         float vpHalfH = Draw->Viewport.FlipYForD3d ? (-Draw->Viewport.Height * 0.5f) : (Draw->Viewport.Height * 0.5f);
         float vpCenterX = Draw->Viewport.TopLeftX + Draw->Viewport.Width  * 0.5f;
@@ -2108,21 +2148,30 @@ Vc7V3dPassEmitDraw(
 
     /* 3. Rasterizer, Depth, Stencil, Sample Mask & Depth Offset */
     uint32_t rtCnt = (Pass->RtCount > 0u && Pass->RtCount <= VC7_MAX_RENDER_TARGETS) ? Pass->RtCount : 1u;
-    uint32_t blendEnableMask = 0u;
-    uint32_t writeDisableMask = 0u;
-    for (uint32_t ri = 0; ri < rtCnt; ri++) {
-        const VC7_BLEND_STATE *bs = (Draw->MrtCount > ri) ? &Draw->MrtBlends[ri] : &Draw->Blend;
-        uint8_t wm = bs->DisableColorWrites ? 0u : (bs->WriteMask ? bs->WriteMask : 0xFu);
-        if (!bs->DisableColorWrites && bs->Enabled && !(ri == 0u && prog->Fs.FsSoftwareBlend)) {
-            blendEnableMask |= (1u << ri);
+    const bool checkCfg   = !Pass->HasCfgBits ||
+                            (stateMask & (VC7_DRAW_DIRTY_RASTER_DS | VC7_DRAW_DIRTY_BLEND |
+                                          VC7_DRAW_DIRTY_VIEWPORT | VC7_DRAW_DIRTY_SHADE_VCM)) != 0u;
+    const bool checkBlend = !Pass->HasBlendState || !Pass->HasWriteMask ||
+                            (stateMask & (VC7_DRAW_DIRTY_BLEND | VC7_DRAW_DIRTY_SHADE_VCM)) != 0u;
+    uint32_t blendEnableMask  = Pass->LastBlendEnableMask;
+    uint32_t writeDisableMask = Pass->LastWriteDisableMask;
+    if (checkCfg || checkBlend) {
+        blendEnableMask  = 0u;
+        writeDisableMask = 0u;
+        for (uint32_t ri = 0; ri < rtCnt; ri++) {
+            const VC7_BLEND_STATE *bs = (Draw->MrtCount > ri) ? &Draw->MrtBlends[ri] : &Draw->Blend;
+            uint8_t wm = bs->DisableColorWrites ? 0u : (bs->WriteMask ? bs->WriteMask : 0xFu);
+            if (!bs->DisableColorWrites && bs->Enabled && !(ri == 0u && prog->Fs.FsSoftwareBlend)) {
+                blendEnableMask |= (1u << ri);
+            }
+            if (Pass->Rts[ri].Format == VC7_FMT_A8_UNORM) {
+                wm = (wm & 0x8u) ? 0xFu : 0x0u;
+            }
+            writeDisableMask |= ((uint32_t)(~wm & 0xFu)) << (ri * 4u);
         }
-        if (Pass->Rts[ri].Format == VC7_FMT_A8_UNORM) {
-            wm = (wm & 0x8u) ? 0xFu : 0x0u;
-        }
-        writeDisableMask |= ((uint32_t)(~wm & 0xFu)) << (ri * 4u);
     }
 
-    if (Draw->HasSampleMask) {
+    if (checkBlend && Draw->HasSampleMask) {
         uint32_t sm = Draw->SampleMask & 0xFu;
         if (sm != Pass->LastSampleMask) {
             VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, SAMPLE_STATE, ss) {
@@ -2133,113 +2182,116 @@ Vc7V3dPassEmitDraw(
         }
     }
 
-    bool nonTriPrim = prog->HasGs
-        ? (prog->Gs.GsOutPrimType == MESA_PRIM_POINTS ||
-           prog->Gs.GsOutPrimType == MESA_PRIM_LINES  ||
-           prog->Gs.GsOutPrimType == MESA_PRIM_LINE_STRIP)
-        : (Draw->Topology == VC7_PRIM_POINTS ||
-           Draw->Topology == VC7_PRIM_LINES  ||
-           Draw->Topology == VC7_PRIM_LINE_STRIP ||
-           Draw->Topology == VC7_PRIM_LINES_ADJ ||
-           Draw->Topology == VC7_PRIM_LINE_STRIP_ADJ);
-    bool enableFront = nonTriPrim || (Draw->Raster.CullMode != VC7_CULL_FRONT);
-    bool enableBack  = nonTriPrim || (Draw->Raster.CullMode != VC7_CULL_BACK);
-    /* V3D hardware treats visually-CW (+Y-down window det > 0) as forward-facing when
-     * clockwise_primitives == false, and visually-CCW when clockwise_primitives == true
-     * (Mesa v3dvx_cmd_buffer.c:2087). Both D3D11 (+Y-up clip + FlipYForD3d) and Vulkan
-     * (+Y-down clip) map CW front-faces to det > 0 unless Viewport.Height < 0. */
-    bool cwFront     = Draw->Raster.FrontCounterClockwise ^ (Draw->Viewport.Height < 0.0f);
-    bool depthBiasEn = (Draw->Raster.DepthBias != 0.0f || Draw->Raster.SlopeScaledDepthBias != 0.0f);
+    if (checkCfg) {
+        bool nonTriPrim = prog->HasGs
+            ? (prog->Gs.GsOutPrimType == MESA_PRIM_POINTS ||
+               prog->Gs.GsOutPrimType == MESA_PRIM_LINES  ||
+               prog->Gs.GsOutPrimType == MESA_PRIM_LINE_STRIP)
+            : (Draw->Topology == VC7_PRIM_POINTS ||
+               Draw->Topology == VC7_PRIM_LINES  ||
+               Draw->Topology == VC7_PRIM_LINE_STRIP ||
+               Draw->Topology == VC7_PRIM_LINES_ADJ ||
+               Draw->Topology == VC7_PRIM_LINE_STRIP_ADJ);
+        bool enableFront = nonTriPrim || (Draw->Raster.CullMode != VC7_CULL_FRONT);
+        bool enableBack  = nonTriPrim || (Draw->Raster.CullMode != VC7_CULL_BACK);
+        /* V3D hardware treats visually-CW (+Y-down window det > 0) as forward-facing when
+         * clockwise_primitives == false, and visually-CCW when clockwise_primitives == true
+         * (Mesa v3dvx_cmd_buffer.c:2087). Both D3D11 (+Y-up clip + FlipYForD3d) and Vulkan
+         * (+Y-down clip) map CW front-faces to det > 0 unless Viewport.Height < 0. */
+        bool cwFront     = Draw->Raster.FrontCounterClockwise ^ (Draw->Viewport.Height < 0.0f);
+        bool depthBiasEn = (Draw->Raster.DepthBias != 0.0f || Draw->Raster.SlopeScaledDepthBias != 0.0f);
 
-    {
-        uint8_t cfgPkt[V3D71_CFG_BITS_length] = { 0 };
-        VC7_PACK(cfgPkt, CFG_BITS, cfg) {
-            cfg.enable_forward_facing_primitive   = enableFront;
-            cfg.enable_reverse_facing_primitive   = enableBack;
-            cfg.clockwise_primitives              = cwFront;
-            cfg.direct3d_provoking_vertex         = true;
-            cfg.direct3d_point_fill_mode          = false;
-            cfg.direct3d_wireframe_triangles_mode = Draw->Raster.Wireframe;
-            cfg.rasterizer_oversample_mode        = (Pass->Msaa4x && Draw->Raster.MultisampleEnable) ? 1u : 0u;
-            cfg.enable_depth_offset               = depthBiasEn;
-            cfg.line_rasterization                = V3D_LINE_RASTERIZATION_PERP_END_CAPS;
-            cfg.blend_enable                      = (blendEnableMask != 0u);
-            cfg.stencil_enable                    = stencilEn;
-            cfg.z_updates_enable                  = (Pass->Ds.Enabled && Draw->Depth.DepthTestEnable && Draw->Depth.DepthWriteEnable);
-            cfg.depth_test_function               = (Pass->Ds.Enabled && Draw->Depth.DepthTestEnable)
-                                                        ? (enum V3D71_Compare_Function)Draw->Depth.DepthFunc
-                                                        : V3D_COMPARE_FUNC_ALWAYS;
-            cfg.z_clipping_mode                   = Draw->Raster.DepthClipEnable
-                                                        ? V3D_Z_CLIP_MODE_ZERO_TO_ONE
-                                                        : V3D_Z_CLIP_MODE_NONE;
-            cfg.z_clamp_mode                      = !Draw->Raster.DepthClipEnable;
-        }
-        if (!Pass->HasCfgBits || memcmp(cfgPkt, Pass->LastCfgBits, sizeof(cfgPkt)) != 0) {
-            if (Pass->BclPos + sizeof(cfgPkt) <= Pass->BclCap) {
-                memcpy(Pass->BclBuf + Pass->BclPos, cfgPkt, sizeof(cfgPkt));
-                Pass->BclPos += (uint32_t)sizeof(cfgPkt);
-                memcpy(Pass->LastCfgBits, cfgPkt, sizeof(cfgPkt));
-                Pass->HasCfgBits = true;
+        {
+            uint8_t cfgPkt[V3D71_CFG_BITS_length] = { 0 };
+            VC7_PACK(cfgPkt, CFG_BITS, cfg) {
+                cfg.enable_forward_facing_primitive   = enableFront;
+                cfg.enable_reverse_facing_primitive   = enableBack;
+                cfg.clockwise_primitives              = cwFront;
+                cfg.direct3d_provoking_vertex         = true;
+                cfg.direct3d_point_fill_mode          = false;
+                cfg.direct3d_wireframe_triangles_mode = Draw->Raster.Wireframe;
+                cfg.rasterizer_oversample_mode        = (Pass->Msaa4x && Draw->Raster.MultisampleEnable) ? 1u : 0u;
+                cfg.enable_depth_offset               = depthBiasEn;
+                cfg.line_rasterization                = V3D_LINE_RASTERIZATION_PERP_END_CAPS;
+                cfg.blend_enable                      = (blendEnableMask != 0u);
+                cfg.stencil_enable                    = stencilEn;
+                cfg.z_updates_enable                  = (Pass->Ds.Enabled && Draw->Depth.DepthTestEnable && Draw->Depth.DepthWriteEnable);
+                cfg.depth_test_function               = (Pass->Ds.Enabled && Draw->Depth.DepthTestEnable)
+                                                            ? (enum V3D71_Compare_Function)Draw->Depth.DepthFunc
+                                                            : V3D_COMPARE_FUNC_ALWAYS;
+                cfg.z_clipping_mode                   = Draw->Raster.DepthClipEnable
+                                                            ? V3D_Z_CLIP_MODE_ZERO_TO_ONE
+                                                            : V3D_Z_CLIP_MODE_NONE;
+                cfg.z_clamp_mode                      = !Draw->Raster.DepthClipEnable;
+            }
+            if (!Pass->HasCfgBits || memcmp(cfgPkt, Pass->LastCfgBits, sizeof(cfgPkt)) != 0) {
+                if (Pass->BclPos + sizeof(cfgPkt) <= Pass->BclCap) {
+                    memcpy(Pass->BclBuf + Pass->BclPos, cfgPkt, sizeof(cfgPkt));
+                    Pass->BclPos += (uint32_t)sizeof(cfgPkt);
+                    memcpy(Pass->LastCfgBits, cfgPkt, sizeof(cfgPkt));
+                    Pass->HasCfgBits = true;
+                }
             }
         }
-    }
 
-    if (stencilEn) {
-        uint8_t stPkts[2u * V3D71_STENCIL_CFG_length] = { 0 };
-        VC7_PACK(stPkts, STENCIL_CFG, sc) {
-            sc.front_config          = true;
-            sc.back_config           = false;
-            sc.stencil_test_mask     = Draw->Depth.StencilReadMask;
-            sc.stencil_write_mask    = Draw->Depth.StencilWriteMask;
-            sc.stencil_ref_value     = Draw->Depth.StencilRef;
-            sc.stencil_test_function = (enum V3D71_Compare_Function)Draw->Depth.Front.Func;
-            sc.stencil_pass_op       = (enum V3D71_Stencil_Op)Draw->Depth.Front.PassOp;
-            sc.depth_test_fail_op    = (enum V3D71_Stencil_Op)Draw->Depth.Front.DepthFailOp;
-            sc.stencil_test_fail_op  = (enum V3D71_Stencil_Op)Draw->Depth.Front.FailOp;
-        }
-        VC7_PACK(stPkts + V3D71_STENCIL_CFG_length, STENCIL_CFG, sc) {
-            sc.front_config          = false;
-            sc.back_config           = true;
-            sc.stencil_test_mask     = Draw->Depth.StencilReadMask;
-            sc.stencil_write_mask    = Draw->Depth.StencilWriteMask;
-            sc.stencil_ref_value     = Draw->Depth.StencilRef;
-            sc.stencil_test_function = (enum V3D71_Compare_Function)Draw->Depth.Back.Func;
-            sc.stencil_pass_op       = (enum V3D71_Stencil_Op)Draw->Depth.Back.PassOp;
-            sc.depth_test_fail_op    = (enum V3D71_Stencil_Op)Draw->Depth.Back.DepthFailOp;
-            sc.stencil_test_fail_op  = (enum V3D71_Stencil_Op)Draw->Depth.Back.FailOp;
-        }
-        if (!Pass->HasStencilCfg || memcmp(stPkts, Pass->LastStencilCfg, sizeof(stPkts)) != 0) {
-            if (Pass->BclPos + sizeof(stPkts) <= Pass->BclCap) {
-                memcpy(Pass->BclBuf + Pass->BclPos, stPkts, sizeof(stPkts));
-                Pass->BclPos += (uint32_t)sizeof(stPkts);
-                memcpy(Pass->LastStencilCfg, stPkts, sizeof(stPkts));
-                Pass->HasStencilCfg = true;
+        if (stencilEn) {
+            uint8_t stPkts[2u * V3D71_STENCIL_CFG_length] = { 0 };
+            VC7_PACK(stPkts, STENCIL_CFG, sc) {
+                sc.front_config          = true;
+                sc.back_config           = false;
+                sc.stencil_test_mask     = Draw->Depth.StencilReadMask;
+                sc.stencil_write_mask    = Draw->Depth.StencilWriteMask;
+                sc.stencil_ref_value     = Draw->Depth.StencilRef;
+                sc.stencil_test_function = (enum V3D71_Compare_Function)Draw->Depth.Front.Func;
+                sc.stencil_pass_op       = (enum V3D71_Stencil_Op)Draw->Depth.Front.PassOp;
+                sc.depth_test_fail_op    = (enum V3D71_Stencil_Op)Draw->Depth.Front.DepthFailOp;
+                sc.stencil_test_fail_op  = (enum V3D71_Stencil_Op)Draw->Depth.Front.FailOp;
+            }
+            VC7_PACK(stPkts + V3D71_STENCIL_CFG_length, STENCIL_CFG, sc) {
+                sc.front_config          = false;
+                sc.back_config           = true;
+                sc.stencil_test_mask     = Draw->Depth.StencilReadMask;
+                sc.stencil_write_mask    = Draw->Depth.StencilWriteMask;
+                sc.stencil_ref_value     = Draw->Depth.StencilRef;
+                sc.stencil_test_function = (enum V3D71_Compare_Function)Draw->Depth.Back.Func;
+                sc.stencil_pass_op       = (enum V3D71_Stencil_Op)Draw->Depth.Back.PassOp;
+                sc.depth_test_fail_op    = (enum V3D71_Stencil_Op)Draw->Depth.Back.DepthFailOp;
+                sc.stencil_test_fail_op  = (enum V3D71_Stencil_Op)Draw->Depth.Back.FailOp;
+            }
+            if (!Pass->HasStencilCfg || memcmp(stPkts, Pass->LastStencilCfg, sizeof(stPkts)) != 0) {
+                if (Pass->BclPos + sizeof(stPkts) <= Pass->BclCap) {
+                    memcpy(Pass->BclBuf + Pass->BclPos, stPkts, sizeof(stPkts));
+                    Pass->BclPos += (uint32_t)sizeof(stPkts);
+                    memcpy(Pass->LastStencilCfg, stPkts, sizeof(stPkts));
+                    Pass->HasStencilCfg = true;
+                }
             }
         }
-    }
 
-    if (depthBiasEn) {
-        uint8_t dbPkt[V3D71_DEPTH_OFFSET_length] = { 0 };
-        VC7_PACK(dbPkt, DEPTH_OFFSET, bias) {
-            bias.depth_offset_factor = Draw->Raster.SlopeScaledDepthBias;
-            bias.depth_offset_units  = Draw->Raster.DepthBias;
-            bias.limit               = Draw->Raster.DepthBiasClamp;
-        }
-        if (!Pass->HasDepthOffset || memcmp(dbPkt, Pass->LastDepthOffset, sizeof(dbPkt)) != 0) {
-            if (Pass->BclPos + sizeof(dbPkt) <= Pass->BclCap) {
-                memcpy(Pass->BclBuf + Pass->BclPos, dbPkt, sizeof(dbPkt));
-                Pass->BclPos += (uint32_t)sizeof(dbPkt);
-                memcpy(Pass->LastDepthOffset, dbPkt, sizeof(dbPkt));
-                Pass->HasDepthOffset = true;
+        if (depthBiasEn) {
+            uint8_t dbPkt[V3D71_DEPTH_OFFSET_length] = { 0 };
+            VC7_PACK(dbPkt, DEPTH_OFFSET, bias) {
+                bias.depth_offset_factor = Draw->Raster.SlopeScaledDepthBias;
+                bias.depth_offset_units  = Draw->Raster.DepthBias;
+                bias.limit               = Draw->Raster.DepthBiasClamp;
+            }
+            if (!Pass->HasDepthOffset || memcmp(dbPkt, Pass->LastDepthOffset, sizeof(dbPkt)) != 0) {
+                if (Pass->BclPos + sizeof(dbPkt) <= Pass->BclCap) {
+                    memcpy(Pass->BclBuf + Pass->BclPos, dbPkt, sizeof(dbPkt));
+                    Pass->BclPos += (uint32_t)sizeof(dbPkt);
+                    memcpy(Pass->LastDepthOffset, dbPkt, sizeof(dbPkt));
+                    Pass->HasDepthOffset = true;
+                }
             }
         }
     }
 
     /* 4. Shading interpolation flags (flat / noperspective / centroid from compiled FS) */
     if (!Pass->HasShadeFlags ||
-        memcmp(prog->Fs.FsFlatShadeFlags, Pass->LastFlatShadeFlags, sizeof(Pass->LastFlatShadeFlags)) != 0 ||
-        memcmp(prog->Fs.FsNoperspectiveFlags, Pass->LastNoperspFlags, sizeof(Pass->LastNoperspFlags)) != 0 ||
-        memcmp(prog->Fs.FsCentroidFlags, Pass->LastCentroidFlags, sizeof(Pass->LastCentroidFlags)) != 0) {
+        ((stateMask & VC7_DRAW_DIRTY_SHADE_VCM) != 0u &&
+         (memcmp(prog->Fs.FsFlatShadeFlags, Pass->LastFlatShadeFlags, sizeof(Pass->LastFlatShadeFlags)) != 0 ||
+          memcmp(prog->Fs.FsNoperspectiveFlags, Pass->LastNoperspFlags, sizeof(Pass->LastNoperspFlags)) != 0 ||
+          memcmp(prog->Fs.FsCentroidFlags, Pass->LastCentroidFlags, sizeof(Pass->LastCentroidFlags)) != 0))) {
         if (!EmitVaryingFlags(Pass, prog->Fs.FsFlatShadeFlags, 0)) {
             VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, ZERO_ALL_FLAT_SHADE_FLAGS, zf) { (void)zf; }
         }
@@ -2256,7 +2308,7 @@ Vc7V3dPassEmitDraw(
     }
 
     /* 5. Blend state (supports 1..8 MRTs; masks computed above for CFG_BITS) */
-    {
+    if (checkBlend) {
         bool blendSame = Pass->HasBlendState &&
                          Pass->LastBlendEnableMask == blendEnableMask &&
                          Pass->LastBlendRtCount == rtCnt;
@@ -2319,18 +2371,18 @@ Vc7V3dPassEmitDraw(
             Pass->LastBlendRtCount    = rtCnt;
             Pass->HasBlendState       = true;
         }
-    }
 
-    if (!Pass->HasWriteMask || Pass->LastWriteDisableMask != writeDisableMask) {
-        VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, COLOR_WRITE_MASKS, cwm) {
-            cwm.mask = writeDisableMask; /* V3D bit=1 disables write */
+        if (!Pass->HasWriteMask || Pass->LastWriteDisableMask != writeDisableMask) {
+            VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, COLOR_WRITE_MASKS, cwm) {
+                cwm.mask = writeDisableMask; /* V3D bit=1 disables write */
+            }
+            Pass->LastWriteDisableMask = writeDisableMask;
+            Pass->HasWriteMask         = true;
         }
-        Pass->LastWriteDisableMask = writeDisableMask;
-        Pass->HasWriteMask         = true;
     }
 
     /* 6. VCM cache size */
-    {
+    if (!Pass->HasVcmCache || (stateMask & VC7_DRAW_DIRTY_SHADE_VCM) != 0u) {
         uint32_t vcmBin = prog->VpmBinVc ? prog->VpmBinVc : 1u;
         uint32_t vcmRen = prog->VpmVsVc  ? prog->VpmVsVc  : 1u;
         if (!Pass->HasVcmCache || Pass->LastVcmBin != vcmBin || Pass->LastVcmRen != vcmRen) {
@@ -2367,277 +2419,318 @@ emit_draw_packets:
     for (uint32_t inst = 0; inst < loopCount; inst++) {
         uint32_t curInst = Draw->StartInstance + inst;
 
-        uint32_t coordUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->Coord, &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
-        uint32_t vsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Vs,    &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
-        uint32_t fsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Fs,    &Draw->Viewport, &Draw->FsBindings, Draw->Blend.BlendFactor, curInst, firstVertexOrBase, NULL, 0);
+        uint32_t coordUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->Coord, &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0, &Pass->ZeroUnifGpuVa, &Pass->LastUnif[0]);
+        uint32_t vsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Vs,    &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0, &Pass->ZeroUnifGpuVa, &Pass->LastUnif[1]);
+        uint32_t fsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Fs,    &Draw->Viewport, &Draw->FsBindings, Draw->Blend.BlendFactor, curInst, firstVertexOrBase, NULL, 0, &Pass->ZeroUnifGpuVa, &Pass->LastUnif[2]);
         uint32_t gsBinUnifVa = 0u;
         uint32_t gsUnifVa    = 0u;
         if (prog->HasGs) {
-            gsBinUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->GsBin, &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
-            gsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Gs,    &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
+            gsBinUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->GsBin, &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0, &Pass->ZeroUnifGpuVa, NULL);
+            gsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Gs,    &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0, &Pass->ZeroUnifGpuVa, NULL);
         }
         if (!coordUnifVa || !vsUnifVa || !fsUnifVa || (prog->HasGs && (!gsBinUnifVa || !gsUnifVa))) {
             Pass->Overflow = true;
             return false;
         }
 
-        const bool hasDrawIndex = Vc7V3dHasDrawIndex();
-        const uint32_t glShaderRecLen = hasDrawIndex
-            ? V3D71_GL_SHADER_STATE_RECORD_DRAW_INDEX_length
-            : V3D71_GL_SHADER_STATE_RECORD_length;
+        const bool turnOffEz = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
         uint32_t emitAttrCount = (attrCount > 0) ? attrCount : 1u;
-        uint32_t gsPrefixBytes = prog->HasGs
-            ? (V3D71_GEOMETRY_SHADER_STATE_RECORD_length +
-               V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length +
-               2u * V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length)
-            : 0u;
-        uint32_t recBytes = gsPrefixBytes +
-                            glShaderRecLen +
-                            emitAttrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
         uint32_t shaderRecVa = 0;
-        uint8_t *shaderRec = Vc7V3dArenaAlloc(Pass->Arena, recBytes, 32u, &shaderRecVa);
-        if (!shaderRec) {
-            Pass->Overflow = true;
-            return false;
-        }
 
-        /* Pack shader & attribute state records in L1-cached stack memory first so VC7_PACK
-         * bitfields and LastAttrRecBytes caching never read from MmWriteCombined Pass->Arena! */
-        uint8_t stackShaderRec[640];
-        uint8_t *workRec  = (recBytes <= sizeof(stackShaderRec)) ? stackShaderRec : shaderRec;
-        uint8_t *glRecPtr = workRec;
-        if (prog->HasGs) {
-            VC7_PACK(glRecPtr, GEOMETRY_SHADER_STATE_RECORD, gsr) {
-                gsr.geometry_bin_mode_shader_code_address                  = Draw->GsBinCodeGpuVa;
-                gsr.geometry_bin_mode_shader_4_way_threadable              = (prog->GsBin.Threads == 4);
-                gsr.geometry_bin_mode_shader_start_in_final_thread_section = prog->GsBin.SingleSeg;
-                gsr.geometry_bin_mode_shader_uniforms_address              = gsBinUnifVa;
-                gsr.geometry_render_mode_shader_code_address               = Draw->GsCodeGpuVa;
-                gsr.geometry_render_mode_shader_4_way_threadable           = (prog->Gs.Threads == 4);
-                gsr.geometry_render_mode_shader_start_in_final_thread_section = prog->Gs.SingleSeg;
-                gsr.geometry_render_mode_shader_uniforms_address           = gsUnifVa;
-            }
-            glRecPtr += V3D71_GEOMETRY_SHADER_STATE_RECORD_length;
+        const bool canReuseShaderRec =
+            !prog->HasGs &&
+            canHwInstance &&
+            Pass->HasShaderRecCache &&
+            Pass->LastShaderRecProg == prog &&
+            Pass->LastShaderRecCoordCodeVa == Draw->CoordCodeGpuVa &&
+            Pass->LastShaderRecVsCodeVa == Draw->VsCodeGpuVa &&
+            Pass->LastShaderRecFsCodeVa == Draw->FsCodeGpuVa &&
+            Pass->LastShaderRecCoordUnifVa == coordUnifVa &&
+            Pass->LastShaderRecVsUnifVa == vsUnifVa &&
+            Pass->LastShaderRecFsUnifVa == fsUnifVa &&
+            Pass->LastShaderRecTurnOffEz == turnOffEz &&
+            Pass->LastShaderRecAttrCount == attrCount &&
+            (attrCount == 0u ||
+             (Draw->AttrsClean &&
+              Pass->HasAttrRecCache &&
+              Pass->LastAttrRecCount == attrCount &&
+              Pass->LastAttrRecProg == prog));
 
-            VC7_PACK(glRecPtr, TESSELLATION_GEOMETRY_COMMON_PARAMS, gcp) {
-                gcp.tessellation_type             = TESSELLATION_TYPE_TRIANGLE;
-                gcp.tessellation_point_mode       = false;
-                gcp.tessellation_edge_spacing     = TESSELLATION_EDGE_SPACING_EVEN;
-                gcp.tessellation_clockwise        = true;
-                gcp.tessellation_invocations      = 1;
-                gcp.geometry_shader_output_format = Vc7GsOutputPrimitive(prog->Gs.GsOutPrimType);
-                gcp.geometry_shader_instances     = prog->Gs.GsNumInvocations & 0x1Fu;
-            }
-            glRecPtr += V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length;
-
-            Vc7PackTesGsShaderParams(glRecPtr, prog->VpmBinGsWidth, prog->VpmBinGd, prog->VpmBinGv);
-            glRecPtr += V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
-
-            Vc7PackTesGsShaderParams(glRecPtr, prog->VpmGsWidth, prog->VpmGd, prog->VpmGv);
-            glRecPtr += V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
-        }
-
-        /* 2712D0 (V3D 7.1.10, rev >= 10) added cs/vs basevertex & drawindex fields,
-         * shuffling bits 5..23 in GL_SHADER_STATE_RECORD (Mesa v3dx_draw.c / v3dvx_pipeline.c). */
-        if (hasDrawIndex) {
-            VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD_DRAW_INDEX, sh) {
-                sh.enable_clipping = true;
-                sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
-                sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
-                sh.turn_off_early_z_test         = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
-                sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
-                sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
-                sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
-                sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
-
-                sh.any_shader_reads_hardware_written_primitive_id =
-                    (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
-                sh.insert_primitive_id_as_first_varying_to_fragment_shader =
-                    !prog->HasGs && prog->Fs.FsUsesPid;
-
-                sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
-                sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
-                sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
-                sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
-                sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
-                sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
-
-                sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
-                sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
-                sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
-                sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
-
-                sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
-                sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
-                sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
-                sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
-
-                sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
-                sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
-                sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
-                sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
-                sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
-                sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
-
-                sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
-                sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
-                sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
-                sh.coordinate_shader_uniforms_address = coordUnifVa;
-                sh.vertex_shader_uniforms_address     = vsUnifVa;
-                sh.fragment_shader_uniforms_address   = fsUnifVa;
-            }
+        if (canReuseShaderRec) {
+            shaderRecVa = Pass->LastShaderRecVa;
         } else {
-            VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD, sh) {
-                sh.enable_clipping = true;
-                sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
-                sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
-                sh.turn_off_early_z_test         = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
-                sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
-                sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
-                sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
-                sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
-
-                sh.any_shader_reads_hardware_written_primitive_id =
-                    (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
-                sh.insert_primitive_id_as_first_varying_to_fragment_shader =
-                    !prog->HasGs && prog->Fs.FsUsesPid;
-
-                sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
-                sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
-                sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
-                sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
-                sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
-                sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
-
-                sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
-                sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
-                sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
-                sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
-
-                sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
-                sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
-                sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
-                sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
-
-                sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
-                sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
-                sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
-                sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
-                sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
-                sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
-
-                sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
-                sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
-                sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
-                sh.coordinate_shader_uniforms_address = coordUnifVa;
-                sh.vertex_shader_uniforms_address     = vsUnifVa;
-                sh.fragment_shader_uniforms_address   = fsUnifVa;
+            const bool hasDrawIndex = Vc7V3dHasDrawIndex();
+            const uint32_t glShaderRecLen = hasDrawIndex
+                ? V3D71_GL_SHADER_STATE_RECORD_DRAW_INDEX_length
+                : V3D71_GL_SHADER_STATE_RECORD_length;
+            uint32_t gsPrefixBytes = prog->HasGs
+                ? (V3D71_GEOMETRY_SHADER_STATE_RECORD_length +
+                   V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length +
+                   2u * V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length)
+                : 0u;
+            uint32_t recBytes = gsPrefixBytes +
+                                glShaderRecLen +
+                                emitAttrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
+            uint8_t *shaderRec = Vc7V3dArenaAlloc(Pass->Arena, recBytes, 32u, &shaderRecVa);
+            if (!shaderRec) {
+                Pass->Overflow = true;
+                return false;
             }
-        }
 
-        uint8_t *attrPtr = glRecPtr + glShaderRecLen;
-        if (attrCount > 0) {
-            uint32_t attrBytes = attrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
-            if (Draw->AttrsClean &&
-                canHwInstance &&
-                Pass->HasAttrRecCache &&
-                Pass->LastAttrRecCount == attrCount &&
-                Pass->LastAttrRecProg == prog &&
-                attrBytes <= sizeof(Pass->LastAttrRecBytes)) {
-                memcpy(attrPtr, Pass->LastAttrRecBytes, attrBytes);
+            /* Pack shader & attribute state records in L1-cached stack memory first so VC7_PACK
+             * bitfields and LastAttrRecBytes caching never read from MmWriteCombined Pass->Arena! */
+            uint8_t stackShaderRec[640];
+            uint8_t *workRec  = (recBytes <= sizeof(stackShaderRec)) ? stackShaderRec : shaderRec;
+            uint8_t *glRecPtr = workRec;
+            if (prog->HasGs) {
+                VC7_PACK(glRecPtr, GEOMETRY_SHADER_STATE_RECORD, gsr) {
+                    gsr.geometry_bin_mode_shader_code_address                  = Draw->GsBinCodeGpuVa;
+                    gsr.geometry_bin_mode_shader_4_way_threadable              = (prog->GsBin.Threads == 4);
+                    gsr.geometry_bin_mode_shader_start_in_final_thread_section = prog->GsBin.SingleSeg;
+                    gsr.geometry_bin_mode_shader_uniforms_address              = gsBinUnifVa;
+                    gsr.geometry_render_mode_shader_code_address               = Draw->GsCodeGpuVa;
+                    gsr.geometry_render_mode_shader_4_way_threadable           = (prog->Gs.Threads == 4);
+                    gsr.geometry_render_mode_shader_start_in_final_thread_section = prog->Gs.SingleSeg;
+                    gsr.geometry_render_mode_shader_uniforms_address           = gsUnifVa;
+                }
+                glRecPtr += V3D71_GEOMETRY_SHADER_STATE_RECORD_length;
+
+                VC7_PACK(glRecPtr, TESSELLATION_GEOMETRY_COMMON_PARAMS, gcp) {
+                    gcp.tessellation_type             = TESSELLATION_TYPE_TRIANGLE;
+                    gcp.tessellation_point_mode       = false;
+                    gcp.tessellation_edge_spacing     = TESSELLATION_EDGE_SPACING_EVEN;
+                    gcp.tessellation_clockwise        = true;
+                    gcp.tessellation_invocations      = 1;
+                    gcp.geometry_shader_output_format = Vc7GsOutputPrimitive(prog->Gs.GsOutPrimType);
+                    gcp.geometry_shader_instances     = prog->Gs.GsNumInvocations & 0x1Fu;
+                }
+                glRecPtr += V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length;
+
+                Vc7PackTesGsShaderParams(glRecPtr, prog->VpmBinGsWidth, prog->VpmBinGd, prog->VpmBinGv);
+                glRecPtr += V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
+
+                Vc7PackTesGsShaderParams(glRecPtr, prog->VpmGsWidth, prog->VpmGd, prog->VpmGv);
+                glRecPtr += V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
+            }
+
+            /* 2712D0 (V3D 7.1.10, rev >= 10) added cs/vs basevertex & drawindex fields,
+             * shuffling bits 5..23 in GL_SHADER_STATE_RECORD (Mesa v3dx_draw.c / v3dvx_pipeline.c). */
+            if (hasDrawIndex) {
+                VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD_DRAW_INDEX, sh) {
+                    sh.enable_clipping = true;
+                    sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
+                    sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
+                    sh.turn_off_early_z_test         = turnOffEz;
+                    sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
+                    sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
+                    sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
+                    sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
+
+                    sh.any_shader_reads_hardware_written_primitive_id =
+                        (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
+                    sh.insert_primitive_id_as_first_varying_to_fragment_shader =
+                        !prog->HasGs && prog->Fs.FsUsesPid;
+
+                    sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
+                    sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
+                    sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
+                    sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
+                    sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
+                    sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
+
+                    sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
+                    sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
+                    sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
+                    sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
+
+                    sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
+                    sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
+                    sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
+                    sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
+
+                    sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
+                    sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
+                    sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
+                    sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
+                    sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
+                    sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
+
+                    sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
+                    sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
+                    sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
+                    sh.coordinate_shader_uniforms_address = coordUnifVa;
+                    sh.vertex_shader_uniforms_address     = vsUnifVa;
+                    sh.fragment_shader_uniforms_address   = fsUnifVa;
+                }
             } else {
-                bool csLoadedAny = false;
-                bool vsLoadedAny = false;
-                bool csUsesBuiltins = prog->Coord.UsesIid || prog->Coord.UsesBiid || prog->Coord.UsesVid;
-                bool vsUsesBuiltins = prog->Vs.UsesIid || prog->Vs.UsesBiid || prog->Vs.UsesVid;
-                for (uint32_t a = 0; a < attrCount; a++) {
-                    const VC7_VERTEX_ATTR *va = &Draw->Attrs[a];
-                    uint32_t loc = (va->Location < VC7_MAX_VERTEX_ATTRIBS) ? va->Location : a;
-                    uint32_t origCsVals = prog->Coord.VattrSizes[loc];
-                    uint32_t origVsVals = prog->Vs.VattrSizes[loc];
-                    uint32_t csVals = origCsVals;
-                    uint32_t vsVals = origVsVals;
-                    if (csVals > 0) csLoadedAny = true;
-                    if (vsVals > 0) vsLoadedAny = true;
-                    /* GFXH-930 / GFXH-1602: both CS and VS must read >= 1 attribute, and
-                     * attribute 0 must be active when builtins (VertexID/InstanceID) are used. */
-                    if (a == 0 && csUsesBuiltins && !csLoadedAny) {
-                        csVals = 1; csLoadedAny = true;
-                    } else if (a == attrCount - 1u && !csLoadedAny) {
-                        csVals = 1; csLoadedAny = true;
-                    }
-                    if (a == 0 && vsUsesBuiltins && !vsLoadedAny) {
-                        vsVals = 1; vsLoadedAny = true;
-                    } else if (a == attrCount - 1u && !vsLoadedAny) {
-                        vsVals = 1; vsLoadedAny = true;
-                    }
+                VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD, sh) {
+                    sh.enable_clipping = true;
+                    sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
+                    sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
+                    sh.turn_off_early_z_test         = turnOffEz;
+                    sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
+                    sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
+                    sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
+                    sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
 
-                    if (origCsVals == 0u && origVsVals == 0u) {
+                    sh.any_shader_reads_hardware_written_primitive_id =
+                        (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
+                    sh.insert_primitive_id_as_first_varying_to_fragment_shader =
+                        !prog->HasGs && prog->Fs.FsUsesPid;
+
+                    sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
+                    sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
+                    sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
+                    sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
+                    sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
+                    sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
+
+                    sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
+                    sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
+                    sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
+                    sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
+
+                    sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
+                    sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
+                    sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
+                    sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
+
+                    sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
+                    sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
+                    sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
+                    sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
+                    sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
+                    sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
+
+                    sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
+                    sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
+                    sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
+                    sh.coordinate_shader_uniforms_address = coordUnifVa;
+                    sh.vertex_shader_uniforms_address     = vsUnifVa;
+                    sh.fragment_shader_uniforms_address   = fsUnifVa;
+                }
+            }
+
+            uint8_t *attrPtr = glRecPtr + glShaderRecLen;
+            if (attrCount > 0) {
+                uint32_t attrBytes = attrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
+                if (Draw->AttrsClean &&
+                    canHwInstance &&
+                    Pass->HasAttrRecCache &&
+                    Pass->LastAttrRecCount == attrCount &&
+                    Pass->LastAttrRecProg == prog &&
+                    attrBytes <= sizeof(Pass->LastAttrRecBytes)) {
+                    memcpy(attrPtr, Pass->LastAttrRecBytes, attrBytes);
+                } else {
+                    bool csLoadedAny = false;
+                    bool vsLoadedAny = false;
+                    bool csUsesBuiltins = prog->Coord.UsesIid || prog->Coord.UsesBiid || prog->Coord.UsesVid;
+                    bool vsUsesBuiltins = prog->Vs.UsesIid || prog->Vs.UsesBiid || prog->Vs.UsesVid;
+                    for (uint32_t a = 0; a < attrCount; a++) {
+                        const VC7_VERTEX_ATTR *va = &Draw->Attrs[a];
+                        uint32_t loc = (va->Location < VC7_MAX_VERTEX_ATTRIBS) ? va->Location : a;
+                        uint32_t origCsVals = prog->Coord.VattrSizes[loc];
+                        uint32_t origVsVals = prog->Vs.VattrSizes[loc];
+                        uint32_t csVals = origCsVals;
+                        uint32_t vsVals = origVsVals;
+                        if (csVals > 0) csLoadedAny = true;
+                        if (vsVals > 0) vsLoadedAny = true;
+                        /* GFXH-930 / GFXH-1602: both CS and VS must read >= 1 attribute, and
+                         * attribute 0 must be active when builtins (VertexID/InstanceID) are used. */
+                        if (a == 0 && csUsesBuiltins && !csLoadedAny) {
+                            csVals = 1; csLoadedAny = true;
+                        } else if (a == attrCount - 1u && !csLoadedAny) {
+                            csVals = 1; csLoadedAny = true;
+                        }
+                        if (a == 0 && vsUsesBuiltins && !vsLoadedAny) {
+                            vsVals = 1; vsLoadedAny = true;
+                        } else if (a == attrCount - 1u && !vsLoadedAny) {
+                            vsVals = 1; vsLoadedAny = true;
+                        }
+
+                        if (origCsVals == 0u && origVsVals == 0u) {
+                            VC7_PACK(attrPtr + a * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length,
+                                     GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
+                                rec.address          = shaderRecVa;
+                                rec.type             = ATTRIBUTE_FLOAT;
+                                rec.vec_size         = 1;
+                                rec.stride           = 0u;
+                                rec.instance_divisor = 0u;
+                                rec.maximum_index    = 0xFFFFFFu;
+                                rec.number_of_values_read_by_coordinate_shader = csVals;
+                                rec.number_of_values_read_by_vertex_shader     = vsVals;
+                            }
+                            continue;
+                        }
+
+                        uint32_t elemAddr  = va->BufferGpuVa + va->OffsetBytes;
+                        uint32_t stride    = va->StrideBytes;
+                        uint32_t hwDivisor = 0u;
+                        if (va->InstanceDivisor > 0u) {
+                            if (canHwInstance) {
+                                /* V3D 7.1 BASE_VERTEX_BASE_INSTANCE adds base_instance * stride in hardware;
+                                 * never pre-add curInst * stride here or per-instance data double-offsets! */
+                                hwDivisor = va->InstanceDivisor;
+                            } else {
+                                /* StartInstance > 0 && divisor > 1 software-unrolled fallback */
+                                uint32_t instStep = curInst / va->InstanceDivisor;
+                                elemAddr += instStep * stride;
+                                stride    = 0u;
+                                hwDivisor = 0u;
+                            }
+                        }
+
                         VC7_PACK(attrPtr + a * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length,
                                  GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
-                            rec.address          = shaderRecVa;
-                            rec.type             = ATTRIBUTE_FLOAT;
-                            rec.vec_size         = 1;
-                            rec.stride           = 0u;
-                            rec.instance_divisor = 0u;
+                            FillVertexAttrType(va->Format, &rec);
+                            rec.address          = elemAddr;
+                            rec.stride           = stride;
+                            rec.instance_divisor = hwDivisor;
                             rec.maximum_index    = 0xFFFFFFu;
                             rec.number_of_values_read_by_coordinate_shader = csVals;
                             rec.number_of_values_read_by_vertex_shader     = vsVals;
                         }
-                        continue;
                     }
-
-                    uint32_t elemAddr  = va->BufferGpuVa + va->OffsetBytes;
-                    uint32_t stride    = va->StrideBytes;
-                    uint32_t hwDivisor = 0u;
-                    if (va->InstanceDivisor > 0u) {
-                        if (canHwInstance) {
-                            /* V3D 7.1 BASE_VERTEX_BASE_INSTANCE adds base_instance * stride in hardware;
-                             * never pre-add curInst * stride here or per-instance data double-offsets! */
-                            hwDivisor = va->InstanceDivisor;
-                        } else {
-                            /* StartInstance > 0 && divisor > 1 software-unrolled fallback */
-                            uint32_t instStep = curInst / va->InstanceDivisor;
-                            elemAddr += instStep * stride;
-                            stride    = 0u;
-                            hwDivisor = 0u;
-                        }
-                    }
-
-                    VC7_PACK(attrPtr + a * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length,
-                             GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
-                        FillVertexAttrType(va->Format, &rec);
-                        rec.address          = elemAddr;
-                        rec.stride           = stride;
-                        rec.instance_divisor = hwDivisor;
-                        rec.maximum_index    = 0xFFFFFFu;
-                        rec.number_of_values_read_by_coordinate_shader = csVals;
-                        rec.number_of_values_read_by_vertex_shader     = vsVals;
+                    if (canHwInstance && attrBytes <= sizeof(Pass->LastAttrRecBytes)) {
+                        memcpy(Pass->LastAttrRecBytes, attrPtr, attrBytes);
+                        Pass->LastAttrRecCount = attrCount;
+                        Pass->LastAttrRecProg  = prog;
+                        Pass->HasAttrRecCache  = true;
+                    } else {
+                        Pass->HasAttrRecCache = false;
                     }
                 }
-                if (canHwInstance && attrBytes <= sizeof(Pass->LastAttrRecBytes)) {
-                    memcpy(Pass->LastAttrRecBytes, attrPtr, attrBytes);
-                    Pass->LastAttrRecCount = attrCount;
-                    Pass->LastAttrRecProg  = prog;
-                    Pass->HasAttrRecCache  = true;
-                } else {
-                    Pass->HasAttrRecCache = false;
+            } else {
+                /* GFXH-930 / GFXH-1602 dummy attribute for SV_VertexID-only shaders */
+                VC7_PACK(attrPtr, GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
+                    rec.address  = shaderRecVa;
+                    rec.type     = ATTRIBUTE_FLOAT;
+                    rec.vec_size = 1;
+                    rec.stride   = 0;
+                    rec.maximum_index = 0xFFFFFFu;
+                    rec.number_of_values_read_by_coordinate_shader = 1;
+                    rec.number_of_values_read_by_vertex_shader     = 1;
                 }
             }
-        } else {
-            /* GFXH-930 / GFXH-1602 dummy attribute for SV_VertexID-only shaders */
-            VC7_PACK(attrPtr, GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
-                rec.address  = shaderRecVa;
-                rec.type     = ATTRIBUTE_FLOAT;
-                rec.vec_size = 1;
-                rec.stride   = 0;
-                rec.maximum_index = 0xFFFFFFu;
-                rec.number_of_values_read_by_coordinate_shader = 1;
-                rec.number_of_values_read_by_vertex_shader     = 1;
+            if (workRec == stackShaderRec) {
+                memcpy(shaderRec, stackShaderRec, recBytes);
             }
-        }
-        if (workRec == stackShaderRec) {
-            memcpy(shaderRec, stackShaderRec, recBytes);
+
+            if (!prog->HasGs && canHwInstance) {
+                Pass->HasShaderRecCache        = true;
+                Pass->LastShaderRecVa          = shaderRecVa;
+                Pass->LastShaderRecProg        = prog;
+                Pass->LastShaderRecCoordCodeVa = Draw->CoordCodeGpuVa;
+                Pass->LastShaderRecVsCodeVa    = Draw->VsCodeGpuVa;
+                Pass->LastShaderRecFsCodeVa    = Draw->FsCodeGpuVa;
+                Pass->LastShaderRecCoordUnifVa = coordUnifVa;
+                Pass->LastShaderRecVsUnifVa    = vsUnifVa;
+                Pass->LastShaderRecFsUnifVa    = fsUnifVa;
+                Pass->LastShaderRecTurnOffEz   = turnOffEz;
+                Pass->LastShaderRecAttrCount   = attrCount;
+            } else {
+                Pass->HasShaderRecCache = false;
+            }
         }
 
         uint8_t localBcl[64];
@@ -2670,9 +2763,16 @@ emit_draw_packets:
 
         if (Draw->Indexed) {
             uint32_t indexByteOffset = Draw->StartIndexOrVertex * (Draw->Index32Bit ? 4u : 2u);
-            VC7_EMIT(localBcl, localBclPos, localBclCap, INDEX_BUFFER_SETUP, ib) {
-                ib.address = Draw->IndexBufferGpuVa;
-                ib.size    = Draw->IndexBufferSizeBytes;
+            if (!Pass->HasIndexBuffer ||
+                Pass->LastIndexBufferGpuVa != Draw->IndexBufferGpuVa ||
+                Pass->LastIndexBufferSizeBytes != Draw->IndexBufferSizeBytes) {
+                VC7_EMIT(localBcl, localBclPos, localBclCap, INDEX_BUFFER_SETUP, ib) {
+                    ib.address = Draw->IndexBufferGpuVa;
+                    ib.size    = Draw->IndexBufferSizeBytes;
+                }
+                Pass->HasIndexBuffer           = true;
+                Pass->LastIndexBufferGpuVa     = Draw->IndexBufferGpuVa;
+                Pass->LastIndexBufferSizeBytes = Draw->IndexBufferSizeBytes;
             }
             if (useInstancedPacket) {
                 VC7_EMIT(localBcl, localBclPos, localBclCap, INDEXED_INSTANCED_PRIM_LIST, ip) {
@@ -2732,19 +2832,28 @@ Vc7V3dPassEndEx(
     struct _VC7_CMD_PACKET *OutPacket
 )
 {
-    if (!Pass || !OutPacket || Pass->Overflow) {
+    if (!Pass || !OutPacket || Pass->Overflow || !Pass->Arena) {
         return false;
     }
-    uint32_t reqQts = Vc7V3dPassRequiredQtsBytes(Pass);
-    if (QtsBytes < reqQts) {
-        return false;
+    const bool hasDraws = Pass->HasDraws;
+    if (hasDraws) {
+        uint32_t reqQts = Vc7V3dPassRequiredQtsBytes(Pass);
+        if (QtsBytes < reqQts) {
+            return false;
+        }
     }
 
-    /* 1. Terminate BCL with FLUSH (4) + 1024-byte cle_readahead zero tail */
-    VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, FLUSH, fl) { (void)fl; }
-    uint32_t bclLen = Pass->BclPos;
-    if (bclLen + 1024u <= Pass->BclCap) {
-        memset(Pass->BclBuf + bclLen, 0, 1024u);
+    uint32_t bclLen = 0u;
+    if (hasDraws) {
+        /* 1. Terminate BCL with FLUSH (4) + 1024-byte cle_readahead zero tail */
+        VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, FLUSH, fl) { (void)fl; }
+        bclLen = Pass->BclPos;
+        if (bclLen + 1024u <= Pass->BclCap) {
+            memset(Pass->BclBuf + bclLen, 0, 1024u);
+        }
+    } else if (Pass->Arena->Offset == Pass->BclStartOff + Pass->BclCap) {
+        /* RCL-only 0-draw clear pass: reclaim unused BCL reservation before allocating indBuf + rclBuf */
+        Pass->Arena->Offset = Pass->BclStartOff;
     }
 
     /* Keep Pass->Rts[0] synchronized if caller mutated Pass->Rt directly */
@@ -2752,12 +2861,12 @@ Vc7V3dPassEndEx(
     Pass->Rts[0] = Pass->Rt;
 
     /* 2. Build Indirect Per-Tile Generic Tile List (supports up to 8 MRTs + separate Z/S + 4x MSAA) */
+    uint32_t indAlloc = (rtCnt <= 2u && !Pass->Ds.HasSeparateStencil) ? 256u : 512u;
     uint32_t indVa = 0;
-    uint8_t *indBuf = Vc7V3dArenaAlloc(Pass->Arena, 1024u, 64u, &indVa);
+    uint8_t *indBuf = Vc7V3dArenaAlloc(Pass->Arena, indAlloc, 64u, &indVa);
     if (!indBuf) return false;
-    memset(indBuf, 0, 1024u);
     uint32_t indPos = 0;
-    const uint32_t indCap = 960u;
+    const uint32_t indCap = indAlloc - 64u;
     enum V3D71_Decimate_Mode decMode = Pass->Msaa4x ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
 
     VC7_EMIT(indBuf, indPos, indCap, TILE_COORDINATES_IMPLICIT, tc) { (void)tc; }
@@ -2821,16 +2930,18 @@ Vc7V3dPassEndEx(
 
     VC7_EMIT(indBuf, indPos, indCap, END_OF_LOADS, eol) { (void)eol; }
 
-    /* Binner assumes initial primitive type is triangles and instance_id is 0 */
-    VC7_EMIT(indBuf, indPos, indCap, PRIM_LIST_FORMAT, plf) {
-        plf.primitive_type = LIST_TRIANGLES;
-    }
-    VC7_EMIT(indBuf, indPos, indCap, SET_INSTANCEID, si) {
-        si.instance_id = 0;
-    }
+    if (hasDraws) {
+        /* Binner assumes initial primitive type is triangles and instance_id is 0 */
+        VC7_EMIT(indBuf, indPos, indCap, PRIM_LIST_FORMAT, plf) {
+            plf.primitive_type = LIST_TRIANGLES;
+        }
+        VC7_EMIT(indBuf, indPos, indCap, SET_INSTANCEID, si) {
+            si.instance_id = 0;
+        }
 
-    VC7_EMIT(indBuf, indPos, indCap, BRANCH_TO_IMPLICIT_TILE_LIST, br) {
-        br.tile_list_set_number = 0;
+        VC7_EMIT(indBuf, indPos, indCap, BRANCH_TO_IMPLICIT_TILE_LIST, br) {
+            br.tile_list_set_number = 0;
+        }
     }
 
     /* Store Color RTs (0..rtCnt-1), with optional fused 4x MSAA -> 1x TLB decimate resolve on RT0 */
@@ -2924,11 +3035,14 @@ Vc7V3dPassEndEx(
 
     VC7_EMIT(indBuf, indPos, indCap, END_OF_TILE_MARKER, eot) { (void)eot; }
     VC7_EMIT(indBuf, indPos, indCap, RETURN_FROM_SUB_LIST, ret) { (void)ret; }
+    if (indPos + 64u <= indAlloc) {
+        memset(indBuf + indPos, 0, 64u);
+    }
     uint32_t indEndVa = indVa + indPos;
 
     /* 3. Build RCL dynamically sized for up to 4096x4096 (with >= 1024-byte cle_readahead zero tail) */
     uint32_t rclVa = 0;
-    uint32_t rclCap = align(1536u + (Pass->TilesX * Pass->TilesY * 4u) + 1024u, 4096u);
+    uint32_t rclCap = align(512u + (Pass->TilesX * Pass->TilesY * (uint32_t)V3D71_SUPERTILE_COORDINATES_length) + 1024u, 4096u);
     uint8_t *rclBuf = Vc7V3dArenaAlloc(Pass->Arena, rclCap, 64u, &rclVa);
     if (!rclBuf) return false;
     uint32_t rclPos = 0;
@@ -3010,9 +3124,11 @@ Vc7V3dPassEndEx(
         zs.stencil_clear_value = Pass->Ds.Enabled ? Pass->Ds.ClearStencil : 0u;
     }
 
-    VC7_EMIT(rclBuf, rclPos, rclCap, TILE_LIST_INITIAL_BLOCK_SIZE, ibs) {
-        ibs.use_auto_chained_tile_lists = true;
-        ibs.size_of_first_block_in_chained_tile_lists = TILE_ALLOCATION_BLOCK_SIZE_64B;
+    if (hasDraws) {
+        VC7_EMIT(rclBuf, rclPos, rclCap, TILE_LIST_INITIAL_BLOCK_SIZE, ibs) {
+            ibs.use_auto_chained_tile_lists = true;
+            ibs.size_of_first_block_in_chained_tile_lists = TILE_ALLOCATION_BLOCK_SIZE_64B;
+        }
     }
 
     /* Supertile config: 1x1 supertile per tile for clean universal coverage up to 4096x4096 */
@@ -3042,10 +3158,12 @@ Vc7V3dPassEndEx(
         VC7_EMIT(rclBuf, rclPos, rclCap, END_OF_TILE_MARKER, eot) { (void)eot; }
     }
 
-    VC7_EMIT(rclBuf, rclPos, rclCap, FLUSH_VCD_CACHE, fvc) { (void)fvc; }
+    if (hasDraws) {
+        VC7_EMIT(rclBuf, rclPos, rclCap, FLUSH_VCD_CACHE, fvc) { (void)fvc; }
 
-    VC7_EMIT(rclBuf, rclPos, rclCap, MULTICORE_RENDERING_TILE_LIST_SET_BASE, base) {
-        base.address = QmaGpuVa;
+        VC7_EMIT(rclBuf, rclPos, rclCap, MULTICORE_RENDERING_TILE_LIST_SET_BASE, base) {
+            base.address = QmaGpuVa;
+        }
     }
 
     /* Set generic per-tile list pointer (vc7km already waits for BCL BFC before kicking RCL, so NO WAIT_ON_SEMAPHORE!) */
@@ -3091,14 +3209,16 @@ Vc7V3dPassEndEx(
     OutPacket->Opcode           = Vc7CmdClSubmit;
     OutPacket->Flags            = TargetIsCached ? VC7_CMD_FLAG_DST_CACHED : 0u;
     OutPacket->SizeBytes        = sizeof(*OutPacket);
-    OutPacket->u.Cl.BclStartVa  = Pass->Arena->GpuVaBase + Pass->BclStartOff;
-    OutPacket->u.Cl.BclEndVa    = OutPacket->u.Cl.BclStartVa + bclLen;
+    if (hasDraws) {
+        OutPacket->u.Cl.BclStartVa = Pass->Arena->GpuVaBase + Pass->BclStartOff;
+        OutPacket->u.Cl.BclEndVa   = OutPacket->u.Cl.BclStartVa + bclLen;
+        OutPacket->u.Cl.QmaVa      = QmaGpuVa;
+        OutPacket->u.Cl.QmsBytes   = QmsBytes;
+        OutPacket->u.Cl.QtsVa      = QtsGpuVa;
+        OutPacket->u.Cl.QtsBytes   = QtsBytes;
+    }
     OutPacket->u.Cl.RclStartVa  = rclVa;
     OutPacket->u.Cl.RclEndVa    = rclVa + rclLen;
-    OutPacket->u.Cl.QmaVa       = QmaGpuVa;
-    OutPacket->u.Cl.QmsBytes    = QmsBytes;
-    OutPacket->u.Cl.QtsVa       = QtsGpuVa;
-    OutPacket->u.Cl.QtsBytes    = QtsBytes;
     OutPacket->u.Cl.TargetGpuVa = Pass->Rt.GpuVa;
     OutPacket->u.Cl.TargetBytes = targetBytes;
     return true;
@@ -3160,7 +3280,6 @@ Vc7V3dEmitMsaaResolve(
     uint32_t indVa = 0u;
     uint8_t *indBuf = Vc7V3dArenaAlloc(Arena, 256u, 64u, &indVa);
     if (!indBuf) return false;
-    memset(indBuf, 0, 256u);
     uint32_t indPos = 0u;
     const uint32_t indCap = 192u;
 
@@ -3195,10 +3314,13 @@ Vc7V3dEmitMsaaResolve(
     }
     VC7_EMIT(indBuf, indPos, indCap, END_OF_TILE_MARKER, eot) { (void)eot; }
     VC7_EMIT(indBuf, indPos, indCap, RETURN_FROM_SUB_LIST, ret) { (void)ret; }
+    if (indPos + 64u <= 256u) {
+        memset(indBuf + indPos, 0, 64u);
+    }
     uint32_t indEndVa = indVa + indPos;
 
     uint32_t rclVa = 0u;
-    uint32_t rclCap = align(1024u + (tilesX * tilesY * 4u) + 1024u, 4096u);
+    uint32_t rclCap = align(512u + (tilesX * tilesY * (uint32_t)V3D71_SUPERTILE_COORDINATES_length) + 1024u, 4096u);
     uint8_t *rclBuf = Vc7V3dArenaAlloc(Arena, rclCap, 64u, &rclVa);
     if (!rclBuf) return false;
     uint32_t rclPos = 0u;
@@ -3329,7 +3451,7 @@ Vc7V3dBuildCsdDispatch(
     }
 
     uint32_t groups[3] = { GroupsX, GroupsY, GroupsZ };
-    uint32_t unifVa = WriteUniformStream(Arena, NULL, cs, NULL, Bindings, NULL, 0, 0, groups, sharedVa);
+    uint32_t unifVa = WriteUniformStream(Arena, NULL, cs, NULL, Bindings, NULL, 0, 0, groups, sharedVa, NULL, NULL);
     if (!unifVa) return false;
 
     uint32_t wgsPerSg = 1u;

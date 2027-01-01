@@ -454,6 +454,10 @@ static void EnsureVpStageKeys(VC7_UMD_DEVICE *Dev)
         &Dev->ShaderCache, 0x53463756u,
         g_Vc7BuiltinUnpackYuy2UvPsDxbc, (UINT32)sizeof(g_Vc7BuiltinUnpackYuy2UvPsDxbc),
         &Dev->BuiltinUnpackYuy2UvPsKey);
+    Vc7UmdShaderCacheComputeStageKey(
+        &Dev->ShaderCache, 0x53563756u,
+        g_Vc7BuiltinVpVsDxbc, (UINT32)sizeof(g_Vc7BuiltinVpVsDxbc),
+        &Dev->BuiltinVpVsKey);
     Dev->VpKeysValid = TRUE;
 }
 
@@ -477,6 +481,16 @@ static const VC7_PROG_CACHE_ENTRY *GetVpProgram(
     VC7_VP_SHADER_KIND Kind,
     VC7_PIXEL_FORMAT RtFmt)
 {
+    if (!Dev) {
+        return NULL;
+    }
+    if ((UINT32)Kind < VC7_UMD_VP_SHADER_KIND_COUNT && (UINT32)RtFmt < VC7_UMD_BUILTIN_FMT_SLOTS) {
+        const VC7_PROG_CACHE_ENTRY *fast = Dev->VpProgFast[(UINT32)Kind][(UINT32)RtFmt];
+        if (fast != NULL) {
+            return fast;
+        }
+    }
+
     EnsureVpStageKeys(Dev);
 
     const VC7_BLAKE3_HASH *psKey = NULL;
@@ -555,18 +569,19 @@ static const VC7_PROG_CACHE_ENTRY *GetVpProgram(
     key.SamplerIs32b   = 0xFFFFFFFFu;
     key.Rt0Format      = RtFmt;
 
-    VC7_BLAKE3_HASH vsKey;
-    Vc7UmdShaderCacheComputeStageKey(
-        &Dev->ShaderCache, 0x53563756u,
-        g_Vc7BuiltinVpVsDxbc, (UINT32)sizeof(g_Vc7BuiltinVpVsDxbc), &vsKey);
-
     char errBuf[256] = { 0 };
-    return Vc7UmdShaderCacheGetOrCompileGraphicsPrehashed(
+    const VC7_PROG_CACHE_ENTRY *prog = Vc7UmdShaderCacheGetOrCompileGraphicsPrehashed(
         Dev,
-        &vsKey, g_Vc7BuiltinVpVsDxbc, (UINT32)sizeof(g_Vc7BuiltinVpVsDxbc), NULL, 0u,
+        &Dev->BuiltinVpVsKey, g_Vc7BuiltinVpVsDxbc, (UINT32)sizeof(g_Vc7BuiltinVpVsDxbc), NULL, 0u,
         NULL, NULL, 0u, NULL, 0u,
         psKey, psDxbc, psSize, NULL, 0u,
         &key, errBuf, sizeof(errBuf));
+    if (prog && prog->Uploaded &&
+        (UINT32)Kind < VC7_UMD_VP_SHADER_KIND_COUNT &&
+        (UINT32)RtFmt < VC7_UMD_BUILTIN_FMT_SLOTS) {
+        Dev->VpProgFast[(UINT32)Kind][(UINT32)RtFmt] = prog;
+    }
+    return prog;
 }
 
 static void ComputeTransformedQuadUvs(
@@ -726,10 +741,38 @@ static HRESULT ExecuteVpPlanePass(
         rtFmt = dstIsP010 ? VC7_FMT_R16G16_UNORM : VC7_FMT_R8G8_UNORM;
     }
 
+    /* Compute TargetRect in RT coordinates early so pure full-cover YUV/SAND128 passes
+     * skip compiling/looking up the unused Vc7VpShaderRgb background program. */
+    UINT32 trX0 = 0u, trY0 = 0u, trX1 = rtW, trY1 = rtH;
+    if (Vp->TargetRectEnabled) {
+        LONG l = Vp->TargetRect.left;
+        LONG t = Vp->TargetRect.top;
+        LONG r = Vp->TargetRect.right;
+        LONG b = Vp->TargetRect.bottom;
+        if (OutPlaneMode == 2u) { l /= 2; t /= 2; r = (r + 1) / 2; b = (b + 1) / 2; }
+        trX0 = (l > 0) ? (UINT32)l : 0u;
+        trY0 = (t > 0) ? (UINT32)t : 0u;
+        trX1 = (r > 0) ? (UINT32)r : 0u;
+        trY1 = (b > 0) ? (UINT32)b : 0u;
+        if (trX1 > rtW) trX1 = rtW;
+        if (trY1 > rtH) trY1 = rtH;
+        if (trX0 >= trX1 || trY0 >= trY1) {
+            return S_OK;
+        }
+    }
+    BOOL fullTargetCover = (trX0 == 0u && trY0 == 0u && trX1 == rtW && trY1 == rtH);
+
     /* Resolve any RGB Linear shadow UIFs, pre-upload VP shaders, and prepare Node 1 HEVC DPB detile-bind
      * BEFORE emitting Vc7CmdHevcDetileBind (so ShaderSlab MapGpuVirtualAddressCb never bumps MmuGlobalGen
      * between DetileBind and ClSubmit!). */
-    (void)GetVpProgram(Dev, Vc7VpShaderRgb, rtFmt);
+    const VC7_PROG_CACHE_ENTRY *bgProg = !fullTargetCover
+        ? GetVpProgram(Dev, Vc7VpShaderRgb, rtFmt)
+        : NULL;
+    const VC7_PROG_CACHE_ENTRY *streamProgs[VC7_UMD_VP_MAX_STREAMS];
+    VC7_VP_SHADER_KIND          streamKinds[VC7_UMD_VP_MAX_STREAMS];
+    memset(streamProgs, 0, sizeof(streamProgs));
+    memset(streamKinds, 0, sizeof(streamKinds));
+
     VC7_UMD_RESOURCE *boundHevcRes = NULL;
     UINT32 boundHevcSlice = 0u;
     for (UINT si = 0u; si < StreamCount && si < VC7_UMD_VP_MAX_STREAMS; ++si) {
@@ -758,7 +801,8 @@ static HRESULT ExecuteVpPlanePass(
             : ((srcRes->DxgiFormat == DXGI_FORMAT_NV12) ? Vc7VpShaderNv12Lin
                : ((srcRes->DxgiFormat == DXGI_FORMAT_P010) ? Vc7VpShaderP010Lin
                   : ((srcRes->DxgiFormat == DXGI_FORMAT_YUY2) ? Vc7VpShaderYuy2 : Vc7VpShaderRgb)));
-        (void)GetVpProgram(Dev, preKind, rtFmt);
+        streamKinds[si] = preKind;
+        streamProgs[si] = GetVpProgram(Dev, preKind, rtFmt);
 
         Vc7UmdMaterializePendingClear(Dev, srcRes);
         if (srcRes->IsHevcDpb && srcRes->HevcAllocSlot != 0u) {
@@ -779,7 +823,8 @@ static HRESULT ExecuteVpPlanePass(
     }
 
     UINT32 qtsRtScale = (rtFmt == VC7_FMT_R10G10B10A2_UNORM || rtFmt == VC7_FMT_R16G16B16A16_FLOAT) ? 2u : 1u;
-    if (!Vc7UmdEnsureQtsCapacity(Dev, Vc7UmdEstimateQtsBytes(rtW, rtH, qtsRtScale, 1u))) {
+    if ((StreamCount > 0u || !fullTargetCover) &&
+        !Vc7UmdEnsureQtsCapacity(Dev, Vc7UmdEstimateQtsBytes(rtW, rtH, qtsRtScale, 1u))) {
         return E_OUTOFMEMORY;
     }
 
@@ -811,25 +856,6 @@ static HRESULT ExecuteVpPlanePass(
         if (FAILED(hrB)) return hrB;
     }
 
-    /* Compute TargetRect in RT coordinates */
-    UINT32 trX0 = 0u, trY0 = 0u, trX1 = rtW, trY1 = rtH;
-    if (Vp->TargetRectEnabled) {
-        LONG l = Vp->TargetRect.left;
-        LONG t = Vp->TargetRect.top;
-        LONG r = Vp->TargetRect.right;
-        LONG b = Vp->TargetRect.bottom;
-        if (OutPlaneMode == 2u) { l /= 2; t /= 2; r = (r + 1) / 2; b = (b + 1) / 2; }
-        trX0 = (l > 0) ? (UINT32)l : 0u;
-        trY0 = (t > 0) ? (UINT32)t : 0u;
-        trX1 = (r > 0) ? (UINT32)r : 0u;
-        trY1 = (b > 0) ? (UINT32)b : 0u;
-        if (trX1 > rtW) trX1 = rtW;
-        if (trY1 > rtH) trY1 = rtH;
-        if (trX0 >= trX1 || trY0 >= trY1) {
-            return S_OK;
-        }
-    }
-    BOOL fullTargetCover = (trX0 == 0u && trY0 == 0u && trX1 == rtW && trY1 == rtH);
     if (DstRes->LinearBoStaleFromUif) {
         if (!fullTargetCover) {
             (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, DstRes);
@@ -892,7 +918,6 @@ static HRESULT ExecuteVpPlanePass(
 
     /* If TargetRect is a sub-rect, fill background inside TargetRect first via RGB shader */
     if (!fullTargetCover) {
-        const VC7_PROG_CACHE_ENTRY *bgProg = GetVpProgram(Dev, Vc7VpShaderRgb, rtFmt);
         if (bgProg && bgProg->Uploaded) {
             UINT32 vbVa = 0u, cbVa = 0u;
             VC7_VP_VERTEX *verts = (VC7_VP_VERTEX *)Vc7V3dArenaAlloc(&slot->Arena, 4u * sizeof(VC7_VP_VERTEX), 64u, &vbVa);
@@ -914,7 +939,8 @@ static HRESULT ExecuteVpPlanePass(
                 verts[2] = { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f };
                 verts[3] = {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f };
 
-                VC7_DRAW_CALL draw;
+                VC7_DRAW_CALL &draw = Dev->ScratchDraw;
+                Dev->ActivePass.ScratchDrawValid = FALSE;
                 memset(&draw, 0, sizeof(draw));
                 draw.Program        = &bgProg->Graphics;
                 draw.CoordCodeGpuVa = bgProg->CoordCodeGpuVa;
@@ -1012,7 +1038,9 @@ static HRESULT ExecuteVpPlanePass(
             kind = Vc7VpShaderYuy2;
         }
 
-        const VC7_PROG_CACHE_ENTRY *prog = GetVpProgram(Dev, kind, rtFmt);
+        const VC7_PROG_CACHE_ENTRY *prog = (streamProgs[si] != NULL && streamKinds[si] == kind)
+            ? streamProgs[si]
+            : GetVpProgram(Dev, kind, rtFmt);
         if (!prog || !prog->Uploaded) {
             return E_FAIL;
         }
@@ -1112,7 +1140,8 @@ static HRESULT ExecuteVpPlanePass(
         verts[2] = { -1.0f, -1.0f, 0.0f, qu[2], qv[2] };
         verts[3] = {  1.0f, -1.0f, 0.0f, qu[3], qv[3] };
 
-        VC7_DRAW_CALL draw;
+        VC7_DRAW_CALL &draw = Dev->ScratchDraw;
+        Dev->ActivePass.ScratchDrawValid = FALSE;
         memset(&draw, 0, sizeof(draw));
         draw.Program        = &prog->Graphics;
         draw.CoordCodeGpuVa = prog->CoordCodeGpuVa;
@@ -1190,8 +1219,10 @@ static HRESULT ExecuteVpPlanePass(
     VC7_CMD_PACKET pkt;
     if (!Vc7V3dPassEndEx(
             &pass,
-            (UINT32)Dev->QmaBo.GpuVa, (UINT32)Dev->QmaBo.SizeBytes,
-            (UINT32)Dev->QtsBo.GpuVa, (UINT32)Dev->QtsBo.SizeBytes,
+            pass.HasDraws ? (UINT32)Dev->QmaBo.GpuVa : 0u,
+            pass.HasDraws ? (UINT32)Dev->QmaBo.SizeBytes : 0u,
+            pass.HasDraws ? (UINT32)Dev->QtsBo.GpuVa : 0u,
+            pass.HasDraws ? (UINT32)Dev->QtsBo.SizeBytes : 0u,
             (DstRes->Bo.Tier == Vc7TierCachedReadback),
             &pkt)) {
         return E_FAIL;
@@ -2497,7 +2528,8 @@ static HRESULT EmitFastSandDetilePass(
             break;
         }
 
-        VC7_DRAW_CALL draw;
+        VC7_DRAW_CALL &draw = Dev->ScratchDraw;
+        Dev->ActivePass.ScratchDrawValid = FALSE;
         memset(&draw, 0, sizeof(draw));
         draw.Program                 = &prog->Graphics;
         draw.CoordCodeGpuVa          = prog->CoordCodeGpuVa;
@@ -3212,7 +3244,8 @@ extern "C" HRESULT Vc7UmdSyncYuy2MpoScanout(
             return E_FAIL;
         }
 
-        VC7_DRAW_CALL draw;
+        VC7_DRAW_CALL &draw = Dev->ScratchDraw;
+        Dev->ActivePass.ScratchDrawValid = FALSE;
         memset(&draw, 0, sizeof(draw));
         draw.Program                    = &prog->Graphics;
         draw.CoordCodeGpuVa             = prog->CoordCodeGpuVa;
