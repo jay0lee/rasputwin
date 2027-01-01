@@ -1387,8 +1387,10 @@ static BOOL RunWp2ResourceStateShaderQueryTests(
         D3D10DDI_MIPINFO mipPrim = { 1280, 720, 1, 1280, 720, 1 };
         DXGI_DDI_PRIMARY_DESC primDesc;
         memset(&primDesc, 0, sizeof(primDesc));
-        primDesc.VidPnSourceId = 0;
-        primDesc.DriverFlags   = 0xDEADBEEFu;
+        primDesc.VidPnSourceId   = 0;
+        primDesc.ModeDesc.Width  = 1280;
+        primDesc.ModeDesc.Height = 720;
+        primDesc.DriverFlags     = 0xDEADBEEFu;
         D3D11DDIARG_CREATERESOURCE crPrim;
         memset(&crPrim, 0, sizeof(crPrim));
         crPrim.pMipInfoList = &mipPrim; crPrim.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
@@ -1852,7 +1854,7 @@ static int RunDdiSmoke(LPCWSTR DllPath)
     /* 3. Verify GetSupportedVersions & GetCaps */
     UINT32 verCount = 0;
     hr = adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, NULL);
-    if (FAILED(hr) || verCount != 4) {
+    if (FAILED(hr) || verCount != 5) {
         printf("FAIL: GetSupportedVersions count query failed (hr=0x%08lX count=%u)\n",
                (unsigned long)hr, verCount);
         goto fail_close_umd_adapter;
@@ -1861,10 +1863,11 @@ static int RunDdiSmoke(LPCWSTR DllPath)
     memset(versions, 0, sizeof(versions));
     hr = adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, versions);
     if (FAILED(hr) ||
-        versions[0] != D3DWDDM2_2_DDI_SUPPORTED ||
-        versions[1] != D3DWDDM2_0_DDI_SUPPORTED ||
-        versions[2] != D3D11_1_DDI_SUPPORTED ||
-        versions[3] != D3D11_0_DDI_SUPPORTED) {
+        versions[0] != D3DWDDM2_3_DDI_SUPPORTED ||
+        versions[1] != D3DWDDM2_2_DDI_SUPPORTED ||
+        versions[2] != D3DWDDM2_0_DDI_SUPPORTED ||
+        versions[3] != D3D11_1_DDI_SUPPORTED ||
+        versions[4] != D3D11_0_DDI_SUPPORTED) {
         printf("FAIL: GetSupportedVersions order mismatch (v0=0x%llX)\n",
                (unsigned long long)versions[0]);
         goto fail_close_umd_adapter;
@@ -2397,8 +2400,11 @@ int wmain(int argc, wchar_t **argv)
         } else if (_wcsicmp(argv[i], L"--ci-offline") == 0) {
             runCiOffline = TRUE;
         } else if (_wcsicmp(argv[i], L"--full") == 0 ||
+                   _wcsicmp(argv[i], L"--bench-ux") == 0 ||
                    _wcsicmp(argv[i], L"--shared-child") == 0 ||
                    _wcsicmp(argv[i], L"--cache-child") == 0 ||
+                   _wcsicmp(argv[i], L"--low-il-smoke") == 0 ||
+                   _wcsicmp(argv[i], L"--low-il-child") == 0 ||
                    _wcsicmp(argv[i], L"--multi-proc-stress") == 0 ||
                    _wcsicmp(argv[i], L"--stress-child") == 0) {
             runFull = TRUE;
@@ -2416,7 +2422,7 @@ int wmain(int argc, wchar_t **argv)
     }
 
     if (!runSmoke) {
-        printf("Usage: vc7_d3d11_test.exe [--ci-offline --dll <path>] | [--ddi-smoke [--dll <path>]] | [--full] | [--multi-proc-stress <N>]\n");
+        printf("Usage: vc7_d3d11_test.exe [--ci-offline --dll <path>] | [--ddi-smoke [--dll <path>]] | [--low-il-smoke] | [--full] | [--bench-ux] | [--multi-proc-stress <N>]\n");
         return 2;
     }
 

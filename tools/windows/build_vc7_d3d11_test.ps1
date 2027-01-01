@@ -248,12 +248,51 @@ float4 PSIcbAndDynUbo(VSVidClipOut i) : SV_Target0 {
 }
 "@
 
-$gfxPath  = Join-Path $outDir "d3d11_smoke_gfx.hlsl"
-$csPath   = Join-Path $outDir "d3d11_smoke_cs.hlsl"
-$fullPath = Join-Path $outDir "d3d11_full_shaders.hlsl"
-[System.IO.File]::WriteAllText($gfxPath,  $gfxHlsl,  [System.Text.UTF8Encoding]::new($false))
-[System.IO.File]::WriteAllText($csPath,   $csHlsl,   [System.Text.UTF8Encoding]::new($false))
-[System.IO.File]::WriteAllText($fullPath, $fullHlsl, [System.Text.UTF8Encoding]::new($false))
+$benchHlsl = @"
+cbuffer TintCB : register(b0) {
+    float4 gTint;
+};
+cbuffer BenchXformCB : register(b1) {
+    float4 gOffsetScale;
+    float4 gColorMod;
+};
+Texture2D gTex2D : register(t0);
+SamplerState gSamp : register(s0);
+struct VSBenchIn {
+    float3 pos : POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+struct VSBenchOut {
+    float4 pos : SV_Position;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+VSBenchOut VSBenchXform(VSBenchIn i) {
+    VSBenchOut o;
+    float2 p = i.pos.xy * gOffsetScale.zw + gOffsetScale.xy;
+    o.pos = float4(p, i.pos.z, 1.0);
+    o.col = i.col * gColorMod;
+    o.uv  = i.uv;
+    return o;
+}
+float4 PSBenchLit(VSBenchOut i) : SV_Target {
+    return float4(saturate(i.col.rgb * gTint.rgb), i.col.a * gTint.a);
+}
+float4 PSBenchTexTint(VSBenchOut i) : SV_Target {
+    float4 t = gTex2D.Sample(gSamp, i.uv);
+    return float4(t.rgb * gTint.rgb, t.a * gTint.a);
+}
+"@
+
+$gfxPath   = Join-Path $outDir "d3d11_smoke_gfx.hlsl"
+$csPath    = Join-Path $outDir "d3d11_smoke_cs.hlsl"
+$fullPath  = Join-Path $outDir "d3d11_full_shaders.hlsl"
+$benchPath = Join-Path $outDir "d3d11_bench_shaders.hlsl"
+[System.IO.File]::WriteAllText($gfxPath,   $gfxHlsl,   [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($csPath,    $csHlsl,    [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($fullPath,  $fullHlsl,  [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($benchPath, $benchHlsl, [System.Text.UTF8Encoding]::new($false))
 
 function Compile-FxcToCArray([string]$HlslPath, [string]$Profile, [string]$Entry, [string]$ArrayName) {
     $binPath = Join-Path $outDir "$ArrayName.dxbc"
@@ -292,9 +331,12 @@ $genH = New-Object System.Text.StringBuilder
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgLoadModStore"   "g_CsImgLoadModStoreDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgAtomicAndArray" "g_CsImgAtomicArrayDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_5_0"           "PSUavWrite"          "g_PsUavWriteDxbc"))
-[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0"           "VSVertexIdClip"      "g_VsVertexIdClipDxbc"))
-[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0"           "PSDynTexel"          "g_PsDynTexelDxbc"))
-[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0"           "PSIcbAndDynUbo"      "g_PsIcbAndDynUboDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath  "vs_4_0"           "VSVertexIdClip"      "g_VsVertexIdClipDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath  "ps_4_0"           "PSDynTexel"          "g_PsDynTexelDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath  "ps_4_0"           "PSIcbAndDynUbo"      "g_PsIcbAndDynUboDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $benchPath "vs_4_0_level_9_3" "VSBenchXform"        "g_VsBenchXformDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $benchPath "ps_4_0_level_9_3" "PSBenchLit"          "g_PsBenchLitDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $benchPath "ps_4_0_level_9_3" "PSBenchTexTint"      "g_PsBenchTexTintDxbc"))
 [System.IO.File]::WriteAllText((Join-Path $outDir "vc7_d3d11_test_shaders_gen.h"), $genH.ToString(), [System.Text.UTF8Encoding]::new($false))
 
 # =============================================================================

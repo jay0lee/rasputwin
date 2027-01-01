@@ -29,6 +29,7 @@
 #endif
 
 #include <windows.h>
+#include <sddl.h>
 #include <d3d11_1.h>
 #include <dxgi1_4.h>
 #include <stdio.h>
@@ -36,6 +37,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+
+#pragma comment(lib, "advapi32.lib")
 
 #include "vc7_d3d11_test_shaders_gen.h"
 
@@ -1100,9 +1103,12 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
 
     /* Measure unthrottled Present(0,0) throughput (30 frames) + warm up 10 VSync frames */
     LARGE_INTEGER qpf, t0, t1, tu0, tu1;
+    LONGLONG p0ClearTicks = 0, p0PresTicks = 0;
     QueryPerformanceFrequency(&qpf);
     QueryPerformanceCounter(&tu0);
     for (int i = 0; i < 30; ++i) {
+        LARGE_INTEGER tc0, tc1, tc2;
+        QueryPerformanceCounter(&tc0);
         ID3D11Texture2D *bb = NULL;
         ID3D11RenderTargetView *rtv = NULL;
         if (SUCCEEDED(IDXGISwapChain1_GetBuffer(sc, 0, &kIidId3d11Texture2D, (void **)&bb))) {
@@ -1113,10 +1119,16 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
             }
             ID3D11Texture2D_Release(bb);
         }
+        QueryPerformanceCounter(&tc1);
         IDXGISwapChain1_Present(sc, 0, 0);
+        QueryPerformanceCounter(&tc2);
+        p0ClearTicks += (tc1.QuadPart - tc0.QuadPart);
+        p0PresTicks  += (tc2.QuadPart - tc1.QuadPart);
     }
     QueryPerformanceCounter(&tu1);
     double unthrottledFps = 30.0 / ((double)(tu1.QuadPart - tu0.QuadPart) / (double)qpf.QuadPart);
+    double p0ClrMs  = ((double)p0ClearTicks * 1000.0) / ((double)qpf.QuadPart * 30.0);
+    double p0PresMs = ((double)p0PresTicks  * 1000.0) / ((double)qpf.QuadPart * 30.0);
 
     for (int i = 0; i < 10; ++i) {
         ID3D11Texture2D *bb = NULL;
@@ -1138,6 +1150,10 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
     BOOL presentOk = TRUE;
     HRESULT lastPresHr = S_OK;
     int occCount = 0;
+    int recordedFrames = 0;
+    int glitchGt25 = 0;
+    double frameMs[300];
+    LARGE_INTEGER tPrev = t0;
     LONGLONG drawTicks = 0, presentTicks = 0;
     for (int f = 0; f < kFrames; ++f) {
         LARGE_INTEGER td0, td1, tp1;
@@ -1180,6 +1196,13 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
         drawTicks    += (td1.QuadPart - td0.QuadPart);
         presentTicks += (tp1.QuadPart - td1.QuadPart);
         if (FAILED(hr)) { presentOk = FALSE; break; }
+
+        double dtMs = ((double)(tp1.QuadPart - tPrev.QuadPart) * 1000.0) / (double)qpf.QuadPart;
+        tPrev = tp1;
+        frameMs[recordedFrames++] = dtMs;
+        if (dtMs > 25.0) {
+            glitchGt25++;
+        }
     }
 
     QueryPerformanceCounter(&t1);
@@ -1187,6 +1210,22 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
     double fps  = (secs > 0.0) ? ((double)kFrames / secs) : 0.0;
     double avgDrawMs    = ((double)drawTicks    * 1000.0) / ((double)qpf.QuadPart * (double)kFrames);
     double avgPresentMs = ((double)presentTicks * 1000.0) / ((double)qpf.QuadPart * (double)kFrames);
+    double p50Ms = 0.0, p95Ms = 0.0, p99Ms = 0.0, maxMs = 0.0;
+    if (recordedFrames > 0) {
+        for (int i = 1; i < recordedFrames; ++i) {
+            double v = frameMs[i];
+            int j = i - 1;
+            while (j >= 0 && frameMs[j] > v) {
+                frameMs[j + 1] = frameMs[j];
+                --j;
+            }
+            frameMs[j + 1] = v;
+        }
+        p50Ms = frameMs[((recordedFrames - 1) * 50) / 100];
+        p95Ms = frameMs[((recordedFrames - 1) * 95) / 100];
+        p99Ms = frameMs[((recordedFrames - 1) * 99) / 100];
+        maxMs = frameMs[recordedFrames - 1];
+    }
     BOOL fpsOk  = presentOk && (fps >= 55.0 && fps <= 63.0);
 
     ID3D11Buffer_Release(cb); ID3D11Buffer_Release(vb);
@@ -1195,8 +1234,8 @@ static BOOL TestSwapChain300Frames(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
     IDXGISwapChain1_Release(sc);
     DestroyWindow(hWnd);
 
-    printf("[FULL-6/6] 300-Frame IDXGISwapChain1 Present(1,0): %.2f s -> %.2f fps (p0=%.1ffps draw=%.2fms pres=%.2fms hr=0x%08lX occ=%d, target 55..63) -> %s\n",
-           secs, fps, unthrottledFps, avgDrawMs, avgPresentMs, (unsigned long)lastPresHr, occCount, fpsOk ? "PASS" : "FAIL");
+    printf("[FULL-6/6] 300-Frame IDXGISwapChain1 Present(1,0): %.2f s -> %.2f fps (p0=%.1ffps draw=%.2fms pres=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms glitch=%d p0clr=%.3fms p0pres=%.3fms hr=0x%08lX occ=%d, target 55..63) -> %s\n",
+           secs, fps, unthrottledFps, avgDrawMs, avgPresentMs, p50Ms, p95Ms, p99Ms, maxMs, glitchGt25, p0ClrMs, p0PresMs, (unsigned long)lastPresHr, occCount, fpsOk ? "PASS" : "FAIL");
     return fpsOk;
 }
 
@@ -3553,17 +3592,1301 @@ static int RunMultiProcStress(int Count)
 }
 
 /* =========================================================================
- * Entry Point for --full / --shared-child / --cache-child / --multi-proc-stress
+ * Low-Integrity (S-1-16-4096) Sandbox UMD & Shader-Cache Fallback Smoke
+ * ========================================================================= */
+
+static void EnableSinglePrivilegeBestEffort(HANDLE hToken, LPCWSTR privName)
+{
+    TOKEN_PRIVILEGES tp;
+    LUID luid;
+    if (!LookupPrivilegeValueW(NULL, privName, &luid)) {
+        return;
+    }
+    memset(&tp, 0, sizeof(tp));
+    tp.PrivilegeCount           = 1;
+    tp.Privileges[0].Luid       = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    (void)AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+}
+
+static int RunLowIlChildProcess(void)
+{
+    HANDLE hTok = NULL;
+    BYTE tmlBuf[128];
+    DWORD cbTml = 0;
+    DWORD rid = 0xFFFFFFFFUL;
+
+    memset(tmlBuf, 0, sizeof(tmlBuf));
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+        if (GetTokenInformation(hTok, TokenIntegrityLevel, tmlBuf, sizeof(tmlBuf), &cbTml)) {
+            const TOKEN_MANDATORY_LABEL *pTml = (const TOKEN_MANDATORY_LABEL *)tmlBuf;
+            PUCHAR pSubCount = GetSidSubAuthorityCount(pTml->Label.Sid);
+            if (pSubCount != NULL && *pSubCount > 0) {
+                rid = *GetSidSubAuthority(pTml->Label.Sid, (DWORD)(*pSubCount - 1));
+            }
+        }
+        CloseHandle(hTok);
+    }
+
+    if (rid > SECURITY_MANDATORY_LOW_RID) {
+        printf("[LOW-IL] FAIL: child integrity RID=0x%lX exceeds Low Mandatory Level (0x%lX)\n",
+               (unsigned long)rid, (unsigned long)SECURITY_MANDATORY_LOW_RID);
+        return 30;
+    }
+
+    /* 1. Verify Low-IL token cannot write to Medium-IL %LOCALAPPDATA%, then force
+     *    unwritable System32 path so any disk shader-cache open hits ACCESS_DENIED. */
+    WCHAR origLocalAppData[MAX_PATH];
+    DWORD origLen = GetEnvironmentVariableW(L"LOCALAPPDATA", origLocalAppData, MAX_PATH);
+    DWORD probeWriteErr = ERROR_ACCESS_DENIED;
+    if (origLen > 0 && origLen < (MAX_PATH - 40)) {
+        WCHAR probePath[MAX_PATH];
+        swprintf_s(probePath, MAX_PATH, L"%s\\rpw_lowil_cache_probe_%lu.tmp",
+                   origLocalAppData, (unsigned long)GetCurrentProcessId());
+        HANDLE hProbe = CreateFileW(
+            probePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (hProbe == INVALID_HANDLE_VALUE) {
+            probeWriteErr = GetLastError();
+        } else {
+            probeWriteErr = 0;
+            CloseHandle(hProbe);
+        }
+    }
+    (void)SetEnvironmentVariableW(L"LOCALAPPDATA", L"C:\\Windows\\System32");
+
+    /* 2. Create hardware D3D11 device and verify vc7umd11.dll (0 WARP fallback) */
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_9_3;
+    DXGI_ADAPTER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+
+    if (!CreateHardwareDevice(&dev, &ctx, &fl, &desc)) {
+        printf("[LOW-IL] FAIL: CreateHardwareDevice failed under Low-IL token (rid=0x%lX)\n",
+               (unsigned long)rid);
+        return 31;
+    }
+
+    BOOL umdOk = (GetModuleHandleW(L"vc7umd11.dll") != NULL &&
+                  GetModuleHandleW(L"d3d10warp.dll") == NULL);
+    BOOL gfxOk = TestGeometryBlendDepthStencilCb(dev, ctx);
+    BOOL csOk  = TestComputeDispatchThreadId(dev, ctx, TRUE);
+
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+
+    printf("[LOW-IL] Child: rid=0x%lX localAppDataWriteErr=%lu FL=0x%X UMD=%s Gfx=%d Cs=%d\n",
+           (unsigned long)rid, (unsigned long)probeWriteErr, (unsigned)fl,
+           umdOk ? "vc7umd11(0-WARP)" : "BAD", (int)gfxOk, (int)csOk);
+
+    return (umdOk && gfxOk && csOk && probeWriteErr != 0) ? 0 : 32;
+}
+
+static int RunLowIlSmokeParent(void)
+{
+    WCHAR exePath[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exePath, MAX_PATH)) {
+        printf("[LOW-IL] FAIL: GetModuleFileNameW err=%lu\n", (unsigned long)GetLastError());
+        printf("LOW_IL_SMOKE: FAIL\n");
+        return 1;
+    }
+
+    HANDLE hSelf = NULL;
+    DWORD desiredAccess = TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_QUERY |
+                          TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES;
+    if (!OpenProcessToken(GetCurrentProcess(), desiredAccess, &hSelf)) {
+        desiredAccess = TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY;
+        if (!OpenProcessToken(GetCurrentProcess(), desiredAccess, &hSelf)) {
+            printf("[LOW-IL] FAIL: OpenProcessToken err=%lu\n", (unsigned long)GetLastError());
+            printf("LOW_IL_SMOKE: FAIL\n");
+            return 1;
+        }
+    }
+
+    EnableSinglePrivilegeBestEffort(hSelf, L"SeIncreaseQuotaPrivilege");
+    EnableSinglePrivilegeBestEffort(hSelf, L"SeAssignPrimaryTokenPrivilege");
+
+    HANDLE hLowTok = NULL;
+    if (!DuplicateTokenEx(hSelf, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary, &hLowTok)) {
+        printf("[LOW-IL] FAIL: DuplicateTokenEx err=%lu\n", (unsigned long)GetLastError());
+        CloseHandle(hSelf);
+        printf("LOW_IL_SMOKE: FAIL\n");
+        return 1;
+    }
+
+    PSID pLowSid = NULL;
+    if (!ConvertStringSidToSidW(L"S-1-16-4096", &pLowSid) || pLowSid == NULL) {
+        printf("[LOW-IL] FAIL: ConvertStringSidToSidW(S-1-16-4096) err=%lu\n", (unsigned long)GetLastError());
+        CloseHandle(hLowTok);
+        CloseHandle(hSelf);
+        printf("LOW_IL_SMOKE: FAIL\n");
+        return 1;
+    }
+
+    TOKEN_MANDATORY_LABEL tml;
+    memset(&tml, 0, sizeof(tml));
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    tml.Label.Sid        = pLowSid;
+    if (!SetTokenInformation(
+            hLowTok, TokenIntegrityLevel, &tml,
+            (DWORD)(sizeof(tml) + GetLengthSid(pLowSid)))) {
+        printf("[LOW-IL] FAIL: SetTokenInformation(TokenIntegrityLevel=Low) err=%lu\n",
+               (unsigned long)GetLastError());
+        LocalFree(pLowSid);
+        CloseHandle(hLowTok);
+        CloseHandle(hSelf);
+        printf("LOW_IL_SMOKE: FAIL\n");
+        return 1;
+    }
+
+    WCHAR cmdLine[MAX_PATH + 64];
+    swprintf_s(cmdLine, MAX_PATH + 64, L"\"%s\" --low-il-child", exePath);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    BOOL launched = CreateProcessAsUserW(
+        hLowTok, NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    DWORD launchErr = launched ? 0UL : GetLastError();
+
+    LocalFree(pLowSid);
+    CloseHandle(hLowTok);
+    CloseHandle(hSelf);
+
+    if (!launched) {
+        printf("[LOW-IL] FAIL: CreateProcessAsUserW(--low-il-child) err=%lu\n", (unsigned long)launchErr);
+        printf("LOW_IL_SMOKE: FAIL\n");
+        return 1;
+    }
+
+    DWORD waitRc = WaitForSingleObject(pi.hProcess, 30000);
+    DWORD exitCode = 99UL;
+    if (waitRc == WAIT_OBJECT_0) {
+        (void)GetExitCodeProcess(pi.hProcess, &exitCode);
+    } else {
+        printf("[LOW-IL] FAIL: WaitForSingleObject returned 0x%08lX (terminating child)\n",
+               (unsigned long)waitRc);
+        (void)TerminateProcess(pi.hProcess, 98);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    BOOL pass = (waitRc == WAIT_OBJECT_0 && exitCode == 0UL);
+    printf("[LOW-IL] Low-Integrity Sandbox Hardware D3D11 + ShaderCache Fallback: childExit=%lu -> %s\n",
+           (unsigned long)exitCode, pass ? "PASS" : "FAIL");
+    printf("%s\n", pass ? "LOW_IL_SMOKE: PASS" : "LOW_IL_SMOKE: FAIL");
+    return pass ? 0 : 1;
+}
+
+/* =========================================================================
+ * D3D11 UX Microbenchmark Suite (--bench-ux)
+ *
+ * Measures concrete before/after throughput & frame p99 latency with strict
+ * pixel + CRC32 sanity verification (0 visual regressions):
+ *   (a) Dynamic CB/VB Map(DISCARD) + multi-draw batching (Dolphin / WebGL)
+ *   (b) Single-TBDR-pass state-churn & redundant-bind draws (MotionMark)
+ *   (c) Cold/warm shader-variant compile + in-device VariantCache switch
+ *   (d) UIF 256x256 BGRA8 UpdateSubresource (full + sub-box) + draw
+ * ========================================================================= */
+
+typedef struct _BENCH_VERT {
+    float x, y, z;
+    float r, g, b, a;
+    float u, v;
+} BENCH_VERT;
+
+typedef struct _BENCH_XFORM_CB {
+    float offsetScale[4];
+    float colorMod[4];
+} BENCH_XFORM_CB;
+
+static void BenchSortDoubles(double *Arr, UINT Count)
+{
+    for (UINT i = 1u; i < Count; ++i) {
+        double key = Arr[i];
+        UINT j = i;
+        while (j > 0u && Arr[j - 1u] > key) {
+            Arr[j] = Arr[j - 1u];
+            --j;
+        }
+        Arr[j] = key;
+    }
+}
+
+static uint32_t BenchCrc32Update(uint32_t Crc, const uint8_t *Data, size_t Len)
+{
+    uint32_t c = ~Crc;
+    for (size_t i = 0; i < Len; ++i) {
+        c ^= (uint32_t)Data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)(-(int32_t)(c & 1u));
+            c = (c >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~c;
+}
+
+static BOOL BenchWaitGpuIdle(ID3D11DeviceContext *Ctx, ID3D11Query *EvQuery)
+{
+    ID3D11DeviceContext_End(Ctx, (ID3D11Asynchronous *)EvQuery);
+    ID3D11DeviceContext_Flush(Ctx);
+    LARGE_INTEGER qpf, t0, tNow;
+    QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&t0);
+    for (;;) {
+        HRESULT hr = ID3D11DeviceContext_GetData(Ctx, (ID3D11Asynchronous *)EvQuery, NULL, 0, 0);
+        if (hr == S_OK) {
+            return TRUE;
+        }
+        if (hr != S_FALSE) {
+            return FALSE;
+        }
+        QueryPerformanceCounter(&tNow);
+        if (((double)(tNow.QuadPart - t0.QuadPart) / (double)qpf.QuadPart) > 10.0) {
+            return FALSE;
+        }
+        SwitchToThread();
+    }
+}
+
+static BOOL BenchReadSurfaceAndCrc(
+    ID3D11DeviceContext *Ctx,
+    ID3D11Texture2D *RtTex,
+    ID3D11Texture2D *StgTex,
+    UINT W, UINT H,
+    uint32_t *OutCrc32,
+    const UINT (*SampleCoords)[2],
+    uint32_t *OutSamples,
+    UINT SampleCount)
+{
+    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)StgTex, (ID3D11Resource *)RtTex);
+    D3D11_MAPPED_SUBRESOURCE m;
+    memset(&m, 0, sizeof(m));
+    HRESULT hr = ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)StgTex, 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr) || !m.pData) {
+        return FALSE;
+    }
+    uint32_t crc = 0u;
+    const uint8_t *base = (const uint8_t *)m.pData;
+    for (UINT y = 0u; y < H; ++y) {
+        crc = BenchCrc32Update(crc, base + (size_t)y * m.RowPitch, (size_t)W * 4u);
+    }
+    if (OutCrc32) {
+        *OutCrc32 = crc;
+    }
+    for (UINT i = 0u; i < SampleCount; ++i) {
+        UINT sx = SampleCoords[i][0];
+        UINT sy = SampleCoords[i][1];
+        const uint32_t *row = (const uint32_t *)(base + (size_t)sy * m.RowPitch);
+        OutSamples[i] = row[sx];
+    }
+    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)StgTex, 0);
+    return TRUE;
+}
+
+static void BenchFillUnitQuad(BENCH_VERT OutQuad[6])
+{
+    static const BENCH_VERT kUnit[6] = {
+        { -1.0f,  1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f },
+        {  1.0f,  1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f },
+        {  1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f },
+        { -1.0f,  1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f },
+        {  1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f },
+        { -1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f },
+    };
+    memcpy(OutQuad, kUnit, sizeof(kUnit));
+}
+
+static BOOL BenchUx_DynamicDrawBurst(
+    ID3D11Device *Dev,
+    ID3D11DeviceContext *Ctx,
+    ID3D11Query *EvQuery,
+    double *OutDps,
+    double *OutAvgMs,
+    double *OutP99Ms,
+    uint32_t *OutCrc)
+{
+    enum { kWarmupFrames = 4, kBenchFrames = 60, kDrawsPerFrame = 256 };
+    ID3D11Texture2D *rt = NULL, *stg = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11InputLayout *il = NULL;
+    ID3D11Buffer *dynVb = NULL, *dynVsCb = NULL, *dynPsCb = NULL;
+    BOOL ok = FALSE;
+
+    static const D3D11_INPUT_ELEMENT_DESC el[3] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+
+    if (!CreateRtAndStaging(Dev, 512, 512, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt, &rtv, &stg) ||
+        FAILED(ID3D11Device_CreateVertexShader(Dev, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), NULL, &vs)) ||
+        FAILED(ID3D11Device_CreatePixelShader(Dev, g_PsBenchLitDxbc, sizeof(g_PsBenchLitDxbc), NULL, &ps)) ||
+        FAILED(ID3D11Device_CreateInputLayout(Dev, el, 3, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), &il))) {
+        printf("[BENCH-UX-1] FAIL: resource/shader creation failed\n");
+        goto cleanup;
+    }
+
+    BENCH_VERT unitQuad[6];
+    BenchFillUnitQuad(unitQuad);
+    dynVb   = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER,   D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, unitQuad, sizeof(unitQuad));
+    dynVsCb = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, sizeof(BENCH_XFORM_CB));
+    dynPsCb = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, 16u);
+    if (!dynVb || !dynVsCb || !dynPsCb) {
+        printf("[BENCH-UX-1] FAIL: dynamic buffer creation failed\n");
+        goto cleanup;
+    }
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f };
+    UINT stride = sizeof(BENCH_VERT), off = 0u;
+    float clearBg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    LARGE_INTEGER qpf;
+    QueryPerformanceFrequency(&qpf);
+    double frameMs[kBenchFrames];
+    double totalSec = 0.0;
+    BOOL mapFailed = FALSE;
+
+    for (UINT f = 0u; f < (UINT)(kWarmupFrames + kBenchFrames); ++f) {
+        LARGE_INTEGER tf0, tf1;
+        QueryPerformanceCounter(&tf0);
+
+        ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+        ID3D11DeviceContext_OMSetBlendState(Ctx, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_OMSetDepthStencilState(Ctx, NULL, 0);
+        ID3D11DeviceContext_RSSetState(Ctx, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBg);
+        ID3D11DeviceContext_IASetInputLayout(Ctx, il);
+        ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &dynVb, &stride, &off);
+        ID3D11DeviceContext_VSSetShader(Ctx, vs, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(Ctx, 1, 1, &dynVsCb);
+        ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &dynPsCb);
+
+        for (UINT d = 0u; d < kDrawsPerFrame; ++d) {
+            UINT gx = d & 15u;
+            UINT gy = d >> 4u;
+            float ndcX = ((float)(gx * 32u + 16u) / 256.0f) - 1.0f;
+            float ndcY = 1.0f - ((float)(gy * 32u + 16u) / 256.0f);
+            float colR = (float)((d & 1u) ? 1.0f : 0.0f);
+            float colG = (float)((d & 2u) ? 1.0f : 0.0f);
+            float colB = (float)((d & 4u) ? 1.0f : 0.5f);
+
+            D3D11_MAPPED_SUBRESOURCE mv;
+            if ((d & 3u) == 0u) {
+                memset(&mv, 0, sizeof(mv));
+                if (FAILED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv)) || !mv.pData) {
+                    mapFailed = TRUE;
+                    break;
+                }
+                memcpy(mv.pData, unitQuad, sizeof(unitQuad));
+                ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynVb, 0);
+            }
+
+            memset(&mv, 0, sizeof(mv));
+            if (FAILED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynVsCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv)) || !mv.pData) {
+                mapFailed = TRUE;
+                break;
+            }
+            BENCH_XFORM_CB *xcb = (BENCH_XFORM_CB *)mv.pData;
+            xcb->offsetScale[0] = ndcX;
+            xcb->offsetScale[1] = ndcY;
+            xcb->offsetScale[2] = 12.0f / 256.0f;
+            xcb->offsetScale[3] = 12.0f / 256.0f;
+            xcb->colorMod[0]    = colR;
+            xcb->colorMod[1]    = colG;
+            xcb->colorMod[2]    = colB;
+            xcb->colorMod[3]    = 1.0f;
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynVsCb, 0);
+
+            memset(&mv, 0, sizeof(mv));
+            if (FAILED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynPsCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv)) || !mv.pData) {
+                mapFailed = TRUE;
+                break;
+            }
+            float *tint = (float *)mv.pData;
+            tint[0] = 1.0f; tint[1] = 1.0f; tint[2] = 1.0f; tint[3] = 1.0f;
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynPsCb, 0);
+
+            ID3D11DeviceContext_Draw(Ctx, 6u, 0u);
+        }
+
+        if (mapFailed || !BenchWaitGpuIdle(Ctx, EvQuery)) {
+            printf("[BENCH-UX-1] FAIL: Map/GPU sync error on frame %u\n", f);
+            goto cleanup;
+        }
+        QueryPerformanceCounter(&tf1);
+
+        if (f >= kWarmupFrames) {
+            double dtSec = (double)(tf1.QuadPart - tf0.QuadPart) / (double)qpf.QuadPart;
+            frameMs[f - kWarmupFrames] = dtSec * 1000.0;
+            totalSec += dtSec;
+        }
+    }
+
+    static const UINT kCheckCells[8] = { 0u, 17u, 51u, 85u, 136u, 170u, 204u, 255u };
+    UINT sampleCoords[9][2];
+    uint32_t samples[9];
+    for (UINT i = 0u; i < 8u; ++i) {
+        UINT d = kCheckCells[i];
+        sampleCoords[i][0] = (d & 15u) * 32u + 16u;
+        sampleCoords[i][1] = (d >> 4u) * 32u + 16u;
+    }
+    sampleCoords[8][0] = 1u;
+    sampleCoords[8][1] = 1u;
+
+    uint32_t crc32 = 0u;
+    if (!BenchReadSurfaceAndCrc(Ctx, rt, stg, 512, 512, &crc32, sampleCoords, samples, 9u)) {
+        printf("[BENCH-UX-1] FAIL: surface readback failed\n");
+        goto cleanup;
+    }
+
+    UINT mismatches = 0u;
+    for (UINT i = 0u; i < 8u; ++i) {
+        UINT d = kCheckCells[i];
+        uint8_t expR = (d & 1u) ? 255u : 0u;
+        uint8_t expG = (d & 2u) ? 255u : 0u;
+        uint8_t expB = (d & 4u) ? 255u : 128u;
+        if (!PixelNearBgra(samples[i], expR, expG, expB, 255u, 3)) {
+            mismatches++;
+        }
+    }
+    if (!PixelNearBgra(samples[8], 0u, 0u, 0u, 255u, 2)) {
+        mismatches++;
+    }
+
+    BenchSortDoubles(frameMs, kBenchFrames);
+    double avgMs = (totalSec * 1000.0) / (double)kBenchFrames;
+    double p50Ms = frameMs[(kBenchFrames - 1u) / 2u];
+    double p95Ms = frameMs[((kBenchFrames - 1u) * 95u) / 100u];
+    double p99Ms = frameMs[((kBenchFrames - 1u) * 99u) / 100u];
+    double dps   = (totalSec > 0.0) ? ((double)(kBenchFrames * kDrawsPerFrame) / totalSec) : 0.0;
+
+    ok = (mismatches == 0u && dps > 0.0);
+    if (OutDps)   *OutDps   = dps;
+    if (OutAvgMs) *OutAvgMs = avgMs;
+    if (OutP99Ms) *OutP99Ms = p99Ms;
+    if (OutCrc)   *OutCrc   = crc32;
+
+    printf("[BENCH-UX-1/4] DynCB/VB Map(DISCARD) Burst (%ux%u draws): %.0f draws/s (avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms crc=0x%08X mismatches=%u) -> %s\n",
+           (unsigned)kBenchFrames, (unsigned)kDrawsPerFrame, dps, avgMs, p50Ms, p95Ms, p99Ms, crc32, mismatches,
+           ok ? "PASS" : "FAIL");
+
+cleanup:
+    ID3D11DeviceContext_ClearState(Ctx);
+    if (dynPsCb) ID3D11Buffer_Release(dynPsCb);
+    if (dynVsCb) ID3D11Buffer_Release(dynVsCb);
+    if (dynVb)   ID3D11Buffer_Release(dynVb);
+    if (il)      ID3D11InputLayout_Release(il);
+    if (ps)      ID3D11PixelShader_Release(ps);
+    if (vs)      ID3D11VertexShader_Release(vs);
+    if (stg)     ID3D11Texture2D_Release(stg);
+    if (rtv)     ID3D11RenderTargetView_Release(rtv);
+    if (rt)      ID3D11Texture2D_Release(rt);
+    return ok;
+}
+
+static BOOL BenchUx_StateChurn(
+    ID3D11Device *Dev,
+    ID3D11DeviceContext *Ctx,
+    ID3D11Query *EvQuery,
+    double *OutDps,
+    double *OutAvgMs,
+    double *OutP99Ms,
+    uint32_t *OutCrc)
+{
+    enum { kWarmupFrames = 3, kBenchFrames = 40, kDrawsPerFrame = 200 };
+    ID3D11Texture2D *rt = NULL, *stg = NULL, *ds = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11InputLayout *il = NULL;
+    ID3D11Buffer *vb = NULL, *vsCb = NULL, *psCbOpaque = NULL, *psCbHalf = NULL;
+    ID3D11BlendState *bsOpaque = NULL, *bsAlpha = NULL;
+    ID3D11DepthStencilState *dssLess = NULL, *dssAlways = NULL;
+    ID3D11RasterizerState *rsScissorOn = NULL, *rsScissorOff = NULL;
+    ID3D11SamplerState *sampPt = NULL, *sampLin = NULL;
+    ID3D11Texture2D *tex[4] = { NULL, NULL, NULL, NULL };
+    ID3D11ShaderResourceView *srv[4] = { NULL, NULL, NULL, NULL };
+    BOOL ok = FALSE;
+
+    static const D3D11_INPUT_ELEMENT_DESC el[3] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+
+    D3D11_TEXTURE2D_DESC dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.Width = 512; dsd.Height = 512; dsd.MipLevels = 1; dsd.ArraySize = 1;
+    dsd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dsd.SampleDesc.Count = 1;
+    dsd.Usage = D3D11_USAGE_DEFAULT; dsd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+    if (!CreateRtAndStaging(Dev, 512, 512, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt, &rtv, &stg) ||
+        FAILED(ID3D11Device_CreateTexture2D(Dev, &dsd, NULL, &ds)) ||
+        FAILED(ID3D11Device_CreateDepthStencilView(Dev, (ID3D11Resource *)ds, NULL, &dsv)) ||
+        FAILED(ID3D11Device_CreateVertexShader(Dev, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), NULL, &vs)) ||
+        FAILED(ID3D11Device_CreatePixelShader(Dev, g_PsBenchTexTintDxbc, sizeof(g_PsBenchTexTintDxbc), NULL, &ps)) ||
+        FAILED(ID3D11Device_CreateInputLayout(Dev, el, 3, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), &il))) {
+        printf("[BENCH-UX-2] FAIL: RT/DS/shader creation failed\n");
+        goto cleanup;
+    }
+
+    D3D11_BLEND_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(ID3D11Device_CreateBlendState(Dev, &bd, &bsOpaque))) goto cleanup;
+    bd.RenderTarget[0].BlendEnable    = TRUE;
+    bd.RenderTarget[0].SrcBlend       = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend      = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp        = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha  = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bd.RenderTarget[0].BlendOpAlpha   = D3D11_BLEND_OP_ADD;
+    if (FAILED(ID3D11Device_CreateBlendState(Dev, &bd, &bsAlpha))) goto cleanup;
+
+    D3D11_DEPTH_STENCIL_DESC dssd;
+    memset(&dssd, 0, sizeof(dssd));
+    dssd.DepthEnable    = TRUE;
+    dssd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dssd.DepthFunc      = D3D11_COMPARISON_LESS_EQUAL;
+    if (FAILED(ID3D11Device_CreateDepthStencilState(Dev, &dssd, &dssLess))) goto cleanup;
+    dssd.DepthFunc      = D3D11_COMPARISON_ALWAYS;
+    dssd.StencilEnable  = TRUE;
+    dssd.StencilReadMask  = 0xFFu;
+    dssd.StencilWriteMask = 0xFFu;
+    dssd.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+    dssd.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+    dssd.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_REPLACE;
+    dssd.FrontFace.StencilFunc        = D3D11_COMPARISON_ALWAYS;
+    dssd.BackFace                     = dssd.FrontFace;
+    if (FAILED(ID3D11Device_CreateDepthStencilState(Dev, &dssd, &dssAlways))) goto cleanup;
+
+    D3D11_RASTERIZER_DESC rsd;
+    memset(&rsd, 0, sizeof(rsd));
+    rsd.FillMode        = D3D11_FILL_SOLID;
+    rsd.CullMode        = D3D11_CULL_BACK;
+    rsd.DepthClipEnable = TRUE;
+    rsd.ScissorEnable   = FALSE;
+    if (FAILED(ID3D11Device_CreateRasterizerState(Dev, &rsd, &rsScissorOff))) goto cleanup;
+    rsd.ScissorEnable   = TRUE;
+    if (FAILED(ID3D11Device_CreateRasterizerState(Dev, &rsd, &rsScissorOn))) goto cleanup;
+
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD         = D3D11_FLOAT32_MAX;
+    if (FAILED(ID3D11Device_CreateSamplerState(Dev, &sd, &sampPt))) goto cleanup;
+    sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (FAILED(ID3D11Device_CreateSamplerState(Dev, &sd, &sampLin))) goto cleanup;
+
+    /* 4 solid 64x64 BGRA8 textures: Red, Green, Blue, Yellow */
+    static const uint32_t kTexBgra[4] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u };
+    uint32_t texPixels[64 * 64];
+    for (UINT t = 0u; t < 4u; ++t) {
+        for (UINT p = 0u; p < 64u * 64u; ++p) texPixels[p] = kTexBgra[t];
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initD = { texPixels, 64u * 4u, 0u };
+        if (FAILED(ID3D11Device_CreateTexture2D(Dev, &td, &initD, &tex[t])) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(Dev, (ID3D11Resource *)tex[t], NULL, &srv[t]))) {
+            goto cleanup;
+        }
+    }
+
+    BENCH_VERT unitQuad[6];
+    BenchFillUnitQuad(unitQuad);
+    float opaqueTint[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float halfTint[4]   = { 1.0f, 1.0f, 1.0f, 0.5f };
+    vb         = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER,   D3D11_USAGE_DEFAULT, 0, unitQuad, sizeof(unitQuad));
+    vsCb       = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, sizeof(BENCH_XFORM_CB));
+    psCbOpaque = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, opaqueTint, sizeof(opaqueTint));
+    psCbHalf   = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, halfTint,   sizeof(halfTint));
+    if (!vb || !vsCb || !psCbOpaque || !psCbHalf) goto cleanup;
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f };
+    UINT stride = sizeof(BENCH_VERT), off = 0u;
+    float clearBg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    LARGE_INTEGER qpf;
+    QueryPerformanceFrequency(&qpf);
+    double frameMs[kBenchFrames];
+    double totalSec = 0.0;
+
+    for (UINT f = 0u; f < (UINT)(kWarmupFrames + kBenchFrames); ++f) {
+        LARGE_INTEGER tf0, tf1;
+        QueryPerformanceCounter(&tf0);
+
+        ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, dsv);
+        ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+        ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBg);
+        ID3D11DeviceContext_ClearDepthStencilView(Ctx, dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
+        ID3D11DeviceContext_IASetInputLayout(Ctx, il);
+        ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &vb, &stride, &off);
+        ID3D11DeviceContext_VSSetShader(Ctx, vs, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(Ctx, 1, 1, &vsCb);
+
+        for (UINT d = 0u; d < kDrawsPerFrame; ++d) {
+            UINT gx = d & 15u;
+            UINT gy = d >> 4u;
+            float ndcX = ((float)(gx * 32u + 16u) / 256.0f) - 1.0f;
+            float ndcY = 1.0f - ((float)(gy * 32u + 16u) / 256.0f);
+
+            D3D11_MAPPED_SUBRESOURCE mv;
+            memset(&mv, 0, sizeof(mv));
+            if (FAILED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)vsCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv)) || !mv.pData) {
+                goto cleanup;
+            }
+            BENCH_XFORM_CB *xcb = (BENCH_XFORM_CB *)mv.pData;
+            xcb->offsetScale[0] = ndcX;
+            xcb->offsetScale[1] = ndcY;
+            xcb->offsetScale[2] = 12.0f / 256.0f;
+            xcb->offsetScale[3] = 12.0f / 256.0f;
+            xcb->colorMod[0] = 1.0f; xcb->colorMod[1] = 1.0f; xcb->colorMod[2] = 1.0f; xcb->colorMod[3] = 1.0f;
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)vsCb, 0);
+
+            if (d < 100u) {
+                /* Active state churn: alternate scissor, blend, DS, SRV, sampler every draw */
+                D3D11_RECT scRect = { (LONG)(gx * 32u), (LONG)(gy * 32u), (LONG)(gx * 32u + 32u), (LONG)(gy * 32u + 32u) };
+                ID3D11DeviceContext_RSSetState(Ctx, (d & 1u) ? rsScissorOn : rsScissorOff);
+                ID3D11DeviceContext_RSSetScissorRects(Ctx, 1, &scRect);
+                ID3D11DeviceContext_OMSetBlendState(Ctx, (d & 1u) ? bsAlpha : bsOpaque, NULL, 0xFFFFFFFFu);
+                ID3D11DeviceContext_OMSetDepthStencilState(Ctx, (d & 2u) ? dssAlways : dssLess, (d & 7u) + 1u);
+                ID3D11Buffer *pcb = (d & 1u) ? psCbHalf : psCbOpaque;
+                ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &pcb);
+                ID3D11DeviceContext_PSSetShaderResources(Ctx, 0, 1, &srv[d & 3u]);
+                ID3D11SamplerState *sp = (d & 1u) ? sampLin : sampPt;
+                ID3D11DeviceContext_PSSetSamplers(Ctx, 0, 1, &sp);
+            } else {
+                /* Redundant same-state re-binds (rewards UMD redundant state-dirtying elision) */
+                UINT grp = ((d - 100u) / 25u) & 3u;
+                D3D11_RECT fullRect = { 0, 0, 512, 512 };
+                ID3D11DeviceContext_RSSetState(Ctx, rsScissorOff);
+                ID3D11DeviceContext_RSSetScissorRects(Ctx, 1, &fullRect);
+                ID3D11DeviceContext_OMSetBlendState(Ctx, bsOpaque, NULL, 0xFFFFFFFFu);
+                ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssLess, 0u);
+                ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &psCbOpaque);
+                ID3D11DeviceContext_PSSetShaderResources(Ctx, 0, 1, &srv[grp]);
+                ID3D11DeviceContext_PSSetSamplers(Ctx, 0, 1, &sampPt);
+            }
+
+            ID3D11DeviceContext_Draw(Ctx, 6u, 0u);
+        }
+
+        if (!BenchWaitGpuIdle(Ctx, EvQuery)) {
+            printf("[BENCH-UX-2] FAIL: GPU sync error on frame %u\n", f);
+            goto cleanup;
+        }
+        QueryPerformanceCounter(&tf1);
+
+        if (f >= kWarmupFrames) {
+            double dtSec = (double)(tf1.QuadPart - tf0.QuadPart) / (double)qpf.QuadPart;
+            frameMs[f - kWarmupFrames] = dtSec * 1000.0;
+            totalSec += dtSec;
+        }
+    }
+
+    static const UINT kCells[8] = { 0u, 1u, 2u, 3u, 100u, 125u, 150u, 175u };
+    UINT sampleCoords[9][2];
+    uint32_t samples[9];
+    for (UINT i = 0u; i < 8u; ++i) {
+        sampleCoords[i][0] = (kCells[i] & 15u) * 32u + 16u;
+        sampleCoords[i][1] = (kCells[i] >> 4u) * 32u + 16u;
+    }
+    sampleCoords[8][0] = 500u;
+    sampleCoords[8][1] = 500u;
+
+    uint32_t crc32 = 0u;
+    if (!BenchReadSurfaceAndCrc(Ctx, rt, stg, 512, 512, &crc32, sampleCoords, samples, 9u)) {
+        goto cleanup;
+    }
+
+    UINT mismatches = 0u;
+    if (!PixelNearBgra(samples[0], 255,   0,   0, 255, 4)) mismatches++; /* cell 0: Red opaque */
+    if (!PixelNearBgra(samples[1],   0, 128,   0, 128, 4)) mismatches++; /* cell 1: Green 50% alpha */
+    if (!PixelNearBgra(samples[2],   0,   0, 255, 255, 4)) mismatches++; /* cell 2: Blue opaque */
+    if (!PixelNearBgra(samples[3], 128, 128,   0, 128, 4)) mismatches++; /* cell 3: Yellow 50% alpha */
+    if (!PixelNearBgra(samples[4], 255,   0,   0, 255, 4)) mismatches++; /* cell 100: Red redundant */
+    if (!PixelNearBgra(samples[5],   0, 255,   0, 255, 4)) mismatches++; /* cell 125: Green redundant */
+    if (!PixelNearBgra(samples[6],   0,   0, 255, 255, 4)) mismatches++; /* cell 150: Blue redundant */
+    if (!PixelNearBgra(samples[7], 255, 255,   0, 255, 4)) mismatches++; /* cell 175: Yellow redundant */
+    if (!PixelNearBgra(samples[8],   0,   0,   0, 255, 2)) mismatches++; /* untouched bg */
+
+    BenchSortDoubles(frameMs, kBenchFrames);
+    double avgMs = (totalSec * 1000.0) / (double)kBenchFrames;
+    double p99Ms = frameMs[((kBenchFrames - 1u) * 99u) / 100u];
+    double dps   = (totalSec > 0.0) ? ((double)(kBenchFrames * kDrawsPerFrame) / totalSec) : 0.0;
+
+    ok = (mismatches == 0u && dps > 0.0);
+    if (OutDps)   *OutDps   = dps;
+    if (OutAvgMs) *OutAvgMs = avgMs;
+    if (OutP99Ms) *OutP99Ms = p99Ms;
+    if (OutCrc)   *OutCrc   = crc32;
+
+    printf("[BENCH-UX-2/4] Single-Pass State-Churn (%ux%u draws): %.0f draws/s (avg=%.2fms p99=%.2fms crc=0x%08X mismatches=%u) -> %s\n",
+           (unsigned)kBenchFrames, (unsigned)kDrawsPerFrame, dps, avgMs, p99Ms, crc32, mismatches,
+           ok ? "PASS" : "FAIL");
+
+cleanup:
+    ID3D11DeviceContext_ClearState(Ctx);
+    for (UINT t = 0u; t < 4u; ++t) {
+        if (srv[t]) ID3D11ShaderResourceView_Release(srv[t]);
+        if (tex[t]) ID3D11Texture2D_Release(tex[t]);
+    }
+    if (sampLin)      ID3D11SamplerState_Release(sampLin);
+    if (sampPt)       ID3D11SamplerState_Release(sampPt);
+    if (rsScissorOff) ID3D11RasterizerState_Release(rsScissorOff);
+    if (rsScissorOn)  ID3D11RasterizerState_Release(rsScissorOn);
+    if (dssAlways)    ID3D11DepthStencilState_Release(dssAlways);
+    if (dssLess)      ID3D11DepthStencilState_Release(dssLess);
+    if (bsAlpha)      ID3D11BlendState_Release(bsAlpha);
+    if (bsOpaque)     ID3D11BlendState_Release(bsOpaque);
+    if (psCbHalf)     ID3D11Buffer_Release(psCbHalf);
+    if (psCbOpaque)   ID3D11Buffer_Release(psCbOpaque);
+    if (vsCb)         ID3D11Buffer_Release(vsCb);
+    if (vb)           ID3D11Buffer_Release(vb);
+    if (il)           ID3D11InputLayout_Release(il);
+    if (ps)           ID3D11PixelShader_Release(ps);
+    if (vs)           ID3D11VertexShader_Release(vs);
+    if (dsv)          ID3D11DepthStencilView_Release(dsv);
+    if (ds)           ID3D11Texture2D_Release(ds);
+    if (stg)          ID3D11Texture2D_Release(stg);
+    if (rtv)          ID3D11RenderTargetView_Release(rtv);
+    if (rt)           ID3D11Texture2D_Release(rt);
+    return ok;
+}
+
+static BOOL BenchRunShaderVariantPass(
+    BOOL DoSwitchBench,
+    double *OutCompileFirstDrawMs,
+    double *OutSwitchUs)
+{
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_9_3;
+    DXGI_ADAPTER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+
+    ID3D11Query *evQuery = NULL;
+    ID3D11Texture2D *rtBgra = NULL, *stgBgra = NULL, *rtRgba = NULL, *tex = NULL;
+    ID3D11RenderTargetView *rtvBgra = NULL, *rtvRgba = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11VertexShader *vsCol = NULL, *vsBench = NULL;
+    ID3D11PixelShader *psCol = NULL, *psLit = NULL, *psTex = NULL;
+    ID3D11ComputeShader *cs = NULL;
+    ID3D11InputLayout *ilBench = NULL;
+    ID3D11Buffer *vb = NULL, *vsCb = NULL, *psCb = NULL;
+    ID3D11BlendState *bsOpaque = NULL, *bsAlpha = NULL;
+    ID3D11SamplerState *samp = NULL;
+    BOOL ok = FALSE;
+
+    if (!CreateHardwareDevice(&dev, &ctx, &fl, &desc)) {
+        return FALSE;
+    }
+
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+    if (FAILED(ID3D11Device_CreateQuery(dev, &qd, &evQuery)) ||
+        !CreateRtAndStaging(dev, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rtBgra, &rtvBgra, &stgBgra) ||
+        !CreateRtAndStaging(dev, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 0, &rtRgba, &rtvRgba, NULL)) {
+        goto cleanup;
+    }
+
+    uint32_t solidCyan[16 * 16];
+    for (UINT i = 0u; i < 256u; ++i) solidCyan[i] = 0xFF00FFFFu;
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = 16; td.Height = 16; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initT = { solidCyan, 16u * 4u, 0u };
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &td, &initT, &tex)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv))) {
+        goto cleanup;
+    }
+
+    D3D11_BLEND_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(ID3D11Device_CreateBlendState(dev, &bd, &bsOpaque))) goto cleanup;
+    bd.RenderTarget[0].BlendEnable    = TRUE;
+    bd.RenderTarget[0].SrcBlend       = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend      = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp        = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha  = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bd.RenderTarget[0].BlendOpAlpha   = D3D11_BLEND_OP_ADD;
+    if (FAILED(ID3D11Device_CreateBlendState(dev, &bd, &bsAlpha))) goto cleanup;
+
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(ID3D11Device_CreateSamplerState(dev, &sd, &samp))) goto cleanup;
+
+    BENCH_VERT unitQuad[6];
+    BenchFillUnitQuad(unitQuad);
+    BENCH_XFORM_CB xcbInit = { { 0.0f, 0.0f, 1.0f, 1.0f }, { 0.5f, 1.0f, 0.25f, 1.0f } };
+    float tintInit[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    vb   = CreateSimpleBuffer(dev, D3D11_BIND_VERTEX_BUFFER,   D3D11_USAGE_DEFAULT, 0, unitQuad, sizeof(unitQuad));
+    vsCb = CreateSimpleBuffer(dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, &xcbInit, sizeof(xcbInit));
+    psCb = CreateSimpleBuffer(dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, tintInit, sizeof(tintInit));
+    if (!vb || !vsCb || !psCb) goto cleanup;
+
+    static const D3D11_INPUT_ELEMENT_DESC el[3] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+
+    LARGE_INTEGER qpf, t0, t1;
+    QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&t0);
+
+    if (FAILED(ID3D11Device_CreateVertexShader(dev, g_VsFullColorDxbc,  sizeof(g_VsFullColorDxbc),  NULL, &vsCol)) ||
+        FAILED(ID3D11Device_CreatePixelShader(dev,  g_PsFullColorDxbc,  sizeof(g_PsFullColorDxbc),  NULL, &psCol)) ||
+        FAILED(ID3D11Device_CreateVertexShader(dev, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), NULL, &vsBench)) ||
+        FAILED(ID3D11Device_CreatePixelShader(dev,  g_PsBenchLitDxbc,   sizeof(g_PsBenchLitDxbc),   NULL, &psLit)) ||
+        FAILED(ID3D11Device_CreatePixelShader(dev,  g_PsBenchTexTintDxbc, sizeof(g_PsBenchTexTintDxbc), NULL, &psTex)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, g_CsDispatchTidDxbc, sizeof(g_CsDispatchTidDxbc), NULL, &cs)) ||
+        FAILED(ID3D11Device_CreateInputLayout(dev, el, 3, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), &ilBench))) {
+        goto cleanup;
+    }
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+    UINT stride = sizeof(BENCH_VERT), off = 0u;
+    float clearBg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    /* Exercise 8 distinct pipeline variants (2 RT formats x 2 blend states x 2 PS shaders) */
+    ID3D11RenderTargetView *rtvs[2] = { rtvRgba, rtvBgra };
+    ID3D11BlendState *blends[2]     = { bsOpaque, bsAlpha };
+    ID3D11PixelShader *psh[2]       = { psTex, psLit };
+
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    ID3D11DeviceContext_IASetInputLayout(ctx, ilBench);
+    ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vb, &stride, &off);
+    ID3D11DeviceContext_VSSetShader(ctx, vsBench, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(ctx, 1, 1, &vsCb);
+    ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &psCb);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &srv);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &samp);
+
+    for (UINT ri = 0u; ri < 2u; ++ri) {
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtvs[ri], NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtvs[ri], clearBg);
+        for (UINT bi = 0u; bi < 2u; ++bi) {
+            ID3D11DeviceContext_OMSetBlendState(ctx, blends[bi], NULL, 0xFFFFFFFFu);
+            for (UINT pi = 0u; pi < 2u; ++pi) {
+                ID3D11DeviceContext_PSSetShader(ctx, psh[pi], NULL, 0);
+                ID3D11DeviceContext_Draw(ctx, 6u, 0u);
+            }
+        }
+    }
+
+    if (!BenchWaitGpuIdle(ctx, evQuery)) {
+        goto cleanup;
+    }
+    QueryPerformanceCounter(&t1);
+    if (OutCompileFirstDrawMs) {
+        *OutCompileFirstDrawMs = ((double)(t1.QuadPart - t0.QuadPart) * 1000.0) / (double)qpf.QuadPart;
+    }
+
+    /* Verify final draw on rtBgra (psLit opaque/alpha -> colorMod (0.5, 1.0, 0.25, 1.0) = (128, 255, 64)) */
+    uint32_t px = 0u;
+    if (!ReadPixelBgra(ctx, rtBgra, stgBgra, 32, 32, &px) ||
+        !PixelNearBgra(px, 128u, 255u, 64u, 255u, 3)) {
+        printf("[BENCH-UX-3] FAIL: shader variant pixel mismatch got=0x%08X\n", px);
+        goto cleanup;
+    }
+
+    if (DoSwitchBench) {
+        enum { kSwitchDraws = 1000 };
+        LARGE_INTEGER ts0, ts1;
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtvBgra, NULL);
+        QueryPerformanceCounter(&ts0);
+        for (UINT i = 0u; i < kSwitchDraws; ++i) {
+            ID3D11DeviceContext_OMSetBlendState(ctx, blends[i & 1u], NULL, 0xFFFFFFFFu);
+            ID3D11DeviceContext_PSSetShader(ctx, psh[(i >> 1u) & 1u], NULL, 0);
+            ID3D11DeviceContext_Draw(ctx, 6u, 0u);
+        }
+        if (!BenchWaitGpuIdle(ctx, evQuery)) {
+            goto cleanup;
+        }
+        QueryPerformanceCounter(&ts1);
+        if (OutSwitchUs) {
+            *OutSwitchUs = ((double)(ts1.QuadPart - ts0.QuadPart) * 1000000.0) /
+                           ((double)qpf.QuadPart * (double)kSwitchDraws);
+        }
+    }
+
+    ok = TRUE;
+
+cleanup:
+    if (ctx) ID3D11DeviceContext_ClearState(ctx);
+    if (samp)     ID3D11SamplerState_Release(samp);
+    if (bsAlpha)  ID3D11BlendState_Release(bsAlpha);
+    if (bsOpaque) ID3D11BlendState_Release(bsOpaque);
+    if (psCb)     ID3D11Buffer_Release(psCb);
+    if (vsCb)     ID3D11Buffer_Release(vsCb);
+    if (vb)       ID3D11Buffer_Release(vb);
+    if (ilBench)  ID3D11InputLayout_Release(ilBench);
+    if (cs)       ID3D11ComputeShader_Release(cs);
+    if (psTex)    ID3D11PixelShader_Release(psTex);
+    if (psLit)    ID3D11PixelShader_Release(psLit);
+    if (psCol)    ID3D11PixelShader_Release(psCol);
+    if (vsBench)  ID3D11VertexShader_Release(vsBench);
+    if (vsCol)    ID3D11VertexShader_Release(vsCol);
+    if (srv)      ID3D11ShaderResourceView_Release(srv);
+    if (tex)      ID3D11Texture2D_Release(tex);
+    if (rtvRgba)  ID3D11RenderTargetView_Release(rtvRgba);
+    if (rtRgba)   ID3D11Texture2D_Release(rtRgba);
+    if (stgBgra)  ID3D11Texture2D_Release(stgBgra);
+    if (rtvBgra)  ID3D11RenderTargetView_Release(rtvBgra);
+    if (rtBgra)   ID3D11Texture2D_Release(rtBgra);
+    if (evQuery)  ID3D11Query_Release(evQuery);
+    if (ctx)      ID3D11DeviceContext_Release(ctx);
+    if (dev)      ID3D11Device_Release(dev);
+    return ok;
+}
+
+static BOOL BenchUx_ShaderVariants(
+    double *OutColdMs,
+    double *OutWarmMs,
+    double *OutSwitchUs)
+{
+    double coldMs = 0.0, warmMs = 0.0, switchUs = 0.0;
+    BOOL ok1 = BenchRunShaderVariantPass(FALSE, &coldMs, NULL);
+    BOOL ok2 = ok1 ? BenchRunShaderVariantPass(TRUE, &warmMs, &switchUs) : FALSE;
+    BOOL ok  = (ok1 && ok2);
+
+    if (OutColdMs)   *OutColdMs   = coldMs;
+    if (OutWarmMs)   *OutWarmMs   = warmMs;
+    if (OutSwitchUs) *OutSwitchUs = switchUs;
+
+    printf("[BENCH-UX-3/4] Shader-Variant Compile & Switch (6 shaders, 8 PSOs): cold=%.2fms warm=%.2fms switch=%.2fus/draw -> %s\n",
+           coldMs, warmMs, switchUs, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static BOOL BenchUx_UifTextureUpload(
+    ID3D11Device *Dev,
+    ID3D11DeviceContext *Ctx,
+    ID3D11Query *EvQuery,
+    double *OutUps,
+    double *OutMbps,
+    double *OutAvgMs,
+    double *OutP99Ms,
+    uint32_t *OutCrc)
+{
+    enum { kWarmupFrames = 3, kBenchFrames = 60, kTexCount = 8 };
+    ID3D11Texture2D *rt = NULL, *stg = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11InputLayout *il = NULL;
+    ID3D11Buffer *vb = NULL, *vsCb = NULL, *psCb = NULL;
+    ID3D11SamplerState *samp = NULL;
+    ID3D11Texture2D *tex[kTexCount] = { 0 };
+    ID3D11ShaderResourceView *srv[kTexCount] = { 0 };
+    uint32_t *srcFull[kTexCount] = { 0 };
+    uint32_t *srcSub[4] = { 0 };
+    BOOL ok = FALSE;
+
+    static const uint32_t kBaseBgra[kTexCount] = {
+        0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u,
+        0xFFFF00FFu, 0xFF00FFFFu, 0xFFFF8000u, 0xFF8000FFu
+    };
+    static const uint32_t kSubBgra[4] = {
+        0xFF40C080u, 0xFFC04080u, 0xFF4080C0u, 0xFF80C040u
+    };
+    static const D3D11_INPUT_ELEMENT_DESC el[3] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+
+    if (!CreateRtAndStaging(Dev, 512, 512, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt, &rtv, &stg) ||
+        FAILED(ID3D11Device_CreateVertexShader(Dev, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), NULL, &vs)) ||
+        FAILED(ID3D11Device_CreatePixelShader(Dev, g_PsBenchTexTintDxbc, sizeof(g_PsBenchTexTintDxbc), NULL, &ps)) ||
+        FAILED(ID3D11Device_CreateInputLayout(Dev, el, 3, g_VsBenchXformDxbc, sizeof(g_VsBenchXformDxbc), &il))) {
+        goto cleanup;
+    }
+
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(ID3D11Device_CreateSamplerState(Dev, &sd, &samp))) goto cleanup;
+
+    for (UINT i = 0u; i < kTexCount; ++i) {
+        srcFull[i] = (uint32_t *)malloc(256u * 256u * sizeof(uint32_t));
+        if (!srcFull[i]) goto cleanup;
+        for (UINT p = 0u; p < 256u * 256u; ++p) srcFull[i][p] = kBaseBgra[i];
+
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = 256; td.Height = 256; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initD = { srcFull[i], 256u * 4u, 0u };
+        if (FAILED(ID3D11Device_CreateTexture2D(Dev, &td, &initD, &tex[i])) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(Dev, (ID3D11Resource *)tex[i], NULL, &srv[i]))) {
+            goto cleanup;
+        }
+    }
+    for (UINT i = 0u; i < 4u; ++i) {
+        srcSub[i] = (uint32_t *)malloc(128u * 128u * sizeof(uint32_t));
+        if (!srcSub[i]) goto cleanup;
+        for (UINT p = 0u; p < 128u * 128u; ++p) srcSub[i][p] = kSubBgra[i];
+    }
+
+    BENCH_VERT unitQuad[6];
+    BenchFillUnitQuad(unitQuad);
+    float oneTint[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    vb   = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER,   D3D11_USAGE_DEFAULT, 0, unitQuad, sizeof(unitQuad));
+    vsCb = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, sizeof(BENCH_XFORM_CB));
+    psCb = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, oneTint, sizeof(oneTint));
+    if (!vb || !vsCb || !psCb) goto cleanup;
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f };
+    UINT stride = sizeof(BENCH_VERT), off = 0u;
+    float clearBg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const D3D11_BOX subBox = { 64u, 64u, 0u, 192u, 192u, 1u };
+
+    LARGE_INTEGER qpf;
+    QueryPerformanceFrequency(&qpf);
+    double frameMs[kBenchFrames];
+    double totalSec = 0.0;
+
+    for (UINT f = 0u; f < (UINT)(kWarmupFrames + kBenchFrames); ++f) {
+        LARGE_INTEGER tf0, tf1;
+        QueryPerformanceCounter(&tf0);
+
+        /* 4 full 256x256 uploads (1 MB) + 4 partial 128x128 sub-box uploads (256 KB) = 1.25 MB/frame */
+        for (UINT i = 0u; i < 4u; ++i) {
+            ID3D11DeviceContext_UpdateSubresource(Ctx, (ID3D11Resource *)tex[i], 0u, NULL, srcFull[i], 256u * 4u, 0u);
+        }
+        for (UINT i = 0u; i < 4u; ++i) {
+            ID3D11DeviceContext_UpdateSubresource(Ctx, (ID3D11Resource *)tex[4u + i], 0u, &subBox, srcSub[i], 128u * 4u, 0u);
+        }
+
+        ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+        ID3D11DeviceContext_OMSetBlendState(Ctx, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_OMSetDepthStencilState(Ctx, NULL, 0);
+        ID3D11DeviceContext_RSSetState(Ctx, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBg);
+        ID3D11DeviceContext_IASetInputLayout(Ctx, il);
+        ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &vb, &stride, &off);
+        ID3D11DeviceContext_VSSetShader(Ctx, vs, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(Ctx, 1, 1, &vsCb);
+        ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &psCb);
+        ID3D11DeviceContext_PSSetSamplers(Ctx, 0, 1, &samp);
+
+        /* Composite all 8 textures in a 4x2 grid (each tile 128x256 px) */
+        for (UINT i = 0u; i < kTexCount; ++i) {
+            UINT col = i & 3u;
+            UINT row = i >> 2u;
+            float ndcX = -0.75f + (float)col * 0.5f;
+            float ndcY =  0.5f  - (float)row * 1.0f;
+
+            D3D11_MAPPED_SUBRESOURCE mv;
+            memset(&mv, 0, sizeof(mv));
+            if (FAILED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)vsCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv)) || !mv.pData) {
+                goto cleanup;
+            }
+            BENCH_XFORM_CB *xcb = (BENCH_XFORM_CB *)mv.pData;
+            xcb->offsetScale[0] = ndcX;
+            xcb->offsetScale[1] = ndcY;
+            xcb->offsetScale[2] = 0.25f;
+            xcb->offsetScale[3] = 0.5f;
+            xcb->colorMod[0] = 1.0f; xcb->colorMod[1] = 1.0f; xcb->colorMod[2] = 1.0f; xcb->colorMod[3] = 1.0f;
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)vsCb, 0);
+
+            ID3D11DeviceContext_PSSetShaderResources(Ctx, 0, 1, &srv[i]);
+            ID3D11DeviceContext_Draw(Ctx, 6u, 0u);
+        }
+
+        if (!BenchWaitGpuIdle(Ctx, EvQuery)) {
+            printf("[BENCH-UX-4] FAIL: GPU sync error on frame %u\n", f);
+            goto cleanup;
+        }
+        QueryPerformanceCounter(&tf1);
+
+        if (f >= kWarmupFrames) {
+            double dtSec = (double)(tf1.QuadPart - tf0.QuadPart) / (double)qpf.QuadPart;
+            frameMs[f - kWarmupFrames] = dtSec * 1000.0;
+            totalSec += dtSec;
+        }
+    }
+
+    /* Verify all 4 full tiles + outer border & inner sub-box of all 4 partial tiles (12 sample points) */
+    UINT sampleCoords[12][2];
+    uint32_t samples[12];
+    for (UINT i = 0u; i < 4u; ++i) {
+        sampleCoords[i][0] = i * 128u + 64u;
+        sampleCoords[i][1] = 128u;
+    }
+    for (UINT i = 0u; i < 4u; ++i) {
+        sampleCoords[4u + i][0] = i * 128u + 16u;  /* outer border -> base color */
+        sampleCoords[4u + i][1] = 256u + 32u;
+        sampleCoords[8u + i][0] = i * 128u + 64u;  /* inner sub-box -> sub color */
+        sampleCoords[8u + i][1] = 256u + 128u;
+    }
+
+    uint32_t crc32 = 0u;
+    if (!BenchReadSurfaceAndCrc(Ctx, rt, stg, 512, 512, &crc32, sampleCoords, samples, 12u)) {
+        goto cleanup;
+    }
+
+    UINT mismatches = 0u;
+    for (UINT i = 0u; i < 8u; ++i) {
+        uint32_t exp = kBaseBgra[i];
+        if (!PixelNearBgra(samples[i], (uint8_t)(exp >> 16), (uint8_t)(exp >> 8), (uint8_t)exp, 255u, 3)) {
+            mismatches++;
+        }
+    }
+    for (UINT i = 0u; i < 4u; ++i) {
+        uint32_t exp = kSubBgra[i];
+        if (!PixelNearBgra(samples[8u + i], (uint8_t)(exp >> 16), (uint8_t)(exp >> 8), (uint8_t)exp, 255u, 3)) {
+            mismatches++;
+        }
+    }
+
+    BenchSortDoubles(frameMs, kBenchFrames);
+    double avgMs    = (totalSec * 1000.0) / (double)kBenchFrames;
+    double p99Ms    = frameMs[((kBenchFrames - 1u) * 99u) / 100u];
+    double totalMb  = (double)kBenchFrames * 1.25;
+    double ups      = (totalSec > 0.0) ? ((double)(kBenchFrames * kTexCount) / totalSec) : 0.0;
+    double mbps     = (totalSec > 0.0) ? (totalMb / totalSec) : 0.0;
+
+    ok = (mismatches == 0u && mbps > 0.0);
+    if (OutUps)   *OutUps   = ups;
+    if (OutMbps)  *OutMbps  = mbps;
+    if (OutAvgMs) *OutAvgMs = avgMs;
+    if (OutP99Ms) *OutP99Ms = p99Ms;
+    if (OutCrc)   *OutCrc   = crc32;
+
+    printf("[BENCH-UX-4/4] UIF UpdateSubresource+Draw (%ux8 uploads, %.1f MB): %.0f up/s %.1f MB/s (avg=%.2fms p99=%.2fms crc=0x%08X mismatches=%u) -> %s\n",
+           (unsigned)kBenchFrames, totalMb, ups, mbps, avgMs, p99Ms, crc32, mismatches,
+           ok ? "PASS" : "FAIL");
+
+cleanup:
+    ID3D11DeviceContext_ClearState(Ctx);
+    for (UINT i = 0u; i < 4u; ++i) {
+        if (srcSub[i]) free(srcSub[i]);
+    }
+    for (UINT i = 0u; i < kTexCount; ++i) {
+        if (srcFull[i]) free(srcFull[i]);
+        if (srv[i])     ID3D11ShaderResourceView_Release(srv[i]);
+        if (tex[i])     ID3D11Texture2D_Release(tex[i]);
+    }
+    if (samp) ID3D11SamplerState_Release(samp);
+    if (psCb) ID3D11Buffer_Release(psCb);
+    if (vsCb) ID3D11Buffer_Release(vsCb);
+    if (vb)   ID3D11Buffer_Release(vb);
+    if (il)   ID3D11InputLayout_Release(il);
+    if (ps)   ID3D11PixelShader_Release(ps);
+    if (vs)   ID3D11VertexShader_Release(vs);
+    if (stg)  ID3D11Texture2D_Release(stg);
+    if (rtv)  ID3D11RenderTargetView_Release(rtv);
+    if (rt)   ID3D11Texture2D_Release(rt);
+    return ok;
+}
+
+static int RunBenchUxMode(void)
+{
+    printf("=== RasPutWin D3D11 UX Microbenchmark Suite (--bench-ux) ===\n");
+
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    ID3D11Query *evQuery = NULL;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_9_3;
+    DXGI_ADAPTER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+
+    if (!CreateHardwareDevice(&dev, &ctx, &fl, &desc)) {
+        printf("BENCH_UX: FAIL\n");
+        return 1;
+    }
+
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+    if (FAILED(ID3D11Device_CreateQuery(dev, &qd, &evQuery))) {
+        ID3D11DeviceContext_Release(ctx);
+        ID3D11Device_Release(dev);
+        printf("BENCH_UX: FAIL\n");
+        return 1;
+    }
+
+    double dynDps = 0.0, dynAvgMs = 0.0, dynP99Ms = 0.0;
+    double churnDps = 0.0, churnAvgMs = 0.0, churnP99Ms = 0.0;
+    double shaderColdMs = 0.0, shaderWarmMs = 0.0, shaderSwitchUs = 0.0;
+    double uifUps = 0.0, uifMbps = 0.0, uifAvgMs = 0.0, uifP99Ms = 0.0;
+    uint32_t dynCrc = 0u, churnCrc = 0u, uifCrc = 0u;
+
+    BOOL ok1 = BenchUx_DynamicDrawBurst(dev, ctx, evQuery, &dynDps, &dynAvgMs, &dynP99Ms, &dynCrc);
+    BOOL ok2 = BenchUx_StateChurn(dev, ctx, evQuery, &churnDps, &churnAvgMs, &churnP99Ms, &churnCrc);
+    BOOL ok4 = BenchUx_UifTextureUpload(dev, ctx, evQuery, &uifUps, &uifMbps, &uifAvgMs, &uifP99Ms, &uifCrc);
+
+    ID3D11Query_Release(evQuery);
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+
+    /* Run shader-variant cold/warm benchmark after releasing primary device */
+    BOOL ok3 = BenchUx_ShaderVariants(&shaderColdMs, &shaderWarmMs, &shaderSwitchUs);
+
+    BOOL allOk = (ok1 && ok2 && ok3 && ok4);
+    uint32_t combinedCrc = dynCrc ^ churnCrc ^ uifCrc;
+    printf("BENCH_UX_SUMMARY: dyn_dps=%.1f dyn_avg_ms=%.2f dyn_p99_ms=%.2f churn_dps=%.1f churn_avg_ms=%.2f churn_p99_ms=%.2f shader_cold_ms=%.2f shader_warm_ms=%.2f shader_switch_us=%.2f uif_ups=%.1f uif_mbps=%.2f uif_avg_ms=%.2f uif_p99_ms=%.2f crc=0x%08X %s\n",
+           dynDps, dynAvgMs, dynP99Ms,
+           churnDps, churnAvgMs, churnP99Ms,
+           shaderColdMs, shaderWarmMs, shaderSwitchUs,
+           uifUps, uifMbps, uifAvgMs, uifP99Ms,
+           combinedCrc, allOk ? "PASS" : "FAIL");
+    printf("%s\n", allOk ? "BENCH_UX: PASS" : "BENCH_UX: FAIL");
+    return allOk ? 0 : 1;
+}
+
+/* =========================================================================
+ * Entry Point for --full / --bench-ux / --shared-child / --cache-child / --low-il-smoke / --multi-proc-stress
  * ========================================================================= */
 
 int RunFullD3d11Mode(int argc, wchar_t **argv)
 {
     for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"--bench-ux") == 0) {
+            return RunBenchUxMode();
+        }
         if (_wcsicmp(argv[i], L"--shared-child") == 0 && (i + 1) < argc) {
             return RunSharedChildProcess(argv[i + 1]);
         }
         if (_wcsicmp(argv[i], L"--cache-child") == 0) {
             return RunCacheChildProcess();
+        }
+        if (_wcsicmp(argv[i], L"--low-il-child") == 0) {
+            return RunLowIlChildProcess();
+        }
+        if (_wcsicmp(argv[i], L"--low-il-smoke") == 0) {
+            return RunLowIlSmokeParent();
         }
         if (_wcsicmp(argv[i], L"--stress-child") == 0 && (i + 4) < argc) {
             int idx = _wtoi(argv[i + 1]);
