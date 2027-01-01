@@ -451,7 +451,12 @@ Vc7MboxConfigureDisplayClocks(
     NTSTATUS stM2mc = STATUS_SUCCESS;
 
     if (Ext != NULL) {
-        LONG curLvl = ReadAcquire(&Ext->GpuClkBoosted);
+        LONG curLvl;
+
+        KeEnterCriticalRegion();
+        (VOID)KeWaitForSingleObject(&Ext->MboxLockEvent, Executive, KernelMode, FALSE, NULL);
+
+        curLvl = ReadAcquire(&Ext->GpuClkBoosted);
         if (Ext->CoreMinClockHz > coreFloorHz) {
             coreFloorHz = Ext->CoreMinClockHz;
         }
@@ -462,23 +467,31 @@ Vc7MboxConfigureDisplayClocks(
         } else if (curLvl == VC7_GPU_CLK_LEVEL_MID && Ext->CoreMidClockHz > coreTargetHz) {
             coreTargetHz = Ext->CoreMidClockHz;
         }
-    }
 
-    if (Ext == NULL || (ULONG)ReadAcquire((volatile LONG *)&Ext->CoreClockHz) < coreTargetHz) {
-        stCore = Vc7MboxEnsureClock(RPI_CLK_ID_CORE, coreTargetHz, &coreActualHz);
-        if (Ext != NULL && coreActualHz != 0UL) {
-            (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreClockHz, (LONG)coreActualHz);
+        if ((ULONG)ReadAcquire((volatile LONG *)&Ext->CoreClockHz) < coreTargetHz) {
+            stCore = Vc7MboxEnsureClock(RPI_CLK_ID_CORE, coreTargetHz, &coreActualHz);
+            if (coreActualHz != 0UL) {
+                (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreClockHz, (LONG)coreActualHz);
+            }
         }
-    }
 
-    /* Program fixed HVS6 DISP / PIXEL_BVB / M2MC clocks once on initial bring-up so enabling
-     * a second HDMI target never glitches live HVS6/BVB scanout on an already-running channel. */
-    if (Ext == NULL || Ext->HsmClockHz == 0UL) {
+        /* Program fixed HVS6 DISP / PIXEL_BVB / M2MC clocks once on initial bring-up so enabling
+         * a second HDMI target never glitches live HVS6/BVB scanout on an already-running channel. */
+        if (Ext->HsmClockHz == 0UL) {
+            (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_DISP, 648000000UL, NULL);
+            (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_PIXEL_BVB, 324000000UL, NULL);
+            stM2mc = Vc7MboxEnsureClock(RPI_CLK_ID_M2MC, 648000000UL, &hsmActualHz);
+        } else {
+            hsmActualHz = Ext->HsmClockHz;
+        }
+
+        (VOID)KeSetEvent(&Ext->MboxLockEvent, 0, FALSE);
+        KeLeaveCriticalRegion();
+    } else {
+        stCore = Vc7MboxEnsureClock(RPI_CLK_ID_CORE, coreTargetHz, &coreActualHz);
         (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_DISP, 648000000UL, NULL);
         (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_PIXEL_BVB, 324000000UL, NULL);
         stM2mc = Vc7MboxEnsureClock(RPI_CLK_ID_M2MC, 648000000UL, &hsmActualHz);
-    } else {
-        hsmActualHz = Ext->HsmClockHz;
     }
 
     if (OutHsmClockHz != NULL) {
@@ -570,17 +583,20 @@ Vc7GpuClkWorkItemRoutine(
 )
 {
     PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)Context;
+    PKEVENT idleEvt;
     UNREFERENCED_PARAMETER(DeviceObject);
 
     if (ext == NULL) {
         return;
     }
+    idleEvt = &ext->GpuClkWorkIdleEvent;
 
     for (;;) {
         LONG desired;
         LONG applied;
 
         if (ReadAcquire(&ext->GpuClkReady) == 0L || !ext->Started || ext->Removing) {
+            (VOID)InterlockedExchange(&ext->GpuClkWorkQueued, 0L);
             break;
         }
 
@@ -588,14 +604,12 @@ Vc7GpuClkWorkItemRoutine(
         applied = ReadAcquire(&ext->GpuClkBoosted);
         if (desired == applied) {
             (VOID)InterlockedExchange(&ext->GpuClkWorkQueued, 0L);
-            if (ReadAcquire(&ext->GpuClkReady) == 0L || !ext->Started || ext->Removing) {
-                return;
-            }
-            if (ReadAcquire(&ext->GpuClkDesiredBoost) == ReadAcquire(&ext->GpuClkBoosted)) {
-                return;
+            if (ReadAcquire(&ext->GpuClkReady) == 0L || !ext->Started || ext->Removing ||
+                ReadAcquire(&ext->GpuClkDesiredBoost) == ReadAcquire(&ext->GpuClkBoosted)) {
+                break;
             }
             if (InterlockedCompareExchange(&ext->GpuClkWorkQueued, 1L, 0L) != 0L) {
-                return;
+                break;
             }
             continue;
         }
@@ -604,11 +618,36 @@ Vc7GpuClkWorkItemRoutine(
         /* If VPU rejected or transiently timed out without updating GpuClkBoosted, stop spinning */
         if (ReadAcquire(&ext->GpuClkBoosted) != desired &&
             ReadAcquire(&ext->GpuClkDesiredBoost) == desired) {
+            (VOID)InterlockedExchange(&ext->GpuClkWorkQueued, 0L);
             break;
         }
     }
 
-    (VOID)InterlockedExchange(&ext->GpuClkWorkQueued, 0L);
+    Vc7WorkRundownRelease(&ext->GpuClkWorkActive, idleEvt);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static VOID
+Vc7GpuClkQueueWorkItem(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext
+)
+{
+    if (Ext == NULL || Ext->ClkWorkItem == NULL ||
+        ReadAcquire(&Ext->GpuClkReady) == 0L || !Ext->Started || Ext->Removing) {
+        return;
+    }
+    if (!Vc7WorkRundownTryAcquire(&Ext->GpuClkWorkActive)) {
+        return;
+    }
+    if (ReadAcquire(&Ext->GpuClkReady) == 0L || !Ext->Started || Ext->Removing) {
+        Vc7WorkRundownRelease(&Ext->GpuClkWorkActive, &Ext->GpuClkWorkIdleEvent);
+        return;
+    }
+    if (InterlockedCompareExchange(&Ext->GpuClkWorkQueued, 1L, 0L) == 0L) {
+        IoQueueWorkItem(Ext->ClkWorkItem, Vc7GpuClkWorkItemRoutine, CriticalWorkQueue, Ext);
+    } else {
+        Vc7WorkRundownRelease(&Ext->GpuClkWorkActive, &Ext->GpuClkWorkIdleEvent);
+    }
 }
 
 _Use_decl_annotations_
@@ -682,10 +721,7 @@ Vc7GpuClkIdleTimerCallback(
         return;
     }
 
-    if (ext->ClkWorkItem != NULL &&
-        InterlockedCompareExchange(&ext->GpuClkWorkQueued, 1L, 0L) == 0L) {
-        IoQueueWorkItem(ext->ClkWorkItem, Vc7GpuClkWorkItemRoutine, CriticalWorkQueue, ext);
-    }
+    Vc7GpuClkQueueWorkItem(ext);
 }
 
 _Use_decl_annotations_
@@ -731,9 +767,8 @@ Vc7GpuClkRequestLevel(
         }
     }
 
-    if (ReadAcquire(&Ext->GpuClkDesiredBoost) != ReadAcquire(&Ext->GpuClkBoosted) &&
-        InterlockedCompareExchange(&Ext->GpuClkWorkQueued, 1L, 0L) == 0L) {
-        IoQueueWorkItem(Ext->ClkWorkItem, Vc7GpuClkWorkItemRoutine, CriticalWorkQueue, Ext);
+    if (ReadAcquire(&Ext->GpuClkDesiredBoost) != ReadAcquire(&Ext->GpuClkBoosted)) {
+        Vc7GpuClkQueueWorkItem(Ext);
     }
 }
 
@@ -848,6 +883,12 @@ Vc7GpuClkInitialize(
                (Ext->CoreBoostClockHz > Ext->CoreFloorClockHz);
     if (Ext->FullWddmMode && Ext->DynClkEnabled && canScale &&
         Ext->ClkIdleTimer != NULL && Ext->ClkWorkItem != NULL) {
+        Vc7WorkRundownArm(
+            &Ext->GpuClkWorkActive,
+            &Ext->GpuClkWorkBiasHeld,
+            &Ext->GpuClkWorkQueued,
+            &Ext->GpuClkWorkIdleEvent
+        );
         (VOID)InterlockedExchange(&Ext->GpuClkReady, 1L);
     } else {
         (VOID)InterlockedExchange(&Ext->GpuClkReady, 0L);
@@ -874,12 +915,7 @@ Vc7GpuClkSuspend(
     }
 
     KeFlushQueuedDpcs();
-
-    while (InterlockedCompareExchange(&Ext->GpuClkWorkQueued, 0L, 0L) != 0L) {
-        LARGE_INTEGER delay;
-        delay.QuadPart = -10000LL; /* 1 ms */
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
+    Vc7WorkRundownDrain(&Ext->GpuClkWorkActive, &Ext->GpuClkWorkBiasHeld, &Ext->GpuClkWorkIdleEvent);
 
     if (InterlockedCompareExchange(&Ext->GpuClkBoosted, 0L, 0L) != 0L) {
         Vc7GpuClkApplyTarget(Ext, FALSE);
@@ -901,6 +937,12 @@ Vc7GpuClkResume(
                (Ext->CoreBoostClockHz > Ext->CoreFloorClockHz);
     if (Ext->FullWddmMode && Ext->DynClkEnabled && canScale &&
         Ext->ClkIdleTimer != NULL && Ext->ClkWorkItem != NULL) {
+        Vc7WorkRundownArm(
+            &Ext->GpuClkWorkActive,
+            &Ext->GpuClkWorkBiasHeld,
+            &Ext->GpuClkWorkQueued,
+            &Ext->GpuClkWorkIdleEvent
+        );
         (VOID)InterlockedExchange(&Ext->GpuClkReady, 1L);
         if (Ext->StablePowerState) {
             Vc7GpuClkRequestBoost(Ext);

@@ -803,6 +803,7 @@ Vc7CommitVidPn(
                     }
                 }
                 ext->Sources[sid].AttachedTargetMask = 0;
+                ext->Sources[sid].Active             = FALSE;
             }
         } else if (pCommitVidPn->AffectedVidPnSourceId < VC7_MAX_DISPLAY_TARGETS) {
             ULONG sid = pCommitVidPn->AffectedVidPnSourceId;
@@ -819,6 +820,7 @@ Vc7CommitVidPn(
                 }
             }
             ext->Sources[sid].AttachedTargetMask = 0;
+            ext->Sources[sid].Active             = FALSE;
         }
         Vc7SyncVsyncHwAndTimer(ext);
         Vc7ReleaseModeLock(ext);
@@ -931,53 +933,61 @@ Vc7CommitVidPn(
                 BOOLEAN geomChanged = (ext->Sources[s].Width != srcW[s] ||
                                        ext->Sources[s].Height != srcH[s] ||
                                        ext->Sources[s].Rotation != sourceRot[s]);
-                if (geomChanged ||
-                    s == pCommitVidPn->AffectedVidPnSourceId ||
-                    pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL) {
-                    ext->Sources[s].MpoFlipMode         = FALSE;
-                    ext->Sources[s].MpoActive           = FALSE;
-                    ext->Sources[s].MpoActivePlaneCount = 0UL;
-                    RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
-                    RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
-                    for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
-                        if ((newAttachedMask[s] & (1UL << t)) != 0UL) {
-                            ext->Targets[t].HwPostedValid       = FALSE;
-                            ext->Targets[t].HwPostedMpoFlipMode = FALSE;
+                BOOLEAN clearMpo = (geomChanged ||
+                                    s == pCommitVidPn->AffectedVidPnSourceId ||
+                                    pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL)
+                                       ? TRUE
+                                       : FALSE;
+                {
+                    KIRQL hvsIrql;
+                    KeAcquireSpinLock(&ext->HvsLock, &hvsIrql);
+                    if (clearMpo) {
+                        ext->Sources[s].MpoFlipMode         = FALSE;
+                        ext->Sources[s].MpoActive           = FALSE;
+                        ext->Sources[s].MpoActivePlaneCount = 0UL;
+                        RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+                        RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+                        for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                            if ((newAttachedMask[s] & (1UL << t)) != 0UL) {
+                                ext->Targets[t].HwPostedValid       = FALSE;
+                                ext->Targets[t].HwPostedMpoFlipMode = FALSE;
+                            }
                         }
                     }
-                }
-                ext->Sources[s].Active      = TRUE;
-                ext->Sources[s].Visible     = TRUE;
-                ext->Sources[s].Width       = srcW[s];
-                ext->Sources[s].Height      = srcH[s];
-                ext->Sources[s].Pitch       = (srcStride[s] != 0) ? srcStride[s] : (srcW[s] * 4UL);
-                ext->Sources[s].ColorFormat = srcFmt[s];
-                ext->Sources[s].Rotation    = sourceRot[s];
-                if (ext->FullWddmMode) {
-                    if (pCommitVidPn->hPrimaryAllocation != NULL) {
-                        PVC7_ALLOCATION prim = (PVC7_ALLOCATION)pCommitVidPn->hPrimaryAllocation;
-                        if (prim->Magic == VC7_ALLOC_PRIV_MAGIC && prim->IsResidentInSeg1 &&
-                            (s == pCommitVidPn->AffectedVidPnSourceId ||
-                             (pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL && prim->VidPnSourceId == s)) &&
-                            Vc7ValidateSeg1ScanoutBounds(ext, prim->SegmentOffset, srcW[s], srcH[s], ext->Sources[s].Pitch)) {
-                            ext->Sources[s].PrimarySurface.PhysAddr =
-                                (ULONGLONG)ext->LocalVramPhys.QuadPart + prim->SegmentOffset;
-                            ext->Sources[s].CurrentPrimarySegOffset.QuadPart = (LONGLONG)prim->SegmentOffset;
+                    ext->Sources[s].Active      = TRUE;
+                    ext->Sources[s].Visible     = TRUE;
+                    ext->Sources[s].Width       = srcW[s];
+                    ext->Sources[s].Height      = srcH[s];
+                    ext->Sources[s].Pitch       = (srcStride[s] != 0) ? srcStride[s] : (srcW[s] * 4UL);
+                    ext->Sources[s].ColorFormat = srcFmt[s];
+                    ext->Sources[s].Rotation    = sourceRot[s];
+                    if (ext->FullWddmMode) {
+                        if (pCommitVidPn->hPrimaryAllocation != NULL) {
+                            PVC7_ALLOCATION prim = (PVC7_ALLOCATION)pCommitVidPn->hPrimaryAllocation;
+                            if (prim->Magic == VC7_ALLOC_PRIV_MAGIC && prim->IsResidentInSeg1 &&
+                                (s == pCommitVidPn->AffectedVidPnSourceId ||
+                                 (pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL && prim->VidPnSourceId == s)) &&
+                                Vc7ValidateSeg1ScanoutBounds(ext, prim->SegmentOffset, srcW[s], srcH[s], ext->Sources[s].Pitch)) {
+                                ext->Sources[s].PrimarySurface.PhysAddr =
+                                    (ULONGLONG)ext->LocalVramPhys.QuadPart + prim->SegmentOffset;
+                                ext->Sources[s].CurrentPrimarySegOffset.QuadPart = (LONGLONG)prim->SegmentOffset;
+                            }
                         }
-                    }
-                    if (ext->Sources[s].PrimarySurface.PhysAddr == 0 &&
-                        InterlockedCompareExchange(&ext->PrimaryFlips, 0L, 0L) == 0L &&
-                        ext->Sources[s].ScanoutPhys.QuadPart != 0) {
+                        if (ext->Sources[s].PrimarySurface.PhysAddr == 0 &&
+                            InterlockedCompareExchange(&ext->PrimaryFlips, 0L, 0L) == 0L &&
+                            ext->Sources[s].ScanoutPhys.QuadPart != 0) {
+                            ext->Sources[s].PrimarySurface.PhysAddr = (ULONGLONG)ext->Sources[s].ScanoutPhys.QuadPart;
+                        }
+                    } else {
                         ext->Sources[s].PrimarySurface.PhysAddr = (ULONGLONG)ext->Sources[s].ScanoutPhys.QuadPart;
                     }
-                } else {
-                    ext->Sources[s].PrimarySurface.PhysAddr = (ULONGLONG)ext->Sources[s].ScanoutPhys.QuadPart;
+                    ext->Sources[s].PrimarySurface.Width      = srcW[s];
+                    ext->Sources[s].PrimarySurface.Height     = srcH[s];
+                    ext->Sources[s].PrimarySurface.PitchBytes = ext->Sources[s].Pitch;
+                    ext->Sources[s].PrimarySurface.Format     = srcFmt[s];
+                    ext->Sources[s].PrimarySurface.Layout     = Vc7LayoutLinear;
+                    KeReleaseSpinLock(&ext->HvsLock, hvsIrql);
                 }
-                ext->Sources[s].PrimarySurface.Width      = srcW[s];
-                ext->Sources[s].PrimarySurface.Height     = srcH[s];
-                ext->Sources[s].PrimarySurface.PitchBytes = ext->Sources[s].Pitch;
-                ext->Sources[s].PrimarySurface.Format     = srcFmt[s];
-                ext->Sources[s].PrimarySurface.Layout     = Vc7LayoutLinear;
                 if (!ext->FullWddmMode && geomChanged && ext->Sources[s].ScanoutVirt != NULL) {
                     RtlZeroMemory(ext->Sources[s].ScanoutVirt, ext->Sources[s].ScanoutAllocBytes);
                     __dsb(_ARM64_BARRIER_SY);
@@ -986,8 +996,11 @@ Vc7CommitVidPn(
                     Vc7CursorReapplyRotation(ext, s);
                 }
             } else {
+                KIRQL hvsIrql;
+                KeAcquireSpinLock(&ext->HvsLock, &hvsIrql);
                 ext->Sources[s].Active  = FALSE;
                 ext->Sources[s].Visible = FALSE;
+                KeReleaseSpinLock(&ext->HvsLock, hvsIrql);
             }
         }
     }
@@ -1084,10 +1097,11 @@ Vc7UpdateActiveVidPnPresentPath(
     if (path->ContentTransformation.Rotation >= D3DKMDT_VPPR_IDENTITY &&
         path->ContentTransformation.Rotation <= D3DKMDT_VPPR_ROTATE270 &&
         ext->Sources[sid].Rotation != path->ContentTransformation.Rotation) {
+        KIRQL hvsIrql;
+        KeAcquireSpinLock(&ext->HvsLock, &hvsIrql);
         ext->Sources[sid].Rotation = path->ContentTransformation.Rotation;
-        if (ext->Sources[sid].CursorHasShape) {
-            Vc7CursorReapplyRotation(ext, sid);
-        }
+        KeReleaseSpinLock(&ext->HvsLock, hvsIrql);
+        Vc7CursorReapplyRotation(ext, sid);
     }
     if (ext->Targets[tid].PoweredOn) {
         Vc7WaitTargetVBlank(ext, tid);
@@ -1124,7 +1138,12 @@ Vc7VidPnApplyAllTargets(
     Vc7AcquireModeLock(Ext);
     for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
         if (Ext->Targets[t].PoweredOn && Ext->Targets[t].Connected && !Ext->Targets[t].VirtualConnected) {
-            ULONG sid = ((Ext->Sources[0].AttachedTargetMask & (1UL << t)) != 0) ? 0UL : 1UL;
+            ULONG sid = VC7_MAX_DISPLAY_TARGETS;
+            if ((Ext->Sources[0].AttachedTargetMask & (1UL << t)) != 0UL) {
+                sid = 0UL;
+            } else if ((Ext->Sources[1].AttachedTargetMask & (1UL << t)) != 0UL) {
+                sid = 1UL;
+            }
             if (sid < VC7_MAX_DISPLAY_TARGETS && Ext->Sources[sid].Active) {
                 Vc7WaitTargetVBlank(Ext, t);
                 Vc7Hvs6UpdateChannelPlanes(Ext, t, sid, !Ext->Sources[sid].Visible);

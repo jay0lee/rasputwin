@@ -17,6 +17,7 @@
 #include "vc7km.h"
 
 ULONG_PTR g_Vc7DriverImageBase = 0;
+PDRIVER_OBJECT g_Vc7DriverObject = NULL;
 
 static DXGKDDI_QUERYADAPTERINFO                  Vc7QueryAdapterInfoFull;
 static DXGKDDI_GETNODEMETADATA                   Vc7GetNodeMetadata;
@@ -502,7 +503,9 @@ Vc7CreateProcess(
     }
     proc->DxgkProcessHandle = pArgs->hDxgkProcess;
     proc->ProcessId         = PsGetCurrentProcessId();
+    proc->ProcessSeq        = (ULONGLONG)InterlockedIncrement64(&ext->NextProcessSeq);
     proc->IsSystemProcess   = pArgs->Flags.SystemProcess ? TRUE : FALSE;
+    InitializeListHead(&proc->PtPageList);
     {
         KIRQL oldIrql;
         KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
@@ -549,10 +552,59 @@ Vc7DestroyProcess(
                     }
                 }
                 KeReleaseSpinLock(&ext->MpoSlotLock, sIrql);
-                Vc7MmuUnregisterPtPage(ext, proc->RootPdPhys);
             }
+            Vc7MmuCleanupProcess(ext, proc);
             (VOID)InterlockedIncrement(&ext->MmuUnmapGen);
             (VOID)InterlockedIncrement(&ext->MmuGlobalGen);
+
+            /* Scrub raw PVC7_PROCESS_CTX references from HevcAllocList & Node 0/1 rings
+             * before freeing proc so shared allocations or queued slots never UAF or ABA-match. */
+            if (ext->FullWddmMode && ext->HevcAllocList.Flink != NULL) {
+                KIRQL hIrql;
+                PLIST_ENTRY entry;
+                KeAcquireSpinLock(&ext->HevcAllocLock, &hIrql);
+                for (entry = ext->HevcAllocList.Flink;
+                     entry != NULL && entry != &ext->HevcAllocList;
+                     entry = entry->Flink) {
+                    PVC7_ALLOCATION a = CONTAINING_RECORD(entry, VC7_ALLOCATION, HevcAllocLink);
+                    if (a->OwnerProcess == proc) {
+                        a->OwnerProcess    = NULL;
+                        a->OwnerProcessId  = NULL;
+                        a->OwnerProcessSeq = ~0ULL;
+                    }
+                    for (ULONG r = 0UL; r < RTL_NUMBER_OF(a->SharedReaderRefs); r++) {
+                        if (a->SharedReaderRefs[r] > 0UL && a->SharedReaders[r] == proc) {
+                            a->SharedReaders[r]    = NULL;
+                            a->SharedReaderPids[r] = NULL;
+                            a->SharedReaderSeqs[r] = 0ULL;
+                            a->SharedReaderRefs[r] = 0UL;
+                        }
+                    }
+                }
+                KeReleaseSpinLock(&ext->HevcAllocLock, hIrql);
+            }
+            if (ext->FullWddmMode && ext->Node0Ring != NULL) {
+                KIRQL n0Irql;
+                KeAcquireSpinLock(&ext->Node0Lock, &n0Irql);
+                for (ULONG s = 0UL; s < VC7_NODE0_RING_SIZE; s++) {
+                    if (ext->Node0Ring[s].OwnerProcess == proc) {
+                        ext->Node0Ring[s].OwnerProcess   = NULL;
+                        ext->Node0Ring[s].OwnerProcessId = NULL;
+                    }
+                }
+                KeReleaseSpinLock(&ext->Node0Lock, n0Irql);
+            }
+            if (ext->FullWddmMode && ext->Node1Ring != NULL) {
+                KIRQL n1Irql;
+                KeAcquireSpinLock(&ext->Node1Lock, &n1Irql);
+                for (ULONG s = 0UL; s < VC7_NODE1_RING_SIZE; s++) {
+                    if (ext->Node1Ring[s].OwnerProcess == proc) {
+                        ext->Node1Ring[s].OwnerProcess   = NULL;
+                        ext->Node1Ring[s].OwnerProcessId = NULL;
+                    }
+                }
+                KeReleaseSpinLock(&ext->Node1Lock, n1Irql);
+            }
         }
         ExFreePoolWithTag(proc, VC7_POOL_TAG);
         if (ext != NULL) {
@@ -622,7 +674,10 @@ Vc7SetRootPageTable(
     }
 
     if (resolvedPhys == 0ULL) {
-        resolvedPhys = Vc7MmuNormalizePtAddr(ext, pSetPageTable->Address.SegmentOffset, 1);
+        HANDLE hOwner = (ctx->Process != NULL)
+                            ? (HANDLE)ctx->Process
+                            : ((ctx->Device != NULL) ? (HANDLE)ctx->Device->Process : NULL);
+        resolvedPhys = Vc7MmuNormalizePtAddr(ext, pSetPageTable->Address.SegmentOffset, 1, hOwner);
     }
 
     KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
@@ -1213,8 +1268,12 @@ Vc7CreateAllocation(
                 for (UINT j = 0; j < i; j++) {
                     if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
                         PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                        for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                            (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, prevAlloc);
+                        }
                         Vc7MpoMasterSlotRelease(ext, prevAlloc);
                         Vc7Node1FreeContigSlices(ext, prevAlloc);
+                        prevAlloc->Magic = 0UL;
                         ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                         pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                     }
@@ -1237,7 +1296,14 @@ Vc7CreateAllocation(
                     (ext->LocalVramBytes > 0 && allocBytes > ext->LocalVramBytes)) {
                     for (UINT j = 0; j < i; j++) {
                         if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
-                            ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                            PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                            for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                                (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, prevAlloc);
+                            }
+                            Vc7MpoMasterSlotRelease(ext, prevAlloc);
+                            Vc7Node1FreeContigSlices(ext, prevAlloc);
+                            prevAlloc->Magic = 0UL;
+                            ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                             pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                         }
                     }
@@ -1264,7 +1330,12 @@ Vc7CreateAllocation(
             for (UINT j = 0; j < i; j++) {
                 if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
                     PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                    for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                        (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, prevAlloc);
+                    }
                     Vc7MpoMasterSlotRelease(ext, prevAlloc);
+                    Vc7Node1FreeContigSlices(ext, prevAlloc);
+                    prevAlloc->Magic = 0UL;
                     ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                     pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                 }
@@ -1309,12 +1380,18 @@ Vc7CreateAllocation(
              * Segment 2 handle wrapper (0 B boot carveout, 0 duplicate Segment 2 DRAM) */
             NTSTATUS hevcSt = Vc7Node1AllocContigSlices(ext, alloc, &priv);
             if (!NT_SUCCESS(hevcSt)) {
+                alloc->Magic = 0UL;
                 ExFreePoolWithTag(alloc, VC7_POOL_TAG);
+                info->hAllocation = NULL;
                 for (UINT j = 0; j < i; j++) {
                     if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
                         PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                        for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                            (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, prevAlloc);
+                        }
                         Vc7MpoMasterSlotRelease(ext, prevAlloc);
                         Vc7Node1FreeContigSlices(ext, prevAlloc);
+                        prevAlloc->Magic = 0UL;
                         ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                         pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                     }
@@ -1493,7 +1570,20 @@ Vc7OpenAllocation(
         if (openObj == NULL) {
             for (UINT j = 0; j < i; j++) {
                 if (pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation != NULL) {
-                    ExFreePoolWithTag(pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation, VC7_POOL_TAG);
+                    PVC7_ALLOCATION prevOpen =
+                        (PVC7_ALLOCATION)pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation;
+                    if (dev != NULL && dev->Ext != NULL &&
+                        prevOpen->Magic == VC7_ALLOC_PRIV_MAGIC &&
+                        prevOpen->HevcSlotId != 0UL) {
+                        Vc7Node1UnregisterSharedOpen(
+                            dev->Ext,
+                            prevOpen->HevcSlotId,
+                            prevOpen->OwnerProcess,
+                            prevOpen->OwnerProcessId
+                        );
+                    }
+                    prevOpen->Magic = 0UL;
+                    ExFreePoolWithTag(prevOpen, VC7_POOL_TAG);
                     pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation = NULL;
                 }
             }
@@ -1633,7 +1723,15 @@ Vc7BuildPagingBuffer(
 
     case DXGK_OPERATION_FLUSH_TLB:
         Vc7TraceSlot(ext, 10, VC7_TRACE_YELLOW);
-        Vc7MmuFlushTlb(ext, Vc7MmuNormalizePtAddr(ext, pBuildPagingBuffer->FlushTlb.RootPageTableAddress.SegmentOffset, 1));
+        Vc7MmuFlushTlb(
+            ext,
+            Vc7MmuNormalizePtAddr(
+                ext,
+                pBuildPagingBuffer->FlushTlb.RootPageTableAddress.SegmentOffset,
+                1,
+                pBuildPagingBuffer->FlushTlb.hProcess
+            )
+        );
         Vc7TraceSlot(ext, 10, VC7_TRACE_GREEN);
         return STATUS_SUCCESS;
 
@@ -1684,21 +1782,36 @@ Vc7BuildPagingBuffer(
                     ext->LocalVramPhys.QuadPart != 0 &&
                     Vc7ValidateSeg1ScanoutBounds(ext, segOff, effW, effH, effP)) {
                     ULONG sid = alloc->VidPnSourceId;
-                    if (ext->Sources[sid].PrimarySurface.PhysAddr == 0ULL ||
-                        ext->Sources[sid].PrimarySurface.PhysAddr ==
-                            (ULONGLONG)ext->Sources[sid].ScanoutPhys.QuadPart) {
-                        ext->Sources[sid].PrimarySurface.PhysAddr =
-                            (ULONGLONG)ext->LocalVramPhys.QuadPart + alloc->SegmentOffset;
-                        ext->Sources[sid].CurrentPrimarySegOffset.QuadPart = (LONGLONG)alloc->SegmentOffset;
-                        if (alloc->Width > 0 && alloc->Height > 0) {
-                            ext->Sources[sid].PrimarySurface.Width      = alloc->Width;
-                            ext->Sources[sid].PrimarySurface.Height     = alloc->Height;
-                            ext->Sources[sid].PrimarySurface.PitchBytes =
-                                (alloc->PitchBytes > 0) ? alloc->PitchBytes : (alloc->Width * 4UL);
-                            ext->Sources[sid].PrimarySurface.Format     = alloc->Format;
-                            ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
+                    ULONGLONG curPrimPhys = (ULONGLONG)ReadNoFence64(
+                        (const volatile LONG64 *)&ext->Sources[sid].PrimarySurface.PhysAddr);
+                    if (curPrimPhys == 0ULL ||
+                        curPrimPhys == (ULONGLONG)ext->Sources[sid].ScanoutPhys.QuadPart) {
+                        BOOLEAN updatedPrim = FALSE;
+                        KIRQL hvsIrql = PASSIVE_LEVEL;
+                        BOOLEAN lockHvs = (KeGetCurrentIrql() <= DISPATCH_LEVEL) ? TRUE : FALSE;
+                        if (lockHvs) {
+                            KeAcquireSpinLock(&ext->HvsLock, &hvsIrql);
                         }
-                        if (ext->Sources[sid].Active) {
+                        if (ext->Sources[sid].PrimarySurface.PhysAddr == 0ULL ||
+                            ext->Sources[sid].PrimarySurface.PhysAddr ==
+                                (ULONGLONG)ext->Sources[sid].ScanoutPhys.QuadPart) {
+                            ext->Sources[sid].PrimarySurface.PhysAddr =
+                                (ULONGLONG)ext->LocalVramPhys.QuadPart + alloc->SegmentOffset;
+                            ext->Sources[sid].CurrentPrimarySegOffset.QuadPart = (LONGLONG)alloc->SegmentOffset;
+                            if (alloc->Width > 0 && alloc->Height > 0) {
+                                ext->Sources[sid].PrimarySurface.Width      = alloc->Width;
+                                ext->Sources[sid].PrimarySurface.Height     = alloc->Height;
+                                ext->Sources[sid].PrimarySurface.PitchBytes =
+                                    (alloc->PitchBytes > 0) ? alloc->PitchBytes : (alloc->Width * 4UL);
+                                ext->Sources[sid].PrimarySurface.Format     = alloc->Format;
+                                ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
+                            }
+                            updatedPrim = TRUE;
+                        }
+                        if (lockHvs) {
+                            KeReleaseSpinLock(&ext->HvsLock, hvsIrql);
+                        }
+                        if (updatedPrim && ext->Sources[sid].Active) {
                             if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
                                 (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
                             } else {
@@ -2042,24 +2155,39 @@ Vc7Present(
                 return STATUS_INVALID_PARAMETER;
             }
             ULONGLONG newPhys = (ULONGLONG)ext->LocalVramPhys.QuadPart + segOff;
-            if (ext->Sources[sid].PrimarySurface.PhysAddr != newPhys) {
-                ext->Sources[sid].PrimarySurface.PhysAddr = newPhys;
-                ext->Sources[sid].CurrentPrimarySegOffset = dstInfo->PhysicalAddress;
-                if (dstAlloc->Width > 0 && dstAlloc->Height > 0) {
-                    ext->Sources[sid].PrimarySurface.Width      = dstAlloc->Width;
-                    ext->Sources[sid].PrimarySurface.Height     = dstAlloc->Height;
-                    ext->Sources[sid].PrimarySurface.PitchBytes =
-                        (dstAlloc->PitchBytes > 0) ? dstAlloc->PitchBytes : (dstAlloc->Width * 4UL);
-                    ext->Sources[sid].PrimarySurface.Format     = dstAlloc->Format;
-                    ext->Sources[sid].PrimarySurface.Layout     = dstAlloc->Layout;
+            if ((ULONGLONG)ReadNoFence64(
+                    (const volatile LONG64 *)&ext->Sources[sid].PrimarySurface.PhysAddr) != newPhys) {
+                BOOLEAN changed = FALSE;
+                KIRQL hvsIrql = PASSIVE_LEVEL;
+                BOOLEAN lockHvs = (KeGetCurrentIrql() <= DISPATCH_LEVEL) ? TRUE : FALSE;
+                if (lockHvs) {
+                    KeAcquireSpinLock(&ext->HvsLock, &hvsIrql);
                 }
-                if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
-                    (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
-                } else {
-                    for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
-                        if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 &&
-                            ext->Targets[t].PoweredOn) {
-                            Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+                if (ext->Sources[sid].PrimarySurface.PhysAddr != newPhys) {
+                    ext->Sources[sid].PrimarySurface.PhysAddr = newPhys;
+                    ext->Sources[sid].CurrentPrimarySegOffset = dstInfo->PhysicalAddress;
+                    if (dstAlloc->Width > 0 && dstAlloc->Height > 0) {
+                        ext->Sources[sid].PrimarySurface.Width      = dstAlloc->Width;
+                        ext->Sources[sid].PrimarySurface.Height     = dstAlloc->Height;
+                        ext->Sources[sid].PrimarySurface.PitchBytes =
+                            (dstAlloc->PitchBytes > 0) ? dstAlloc->PitchBytes : (dstAlloc->Width * 4UL);
+                        ext->Sources[sid].PrimarySurface.Format     = dstAlloc->Format;
+                        ext->Sources[sid].PrimarySurface.Layout     = dstAlloc->Layout;
+                    }
+                    changed = TRUE;
+                }
+                if (lockHvs) {
+                    KeReleaseSpinLock(&ext->HvsLock, hvsIrql);
+                }
+                if (changed) {
+                    if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
+                        (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
+                    } else {
+                        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                            if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 &&
+                                ext->Targets[t].PoweredOn) {
+                                Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+                            }
                         }
                     }
                 }
@@ -3541,6 +3669,7 @@ DriverEntry(
 {
     ULONG wddmMode;
     if (DriverObject != NULL) {
+        g_Vc7DriverObject    = DriverObject;
         g_Vc7DriverImageBase = (ULONG_PTR)DriverObject->DriverStart;
     }
     wddmMode = Vc7ReadServiceParamDword(L"WddmMode", 1UL);

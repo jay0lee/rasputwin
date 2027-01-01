@@ -530,14 +530,23 @@ Vc7HpdDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (ext == NULL || !ext->Started || ext->Removing) {
+    if (ext == NULL || !ext->Started || ext->Removing || ext->HpdWorkItem == NULL) {
         return;
     }
 
-    if (InterlockedCompareExchange(&ext->PendingHpdWork, 0, 0) != 0 &&
-        ext->HpdWorkItem != NULL &&
-        InterlockedCompareExchange(&ext->HpdWorkItemQueued, 1, 0) == 0) {
-        IoQueueWorkItem(ext->HpdWorkItem, Vc7HpdWorkItemRoutine, DelayedWorkQueue, ext);
+    if (InterlockedCompareExchange(&ext->PendingHpdWork, 0, 0) != 0) {
+        if (!Vc7WorkRundownTryAcquire(&ext->HpdWorkActive)) {
+            return;
+        }
+        if (!ext->Started || ext->Removing) {
+            Vc7WorkRundownRelease(&ext->HpdWorkActive, &ext->HpdWorkIdleEvent);
+            return;
+        }
+        if (InterlockedCompareExchange(&ext->HpdWorkItemQueued, 1, 0) == 0) {
+            IoQueueWorkItem(ext->HpdWorkItem, Vc7HpdWorkItemRoutine, DelayedWorkQueue, ext);
+        } else {
+            Vc7WorkRundownRelease(&ext->HpdWorkActive, &ext->HpdWorkIdleEvent);
+        }
     }
 }
 
@@ -679,36 +688,49 @@ Vc7HpdWorkItemRoutine(
 )
 {
     PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)Context;
+    PKEVENT idleEvt;
     UNREFERENCED_PARAMETER(DeviceObject);
 
     if (ext == NULL) {
         return;
     }
+    idleEvt = &ext->HpdWorkIdleEvent;
 
-    if (!ext->Started || ext->Removing) {
-        (VOID)InterlockedExchange(&ext->HpdWorkItemQueued, 0);
-        return;
-    }
-
-    while (InterlockedExchange(&ext->PendingHpdWork, 0) != 0) {
-        LARGE_INTEGER hpdSettle;
-        hpdSettle.QuadPart = -600000LL; /* 60 ms micro-HDMI HPD-to-DDC contact-bounce settle */
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &hpdSettle);
-        (VOID)InterlockedExchange(&ext->PendingHpdWork, 0);
-        if (!ext->Started || ext->Removing) {
-            break;
-        }
-        (VOID)InterlockedIncrement64(&ext->HpdCount);
-        Vc7ProcessHpdChanges(ext);
-    }
-
-    (VOID)InterlockedExchange(&ext->HpdWorkItemQueued, 0);
-
-    Vc7AcquireModeLock(ext);
     if (ext->Started && !ext->Removing) {
-        Vc7AonSetHpdInterrupt(ext, TRUE);
+        for (;;) {
+            while (InterlockedExchange(&ext->PendingHpdWork, 0) != 0) {
+                LARGE_INTEGER hpdSettle;
+                hpdSettle.QuadPart = -600000LL; /* 60 ms micro-HDMI HPD-to-DDC contact-bounce settle */
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &hpdSettle);
+                (VOID)InterlockedExchange(&ext->PendingHpdWork, 0);
+                if (!ext->Started || ext->Removing) {
+                    break;
+                }
+                (VOID)InterlockedIncrement64(&ext->HpdCount);
+                Vc7ProcessHpdChanges(ext);
+            }
+
+            /* Re-arm HPD interrupt under ModeLock before clearing HpdWorkItemQueued */
+            Vc7AcquireModeLock(ext);
+            if (ext->Started && !ext->Removing) {
+                Vc7AonSetHpdInterrupt(ext, TRUE);
+            }
+            Vc7ReleaseModeLock(ext);
+
+            (VOID)InterlockedExchange(&ext->HpdWorkItemQueued, 0);
+            if (!ext->Started || ext->Removing ||
+                InterlockedCompareExchange(&ext->PendingHpdWork, 0, 0) == 0) {
+                break;
+            }
+            if (InterlockedCompareExchange(&ext->HpdWorkItemQueued, 1, 0) != 0) {
+                break;
+            }
+        }
+    } else {
+        (VOID)InterlockedExchange(&ext->HpdWorkItemQueued, 0);
     }
-    Vc7ReleaseModeLock(ext);
+
+    Vc7WorkRundownRelease(&ext->HpdWorkActive, idleEvt);
 }
 
 static KBUGCHECK_CALLBACK_ROUTINE Vc7BugCheckOverlayCallback;
@@ -978,8 +1000,12 @@ Vc7AddDevice(
     ext->TfuBusy = 0;
     KeInitializeEvent(&ext->MboxLockEvent, SynchronizationEvent, TRUE);
     KeInitializeEvent(&ext->TfuDoneEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->HpdWorkIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&ext->GpuClkWorkIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&ext->HevcWorkIdleEvent, NotificationEvent, TRUE);
     KeInitializeSpinLock(&ext->MpoSlotLock);
     KeInitializeMutex(&ext->ModeLock, 0);
+    KeInitializeMutex(&ext->CursorShapeMutex, 0);
 
     ext->SynthVsyncPeriod100ns = 166667LL;
     ext->SynthVsyncTimer = ExAllocateTimer(
@@ -993,7 +1019,7 @@ Vc7AddDevice(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ext->HpdWorkItem = IoAllocateWorkItem(PhysicalDeviceObject);
+    ext->HpdWorkItem = IoAllocateWorkItem(Vc7GetWorkItemDeviceObject(PhysicalDeviceObject));
     if (ext->HpdWorkItem == NULL) {
         (VOID)ExDeleteTimer(ext->SynthVsyncTimer, TRUE, TRUE, NULL);
         ext->SynthVsyncTimer = NULL;
@@ -1013,7 +1039,7 @@ Vc7AddDevice(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ext->ClkWorkItem = IoAllocateWorkItem(PhysicalDeviceObject);
+    ext->ClkWorkItem = IoAllocateWorkItem(Vc7GetWorkItemDeviceObject(PhysicalDeviceObject));
     if (ext->ClkWorkItem == NULL) {
         (VOID)ExDeleteTimer(ext->ClkIdleTimer, TRUE, TRUE, NULL);
         ext->ClkIdleTimer = NULL;
@@ -1104,6 +1130,9 @@ Vc7StartDevice(
     ext->GpuClkWorkQueued         = 0;
     ext->GpuClkIdleStreak         = 0;
     ext->GpuClkTimerArmed         = 0;
+    ext->Node0InReset             = 0;
+    ext->Node1DpcActive           = 0;
+    ext->Node1InReset             = 0;
     ext->StablePowerState         = FALSE;
     ext->PendingHvsFlipMask       = 0;
     ext->PendingPvIrqSync         = 0;
@@ -1385,6 +1414,12 @@ Vc7StartDevice(
         );
     }
 
+    Vc7WorkRundownArm(
+        &ext->HpdWorkActive,
+        &ext->HpdWorkBiasHeld,
+        &ext->HpdWorkItemQueued,
+        &ext->HpdWorkIdleEvent
+    );
     ext->Started = TRUE;
     Vc7AonSetHpdInterrupt(ext, TRUE);
 
@@ -1477,11 +1512,7 @@ Vc7StopDevice(
         Vc7GpuClkShutdown(ext);
         KeFlushQueuedDpcs();
         (VOID)InterlockedExchange(&ext->PendingHpdWork, 0);
-        while (InterlockedCompareExchange(&ext->HpdWorkItemQueued, 0, 0) != 0) {
-            LARGE_INTEGER delay;
-            delay.QuadPart = -10000LL; /* 1 ms */
-            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        }
+        Vc7WorkRundownDrain(&ext->HpdWorkActive, &ext->HpdWorkBiasHeld, &ext->HpdWorkIdleEvent);
 
         Vc7AcquireModeLock(ext);
         if (ext->FullWddmMode) {
@@ -1702,6 +1733,42 @@ Vc7PollPvTargetVsyncIsr(
     return TRUE;
 }
 
+static BOOLEAN
+Vc7PollAonHpdIsr(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Out_ PBOOLEAN OutQueueHpdDpc
+)
+{
+    ULONG unmasked;
+    ULONG aonStat;
+
+    *OutQueueHpdDpc = FALSE;
+
+    if (!Ext->HpdIrqEnabled ||
+        InterlockedCompareExchange(&Ext->PendingHpdWork, 0, 0) != 0) {
+        return FALSE;
+    }
+
+    unmasked = (ULONG)InterlockedCompareExchange(&Ext->AonHpdUnmaskedBits, 0L, 0L) &
+               VC7_AON_IRQ_HPD_MASK;
+    if (unmasked == 0UL) {
+        return FALSE;
+    }
+
+    aonStat = Vc7MmioRead32NoFence(Ext, Vc7MmioAonIntc, L2_2711_CPU_STATUS) & unmasked;
+    if (aonStat == 0UL) {
+        return FALSE;
+    }
+
+    Vc7MmioWrite32NoFence(Ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_SET, aonStat);
+    Vc7MmioWrite32NoFence(Ext, Vc7MmioAonIntc, L2_2711_CPU_CLEAR, aonStat);
+    __dmb(_ARM64_BARRIER_OSH);
+    (VOID)InterlockedAnd(&Ext->AonHpdUnmaskedBits, ~(LONG)aonStat);
+    (VOID)InterlockedOr(&Ext->PendingHpdWork, (LONG)aonStat);
+    *OutQueueHpdDpc = TRUE;
+    return TRUE;
+}
+
 _Use_decl_annotations_
 BOOLEAN
 Vc7InterruptRoutine(
@@ -1734,6 +1801,7 @@ Vc7InterruptRoutine(
         BOOLEAN polledCore = FALSE;
         BOOLEAN polledHub  = FALSE;
         BOOLEAN polledHevc = FALSE;
+        BOOLEAN polledAon  = FALSE;
 
         /* 0. Direct O(1) dispatch by WDDM interrupt resource index (Vc7Irq* 0..7) when provided */
         if (ext->FullWddmMode) {
@@ -1766,6 +1834,11 @@ Vc7InterruptRoutine(
             } else if (MessageNumber == (ULONG)Vc7IrqPv1 && ext->PvVsyncEnabled[1]) {
                 polledPv[1] = TRUE;
                 if (Vc7PollPvTargetVsyncIsr(ext, 1UL, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
+                    handled = TRUE;
+                }
+            } else if (MessageNumber == (ULONG)Vc7IrqAonL2) {
+                polledAon = TRUE;
+                if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
                     handled = TRUE;
                 }
             }
@@ -1815,18 +1888,9 @@ Vc7InterruptRoutine(
         }
 
         /* 3. Slow 27 MHz AON APB HPD check strictly last when no AXI or PV source asserted */
-        if (!handled && ext->HpdIrqEnabled &&
-            InterlockedCompareExchange(&ext->PendingHpdWork, 0, 0) == 0) {
-            ULONG aonMask = Vc7MmioRead32NoFence(ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_STATUS);
-            ULONG aonStat = Vc7MmioRead32NoFence(ext, Vc7MmioAonIntc, L2_2711_CPU_STATUS) &
-                            VC7_AON_IRQ_HPD_MASK & ~aonMask;
-            if (aonStat != 0) {
-                Vc7MmioWrite32NoFence(ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_SET, aonStat);
-                Vc7MmioWrite32NoFence(ext, Vc7MmioAonIntc, L2_2711_CPU_CLEAR, aonStat);
-                __dmb(_ARM64_BARRIER_OSH);
-                (VOID)InterlockedOr(&ext->PendingHpdWork, (LONG)aonStat);
-                queueHpdDpc = TRUE;
-                handled     = TRUE;
+        if (!handled && !polledAon) {
+            if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
+                handled = TRUE;
             }
         }
     }
@@ -1937,8 +2001,11 @@ Vc7DpcRoutine(
     }
 
     {
-        LONG remDpc = InterlockedDecrement(&ext->InDxgkDpc);
+        /* Clear DxgkDpcPending BEFORE InDxgkDpc so any peer CPU that observes InDxgkDpc == 0
+         * and queues DxgkNotifyDpc never bounces off a stale DxgkDpcPending == 1L. */
+        LONG remDpc;
         (VOID)InterlockedExchange(&ext->DxgkDpcPending, 0L);
+        remDpc = InterlockedDecrement(&ext->InDxgkDpc);
         if (remDpc == 0L) {
             if (InterlockedCompareExchange(&ext->PendingHvsFlipMask, 0L, 0L) != 0L ||
                 InterlockedCompareExchange(&ext->PendingPvIrqSync, 0L, 0L) != 0L) {
@@ -3012,7 +3079,10 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
     (VOID)KeRemoveQueueDpc(&ext->HvsFlipDpc);
     (VOID)KeRemoveQueueDpc(&ext->HpdDpc);
     Vc7ReleaseModeLock(ext);
+    Vc7GpuClkShutdown(ext);
     KeFlushQueuedDpcs();
+    (VOID)InterlockedExchange(&ext->PendingHpdWork, 0);
+    Vc7WorkRundownDrain(&ext->HpdWorkActive, &ext->HpdWorkBiasHeld, &ext->HpdWorkIdleEvent);
 
     Vc7AcquireModeLock(ext);
     Vc7HdmiDisableOutput(ext, 1, TRUE);

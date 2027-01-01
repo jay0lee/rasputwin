@@ -117,6 +117,8 @@
 #define VC7_L1_PDE_COUNT            512UL   /* 9 bits: 512 x 8B = 4096 B (<= 4 KB VidMm rule) */
 #define VC7_L0_PTE_COUNT            1024UL  /* 10 bits: 1024 x 4B = 4096 B */
 #define VC7_USER_PDE_COUNT          ((ULONG)(VC7_USER_GPU_VA_LIMIT >> 22)) /* 504 user 4-MB PDEs */
+#define VC7_DETILE_PDE_MASK_WORDS   ((VC7_USER_PDE_COUNT + 63UL) / 64UL)  /* 8 x 64-bit words = 512 PDE bits */
+#define VC7_HW_PDE_DIRTY_SENTINEL   (~0ULL)
 #define VC7_HW_PT_SLOTS_4GB         8UL     /* 8 per-process 4-MB WC hardware MMU tables on <=4 GB */
 #define VC7_HW_PT_SLOTS             16UL    /* 16 per-process 4-MB WC hardware MMU tables on >=8 GB */
 
@@ -126,10 +128,13 @@ typedef struct _VC7_HW_PT_SLOT {
     PHYSICAL_ADDRESS PtPhys;     /* 64-KB aligned 40-bit physical base */
     PULONG           PtVirt;     /* 4 MB (1,048,576 x 4B) MmWriteCombined */
     ULONGLONG        OwnerRootPdPhys;
+    BOOLEAN          NeedsFullSync;
+    BOOLEAN          DetileOverlayActive;
     LONG             SyncedGlobalGen;
     ULONG            SyncedPdWriteGen;
     LONG             SyncedUnscopedGen;
     ULONGLONG        LastUseTick;
+    ULONGLONG        DetilePdeMask[VC7_DETILE_PDE_MASK_WORDS];
     ULONGLONG        HwPdePhys[VC7_USER_PDE_COUNT];
     ULONG            HwPdeGen[VC7_USER_PDE_COUNT];
 } VC7_HW_PT_SLOT, *PVC7_HW_PT_SLOT;
@@ -293,26 +298,32 @@ typedef struct _VC7_SOURCE_STATE {
 #define VC7_PT_SLOT_EMPTY           0UL
 #define VC7_PT_SLOT_ACTIVE          1UL
 
+typedef struct _VC7_PROCESS_CTX VC7_PROCESS_CTX, *PVC7_PROCESS_CTX;
+
 typedef struct _VC7_PT_MAP_ENTRY {
-    ULONGLONG PhysAddr;  /* 4-KB aligned physical address of VidMm page table page */
-    PVOID     CpuVa;     /* System-process TTBR0_EL1 pointer (valid ONLY inside UpdatePageTable) */
-    PVOID     ShadowKva; /* 4-KB POOL_FLAG_NON_PAGED TTBR1_EL1 kernel mirror valid at any IRQL/process */
-    ULONG     Level;     /* 0 = Leaf PT, 1 = Root PD */
-    ULONG     InUse;     /* VC7_PT_SLOT_EMPTY / ACTIVE */
-    ULONG     WriteGen;  /* Non-zero monotonic generation incremented on Level-0 PTE updates */
+    ULONGLONG        PhysAddr;  /* 4-KB aligned physical address of VidMm page table page */
+    PVOID            CpuVa;     /* System-process TTBR0_EL1 pointer (valid ONLY inside UpdatePageTable) */
+    PVOID            ShadowKva; /* 4-KB POOL_FLAG_NON_PAGED TTBR1_EL1 kernel mirror valid at any IRQL/process */
+    PVC7_PROCESS_CTX OwnerProc; /* Owning WDDM process context when linked on OwnerProc->PtPageList */
+    LIST_ENTRY       ProcLink;  /* Doubly-linked node on OwnerProc->PtPageList (valid iff OwnerProc != NULL) */
+    ULONG            Level;     /* 0 = Leaf PT, 1 = Root PD */
+    ULONG            InUse;     /* VC7_PT_SLOT_EMPTY / ACTIVE */
+    ULONG            WriteGen;  /* Non-zero monotonic generation incremented on Level-0 PTE updates */
 } VC7_PT_MAP_ENTRY, *PVC7_PT_MAP_ENTRY;
 
-typedef struct _VC7_PROCESS_CTX {
+struct _VC7_PROCESS_CTX {
     LIST_ENTRY ListEntry;
+    LIST_ENTRY PtPageList;
     HANDLE     DxgkProcessHandle;
     HANDLE     ProcessId;
+    ULONGLONG  ProcessSeq;
     BOOLEAN    IsSystemProcess;
     BOOLEAN    MultiRootPd;
     ULONGLONG  RootPdPhys;
     PVOID      RootPdCpuVa;
     volatile LONG   Generation;
     volatile LONG64 Node0ClJobs;
-} VC7_PROCESS_CTX, *PVC7_PROCESS_CTX;
+};
 
 typedef struct _VC7_DEVICE_EXTENSION VC7_DEVICE_EXTENSION, *PVC7_DEVICE_EXTENSION;
 
@@ -411,8 +422,8 @@ typedef struct _VC7_CONTIG_STANDBY_ENTRY {
     MEMORY_CACHING_TYPE CacheType;
 } VC7_CONTIG_STANDBY_ENTRY;
 
-#define VC7_HEVC_STANDBY_SLOTS      48UL
-#define VC7_HEVC_STANDBY_MIN_BYTES  (5ULL * 1024ULL * 1024ULL)
+#define VC7_HEVC_STANDBY_SLOTS      96UL
+#define VC7_HEVC_STANDBY_MIN_BYTES  (256ULL * 1024ULL)
 #define VC7_HEVC_STANDBY_MAX_BYTES  (448ULL * 1024ULL * 1024ULL)
 
 typedef struct _VC7_CONTIG_SLICE {
@@ -505,10 +516,12 @@ typedef struct _VC7_ALLOCATION {
     ULONG             HevcSlotId;
     HANDLE            OwnerProcessId;
     PVC7_PROCESS_CTX  OwnerProcess;
+    ULONGLONG         OwnerProcessSeq;
     ULONG             ContigSliceCount;
     PVC7_CONTIG_SLICE ContigSlices;
     PVC7_PROCESS_CTX  SharedReaders[8];
     HANDLE            SharedReaderPids[8];
+    ULONGLONG         SharedReaderSeqs[8];
     ULONG             SharedReaderRefs[8];
 } VC7_ALLOCATION, *PVC7_ALLOCATION;
 
@@ -721,6 +734,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile BOOLEAN          OsVsyncInterruptEnabled;
     volatile BOOLEAN          HpdIrqEnabled;
     volatile BOOLEAN          V3dSmsAwake;
+    volatile LONG             AonHpdUnmaskedBits;
     volatile LONG             PendingHpdWork;
     volatile LONG             HpdWorkItemQueued;
     volatile LONG             PendingHvsFlipMask;
@@ -789,6 +803,7 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     ActivePdWriteGen;
     LONG                      ActiveUnscopedGen;
     ULONG                     PtNextWriteGen;
+    BOOLEAN                   HwPtNeedsFullSync;
     PVC7_HW_PT_SLOT           HwPtSlots;
     ULONG                     HwPtSlotsAllocated;
     ULONG                     HwPtSlotCount;
@@ -819,6 +834,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile ULONG            Node0LastPreemptFence;
     volatile LONG             Node0EngineHung;
     volatile LONG             Node0DpcRescan;
+    volatile LONG             Node0InReset;
     volatile LONG             PendingNotifyFlags;
     PHYSICAL_ADDRESS          PendingVsyncPhys[VC7_MAX_DISPLAY_TARGETS];
     ULONGLONG                 PendingVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
@@ -925,6 +941,8 @@ struct _VC7_DEVICE_EXTENSION {
     volatile ULONG            Node1LastCompletedFence;
     volatile ULONG            Node1LastPreemptFence;
     volatile LONG             Node1EngineHung;
+    volatile LONG             Node1DpcActive;
+    volatile LONG             Node1InReset;
     BOOLEAN                   Node1PendingNotifyCompleted;
     UINT                      Node1PendingCompletedFenceId;
     BOOLEAN                   Node1PendingNotifyFaulted;
@@ -952,6 +970,8 @@ struct _VC7_DEVICE_EXTENSION {
     VC7_KERNEL_PKT_CACHE_ENTRY KernelPktCache[VC7_KERNEL_PKT_CACHE_SLOTS];
     VC7_TARGET_STATE          Targets[VC7_MAX_DISPLAY_TARGETS];
     VC7_DISPLAY_TIMING        VidPnSavedTiming[VC7_MAX_DISPLAY_TARGETS];
+    BOOLEAN                   HwPtDetileOverlayActive;
+    ULONGLONG                 HwPtDetilePdeMask[VC7_DETILE_PDE_MASK_WORDS];
     ULONGLONG                 HwPdePhys[VC7_USER_PDE_COUNT];
     ULONG                     HwPdeGen[VC7_USER_PDE_COUNT];
 
@@ -966,6 +986,7 @@ struct _VC7_DEVICE_EXTENSION {
     VC7_HDMI_AUDIO_INTERFACE  AudioInterface;
 
     /* HEVC-WP4: WDDM Node 1 PASSIVE_LEVEL / cold resource & telemetry state */
+    KMUTEX                    CursorShapeMutex;
     KMUTEX                    HevcResourceMutex;
     LIST_ENTRY                HevcAllocList;
     volatile LONG             HevcNextSlotId;
@@ -1000,6 +1021,16 @@ struct _VC7_DEVICE_EXTENSION {
     SIZE_T                    HevcWorkNeedBsBytes;
     PEX_TIMER                 HevcClkIdleTimer;
     PIO_WORKITEM              HevcWorkItem;
+    volatile LONG             HpdWorkActive;
+    volatile LONG             HpdWorkBiasHeld;
+    KEVENT                    HpdWorkIdleEvent;
+    volatile LONG             GpuClkWorkActive;
+    volatile LONG             GpuClkWorkBiasHeld;
+    KEVENT                    GpuClkWorkIdleEvent;
+    volatile LONG             HevcWorkActive;
+    volatile LONG             HevcWorkBiasHeld;
+    KEVENT                    HevcWorkIdleEvent;
+    volatile LONG64           NextProcessSeq;
 
     /* Node 1 telemetry counters */
     volatile LONGLONG         Node1FramesDecoded;
@@ -1150,6 +1181,80 @@ Vc7DmaPrivRecordEnd(
     }
 }
 
+/*
+ * Lock-free +1 live-biased active reference count for PIO_WORKITEM rundown.
+ * - Arm (PASSIVE_LEVEL, before opening producer gate): on the 0 -> 1 BiasHeld
+ *   transition, resets Queued = 0, clears IdleEvent while Active == 0, and sets
+ *   Active = 1 (no runtime KeClearEvent ever occurs; redundant Arm calls while
+ *   BiasHeld == 1 are safe no-ops that preserve any in-flight Queued state).
+ * - TryAcquire (any IRQL): CAS-increments Active iff Active > 0.
+ * - Release (<= DISPATCH_LEVEL): decrements Active and signals IdleEvent on 0.
+ * - Drain (PASSIVE_LEVEL, after closing producer gate & flushing DPCs): drops the
+ *   +1 live bias (idempotent via BiasHeld) and waits on IdleEvent until Active == 0.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+FORCEINLINE VOID
+Vc7WorkRundownArm(
+    _Inout_ volatile LONG *Active,
+    _Inout_ volatile LONG *BiasHeld,
+    _Inout_ volatile LONG *Queued,
+    _Inout_ PKEVENT IdleEvent
+)
+{
+    if (InterlockedCompareExchange(BiasHeld, 1L, 0L) == 0L) {
+        (VOID)InterlockedExchange(Queued, 0L);
+        KeClearEvent(IdleEvent);
+        (VOID)InterlockedExchange(Active, 1L);
+    }
+}
+
+FORCEINLINE BOOLEAN
+Vc7WorkRundownTryAcquire(
+    _Inout_ volatile LONG *Active
+)
+{
+    for (;;) {
+        LONG cur = ReadAcquire(Active);
+        if (cur <= 0L) {
+            return FALSE;
+        }
+        if (InterlockedCompareExchange(Active, cur + 1L, cur) == cur) {
+            return TRUE;
+        }
+    }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+FORCEINLINE VOID
+Vc7WorkRundownRelease(
+    _Inout_ volatile LONG *Active,
+    _Inout_ PKEVENT IdleEvent
+)
+{
+    if (InterlockedDecrement(Active) == 0L) {
+        KeSetEvent(IdleEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+FORCEINLINE VOID
+Vc7WorkRundownDrain(
+    _Inout_ volatile LONG *Active,
+    _Inout_ volatile LONG *BiasHeld,
+    _Inout_ PKEVENT IdleEvent
+)
+{
+    if (InterlockedExchange(BiasHeld, 0L) != 0L) {
+        if (InterlockedDecrement(Active) != 0L) {
+            (VOID)KeWaitForSingleObject(IdleEvent, Executive, KernelMode, FALSE, NULL);
+        } else {
+            KeSetEvent(IdleEvent, IO_NO_INCREMENT, FALSE);
+        }
+    } else {
+        (VOID)KeWaitForSingleObject(IdleEvent, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
 FORCEINLINE BOOLEAN
 Vc7ValidateSeg1ScanoutBounds(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
@@ -1171,6 +1276,20 @@ Vc7ValidateSeg1ScanoutBounds(
 }
 
 extern ULONG_PTR g_Vc7DriverImageBase;
+extern PDRIVER_OBJECT g_Vc7DriverObject;
+
+FORCEINLINE PDEVICE_OBJECT
+Vc7GetWorkItemDeviceObject(
+    _In_ PDEVICE_OBJECT FallbackPdo
+)
+{
+    if (g_Vc7DriverObject != NULL &&
+        g_Vc7DriverObject->DeviceObject != NULL &&
+        g_Vc7DriverObject->DeviceObject->NextDevice == NULL) {
+        return g_Vc7DriverObject->DeviceObject;
+    }
+    return FallbackPdo;
+}
 
 /* vc7_mbox.c */
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -1272,6 +1391,18 @@ Vc7ReleaseModeLock(
     KeReleaseMutex(&Ext->ModeLock, FALSE);
     KeLeaveCriticalRegion();
 }
+
+#define Vc7AcquireCursorShapeLock(Ext) \
+    do { \
+        KeEnterCriticalRegion(); \
+        (VOID)KeWaitForSingleObject(&(Ext)->CursorShapeMutex, Executive, KernelMode, FALSE, NULL); \
+    } while (0)
+
+#define Vc7ReleaseCursorShapeLock(Ext) \
+    do { \
+        KeReleaseMutex(&(Ext)->CursorShapeMutex, FALSE); \
+        KeLeaveCriticalRegion(); \
+    } while (0)
 
 /* hw_hvs6.c */
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -1453,6 +1584,7 @@ DXGKDDI_QUERYVIDPNHWCAPABILITY         Vc7QueryVidPnHwCapability;
 /* vc7_cursor.c & hw_v3d_tfu.c */
 DXGKDDI_SETPOINTERSHAPE                Vc7SetPointerShape;
 DXGKDDI_SETPOINTERPOSITION             Vc7SetPointerPosition;
+_IRQL_requires_max_(PASSIVE_LEVEL)
 VOID Vc7CursorReapplyRotation(_Inout_ PVC7_DEVICE_EXTENSION Ext, _In_ ULONG SourceId);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -1545,8 +1677,10 @@ VOID Vc7MmuFreeHwPtPool(_Inout_ PVC7_DEVICE_EXTENSION Ext);
 VOID Vc7MmuRegisterPtPage(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONGLONG PhysAddr,
-    _In_ PVOID CpuVa,
-    _In_ ULONG Level
+    _In_opt_ PVOID CpuVa,
+    _In_ ULONG Level,
+    _In_opt_ HANDLE hProcess,
+    _In_ BOOLEAN InitialUpdate
 );
 
 VOID Vc7MmuUnregisterPtPage(
@@ -1554,10 +1688,16 @@ VOID Vc7MmuUnregisterPtPage(
     _In_ ULONGLONG PhysAddr
 );
 
+VOID Vc7MmuCleanupProcess(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_PROCESS_CTX Proc
+);
+
 ULONGLONG Vc7MmuNormalizePtAddr(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONGLONG AddrOrVa,
-    _In_ ULONG Level
+    _In_ ULONG Level,
+    _In_opt_ HANDLE hProcess
 );
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -1571,6 +1711,44 @@ VOID Vc7MmuFlushTlb(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONGLONG RootPdPhys
 );
+
+_Requires_lock_held_(Ext->MmuLock)
+VOID Vc7MmuInvalidateRootPdHwSlotLocked(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG RootPdPhys
+);
+
+FORCEINLINE VOID
+Vc7MmuRecordDetileOverlayPages(
+    _Inout_ PBOOLEAN OverlayActive,
+    _Inout_updates_(VC7_DETILE_PDE_MASK_WORDS) PULONGLONG DetilePdeMask,
+    _In_ ULONG StartPage,
+    _In_ ULONG EndPage
+)
+{
+    ULONG startPde;
+    ULONG endPde;
+
+    if (EndPage <= StartPage) {
+        return;
+    }
+    startPde = StartPage / VC7_L0_PTE_COUNT;
+    endPde   = (EndPage - 1UL) / VC7_L0_PTE_COUNT;
+    if (startPde >= VC7_USER_PDE_COUNT) {
+        return;
+    }
+    if (endPde >= VC7_USER_PDE_COUNT) {
+        endPde = VC7_USER_PDE_COUNT - 1UL;
+    }
+    *OverlayActive = TRUE;
+    for (ULONG pde = startPde; pde <= endPde; pde++) {
+        ULONG wordIdx = pde >> 6;
+        ULONG bitIdx  = pde & 63UL;
+        if (wordIdx < VC7_DETILE_PDE_MASK_WORDS) {
+            DetilePdeMask[wordIdx] |= (1ULL << bitIdx);
+        }
+    }
+}
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN Vc7MmuSyncProcessToHw(

@@ -1651,7 +1651,9 @@ Vc7HdmiDisableOutput(
         if (Ext->Targets[TargetId].ScramblingActive) {
             Vc7MmioWrite32(Ext, tx, HDMI_SCRAMBLER_CTL,
                            Vc7MmioRead32(Ext, tx, HDMI_SCRAMBLER_CTL) & ~HDMI_SCRAMBLER_CTL_ENABLE);
-            Vc7ScdcWriteByte(Ext, TargetId, 0x20, 0x00);
+            if (Vc7HdmiReadLiveHpd(Ext, TargetId)) {
+                Vc7ScdcWriteByte(Ext, TargetId, 0x20, 0x00);
+            }
             Ext->Targets[TargetId].ScramblingActive = FALSE;
         }
         Vc6PhyDisable(Ext, TargetId);
@@ -2015,15 +2017,20 @@ Vc7AonSetHpdInterrupt(
     BOOLEAN Enable
 )
 {
-    /* AON L2 HPD inputs are level-sensitive: arm ONLY bits not currently asserted. */
+    /* AON L2 HPD inputs are level-sensitive: arm ONLY bits not currently asserted.
+     * Maintain cached AonHpdUnmaskedBits so Vc7InterruptRoutine avoids reading slow
+     * 27 MHz L2_2711_CPU_MASK_STATUS on every miss path. */
     Vc7MmioWrite32(Ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_SET, 0xFFFFFFFFUL);
+    (VOID)InterlockedExchange(&Ext->AonHpdUnmaskedBits, 0L);
 
     if (Enable) {
         ULONG asserted = Vc7MmioRead32(Ext, Vc7MmioAonIntc, L2_2711_CPU_STATUS) & VC7_AON_IRQ_HPD_MASK;
         ULONG unmask   = VC7_AON_IRQ_HPD_MASK & ~asserted;
 
         Vc7MmioWrite32(Ext, Vc7MmioAonIntc, L2_2711_CPU_CLEAR, unmask);
+        (VOID)InterlockedExchange(&Ext->AonHpdUnmaskedBits, (LONG)unmask);
         Ext->HpdIrqEnabled = TRUE;
+        __dmb(_ARM64_BARRIER_OSH);
         Vc7MmioWrite32(Ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_CLEAR, unmask);
     } else {
         Ext->HpdIrqEnabled = FALSE;

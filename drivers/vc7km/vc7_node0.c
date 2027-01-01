@@ -414,6 +414,9 @@ Vc7PumpDxgkNotify(
             if (InterlockedExchange(&Ext->DeferNode0Kick, 0L) != 0L && Ext->Node0Ready) {
                 (VOID)KeInsertQueueDpc(&Ext->Node0Dpc, NULL, NULL);
             }
+            if (InterlockedExchange(&Ext->DeferNode1Kick, 0L) != 0L && Ext->Node1Ready) {
+                (VOID)KeInsertQueueDpc(&Ext->Node1Dpc, NULL, NULL);
+            }
         }
 
         if (wasNode0Notify) {
@@ -470,6 +473,14 @@ Vc7PumpDxgkNotify(
 
         if (NT_SUCCESS(st) && retVal) {
             Vc7PrefetchDxgkDpcState(Ext);
+            return;
+        }
+
+        /* SyncCallback rejected this notification (e.g. OsVsyncInterruptEnabled went FALSE right
+         * as DWM idled VSync while a Node 0/1 completion was also queued in PendingNotifyFlags).
+         * Since DxgkCbQueueDpc was NOT invoked, loop immediately to pump any remaining bits! */
+        if (InterlockedCompareExchange(&Ext->PendingNotifyFlags, 0L, 0L) != 0L) {
+            continue;
         }
         return;
     }
@@ -1216,7 +1227,8 @@ Vc7Node0DpcProcess(
     PVC7_DEVICE_EXTENSION Ext
 )
 {
-    if (Ext == NULL || !Ext->Node0Ready || Ext->Node0Ring == NULL) {
+    if (Ext == NULL || !Ext->Node0Ready || Ext->Node0Ring == NULL ||
+        ReadAcquire(&Ext->Node0InReset) != 0L) {
         return;
     }
 
@@ -1237,6 +1249,10 @@ Vc7Node0DpcProcess(
         UINT doneFence = 0;
         BOOLEAN doneFault = FALSE;
         NTSTATUS doneStatus = STATUS_SUCCESS;
+
+        if (ReadAcquire(&Ext->Node0InReset) != 0L || !Ext->Node0Ready) {
+            break;
+        }
 
         /* Yield Node0Lock & Node0Ring cache lines ONLY while CPU 3 is actively inside Vc7DpcRoutine (~12 us) */
         if (InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L) {
@@ -1970,8 +1986,22 @@ Vc7Node0ValidateUserPacket(
         if (srcBytes < minPixels || dstBytes < minDstSpan) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (Pkt->u.TfuBlit.IuaOffset != 0UL && (ULONGLONG)Pkt->u.TfuBlit.IuaOffset >= srcBytes) {
-            return STATUS_INVALID_PARAMETER;
+        if (Pkt->u.TfuBlit.IuaOffset != 0UL) {
+            ULONGLONG uvStart;
+            ULONGLONG uvBytes;
+            if ((ULONGLONG)Pkt->u.TfuBlit.IuaOffset >= srcBytes ||
+                (ULONGLONG)Pkt->u.TfuBlit.IuaOffset > (VC7_USER_GPU_VA_LIMIT - Pkt->u.TfuBlit.SrcGpuVa)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            uvStart = Pkt->u.TfuBlit.SrcGpuVa + (ULONGLONG)Pkt->u.TfuBlit.IuaOffset;
+            uvBytes = (ULONGLONG)Pkt->u.TfuBlit.SrcPitchBytes *
+                      (ULONGLONG)((Pkt->u.TfuBlit.HeightPx + 1UL) / 2UL);
+            if (uvBytes < 4ULL) {
+                uvBytes = 4ULL;
+            }
+            if (!Vc7MmuValidateUserRangeCached(Ext, RootPdPhys, uvStart, uvBytes, FALSE, Cache)) {
+                return STATUS_ACCESS_VIOLATION;
+            }
         }
         if (!Vc7MmuValidateUserRangeCached(Ext, RootPdPhys, Pkt->u.TfuBlit.SrcGpuVa, srcBytes, FALSE, Cache) ||
             !Vc7MmuValidateUserRangeCached(Ext, RootPdPhys, Pkt->u.TfuBlit.DstGpuVa, dstBytes, TRUE, Cache)) {
@@ -2785,86 +2815,107 @@ Vc7Node0Preempt(
         return STATUS_SUCCESS;
     }
 
-    /* When Node 0 is completely idle and OS VSync is disabled (e.g., PnP Disable-PnpDevice /
-     * VidSchTerminateAdapter teardown), retire DMA_PREEMPTED synchronously BEFORE returning so
-     * dxgkrnl never disconnects InterruptObject while an async DPC preemption is still pending.
-     * While OsVsyncInterruptEnabled is TRUE, always route preemption retirement through CPU 3
-     * DxgkNotifyDpc so Vc7DpcRoutine never runs on IRQ-heavy CPU 0! */
-    if ((!Ext->OsVsyncInterruptEnabled ||
-         (!Ext->Sources[0].Visible && !Ext->Sources[1].Visible) ||
-         (!Ext->Targets[0].PoweredOn && !Ext->Targets[1].PoweredOn)) &&
-        !Ext->Node0JobRunning &&
-        !Ext->Node0Notifying &&
-        Ext->Node0Head == Ext->Node0Tail &&
-        Ext->Started &&
-        !Ext->Removing &&
-        InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) == 0L &&
-        InterlockedCompareExchange(&Ext->DxgkDpcPending, 1L, 0L) == 0L) {
-        VC7_NOTIFY_SYNC_CTX syncCtx;
-        BOOLEAN retVal = FALSE;
-        NTSTATUS st;
-        UINT lastDone = Ext->Node0LastCompletedFence;
-        BOOLEAN needKick;
+    /* When Node 0 is completely idle and all display outputs are hidden/off (e.g., PnP
+     * Disable-PnpDevice / VidSchTerminateAdapter teardown), or when already executing on
+     * isolated 0-ISR CPU 3, retire DMA_PREEMPTED synchronously BEFORE returning so dxgkrnl
+     * never disconnects InterruptObject while an async DPC preemption is still pending.
+     * On a live desktop when called from CPU 0/1/2 (including when OsVsyncInterruptEnabled
+     * is temporarily idle during headless 24-proc compute/render), always route preemption
+     * retirement directly to CPU 3 DxgkNotifyDpc so Vc7DpcRoutine never runs on IRQ-heavy CPU 0! */
+    {
+        BOOLEAN onDedicatedDpcCpu = (KeQueryActiveProcessorCountEx(0) < 4UL ||
+                                     KeGetCurrentProcessorNumberEx(NULL) == 3UL);
+        BOOLEAN displayOff = ((!Ext->Sources[0].Visible && !Ext->Sources[1].Visible) ||
+                              (!Ext->Targets[0].PoweredOn && !Ext->Targets[1].PoweredOn));
 
-        Ext->PreemptPending = FALSE;
-        Ext->Node0Notifying = TRUE;
-        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+        if ((displayOff || (!Ext->OsVsyncInterruptEnabled && onDedicatedDpcCpu)) &&
+            !Ext->Node0JobRunning &&
+            !Ext->Node0Notifying &&
+            Ext->Node0Head == Ext->Node0Tail &&
+            Ext->Started &&
+            !Ext->Removing &&
+            InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) == 0L &&
+            InterlockedCompareExchange(&Ext->DxgkDpcPending, 1L, 0L) == 0L) {
+            VC7_NOTIFY_SYNC_CTX syncCtx;
+            BOOLEAN retVal = FALSE;
+            NTSTATUS st;
+            UINT lastDone = Ext->Node0LastCompletedFence;
+            BOOLEAN needKick;
 
-        RtlZeroMemory(&syncCtx, sizeof(syncCtx));
-        syncCtx.Ext                                      = Ext;
-        syncCtx.Notify.InterruptType                     = DXGK_INTERRUPT_DMA_PREEMPTED;
-        syncCtx.Notify.DmaPreempted.PreemptionFenceId    = Preempt->PreemptionFenceId;
-        syncCtx.Notify.DmaPreempted.LastCompletedFenceId = lastDone;
-        syncCtx.Notify.DmaPreempted.NodeOrdinal          = 0;
-        syncCtx.Notify.DmaPreempted.EngineOrdinal        = 0;
-        syncCtx.QueueDpc                                 = TRUE;
+            Ext->PreemptPending = FALSE;
+            Ext->Node0Notifying = TRUE;
+            KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
 
-        st = Ext->DxgkInterface.DxgkCbSynchronizeExecution(
-            Ext->DxgkDeviceHandle,
-            Vc7Node0NotifySyncCallback,
-            &syncCtx,
-            0,
-            &retVal
-        );
-        if (!NT_SUCCESS(st) || !retVal) {
-            (VOID)InterlockedExchange(&Ext->DxgkDpcPending, 0L);
-            if (InterlockedExchange(&Ext->DeferNode0Kick, 0L) != 0L && Ext->Node0Ready) {
-                (VOID)KeInsertQueueDpc(&Ext->Node0Dpc, NULL, NULL);
-            }
-        }
+            RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+            syncCtx.Ext                                      = Ext;
+            syncCtx.Notify.InterruptType                     = DXGK_INTERRUPT_DMA_PREEMPTED;
+            syncCtx.Notify.DmaPreempted.PreemptionFenceId    = Preempt->PreemptionFenceId;
+            syncCtx.Notify.DmaPreempted.LastCompletedFenceId = lastDone;
+            syncCtx.Notify.DmaPreempted.NodeOrdinal          = 0;
+            syncCtx.Notify.DmaPreempted.EngineOrdinal        = 0;
+            syncCtx.QueueDpc                                 = TRUE;
 
-        KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
-        Ext->Node0Notifying = FALSE;
-        needKick = (Ext->PreemptPending || (!Ext->Node0JobRunning && Ext->Node0Head != Ext->Node0Tail));
-        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-        if (needKick) {
-            if (NT_SUCCESS(st) && retVal &&
-                InterlockedCompareExchange(&Ext->DxgkDpcPending, 0L, 0L) != 0L) {
-                (VOID)InterlockedExchange(&Ext->DeferNode0Kick, 1L);
-                if (InterlockedCompareExchange(&Ext->DxgkDpcPending, 0L, 0L) == 0L &&
-                    InterlockedExchange(&Ext->DeferNode0Kick, 0L) != 0L) {
+            st = Ext->DxgkInterface.DxgkCbSynchronizeExecution(
+                Ext->DxgkDeviceHandle,
+                Vc7Node0NotifySyncCallback,
+                &syncCtx,
+                0,
+                &retVal
+            );
+            if (!NT_SUCCESS(st) || !retVal) {
+                (VOID)InterlockedExchange(&Ext->DxgkDpcPending, 0L);
+                if (InterlockedExchange(&Ext->DeferNode0Kick, 0L) != 0L && Ext->Node0Ready) {
                     (VOID)KeInsertQueueDpc(&Ext->Node0Dpc, NULL, NULL);
                 }
-            } else {
-                Vc7Node0RequestKick(Ext);
             }
+
+            KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
+            Ext->Node0Notifying = FALSE;
+            needKick = (Ext->PreemptPending || (!Ext->Node0JobRunning && Ext->Node0Head != Ext->Node0Tail));
+            KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+            if (needKick) {
+                if (NT_SUCCESS(st) && retVal &&
+                    InterlockedCompareExchange(&Ext->DxgkDpcPending, 0L, 0L) != 0L) {
+                    (VOID)InterlockedExchange(&Ext->DeferNode0Kick, 1L);
+                    if (InterlockedCompareExchange(&Ext->DxgkDpcPending, 0L, 0L) == 0L &&
+                        InterlockedExchange(&Ext->DeferNode0Kick, 0L) != 0L) {
+                        (VOID)KeInsertQueueDpc(&Ext->Node0Dpc, NULL, NULL);
+                    }
+                } else {
+                    Vc7Node0RequestKick(Ext);
+                }
+            }
+            if (NT_SUCCESS(st) && retVal) {
+                Vc7PrefetchDxgkDpcState(Ext);
+            }
+            return STATUS_SUCCESS;
         }
-        if (NT_SUCCESS(st) && retVal) {
-            Vc7PrefetchDxgkDpcState(Ext);
-        }
-        return STATUS_SUCCESS;
     }
 
-    /* Zero-abort drain-then-preempt when busy or inside DxgkCbNotifyDpc: let already-submitted
-     * ring jobs finish in FIFO order and retire DMA_PREEMPTED on CPU 3 DxgkNotifyDpc! */
+    /* Zero-abort drain-then-preempt when busy or on CPU 0/1/2: let already-submitted ring
+     * jobs finish in FIFO order (or arm DxgkNotifyDpc directly when idle) on 0-ISR CPU 3! */
     {
-        BOOLEAN needKickPreempt;
+        BOOLEAN queueCpu3Notify = FALSE;
+        BOOLEAN needKickPreempt = FALSE;
+
         Ext->PendingPreemptFenceId = Preempt->PreemptionFenceId;
         Ext->PreemptPending        = TRUE;
-        needKickPreempt            = (!Ext->Node0JobRunning && !Ext->Node0Notifying);
+        if (!Ext->Node0JobRunning && !Ext->Node0Notifying && Ext->Node0Head == Ext->Node0Tail) {
+            Ext->PendingNotifyPreempt = TRUE;
+            Ext->Node0Notifying       = TRUE;
+            (VOID)InterlockedOr(&Ext->PendingNotifyFlags, VC7_NOTIFY_PEND_NODE0);
+            queueCpu3Notify           = TRUE;
+        } else {
+            needKickPreempt = (!Ext->Node0JobRunning && !Ext->Node0Notifying);
+        }
         KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
 
-        if (needKickPreempt) {
+        if (queueCpu3Notify) {
+            if (Ext->Started && !Ext->Removing && Ext->Node0Ready &&
+                InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) == 0L) {
+                (VOID)KeInsertQueueDpc(&Ext->DxgkNotifyDpc, NULL, NULL);
+            }
+        } else if (needKickPreempt) {
             Vc7Node0RequestKick(Ext);
         }
     }
@@ -2885,14 +2936,30 @@ Vc7Node0ResetEngine(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* 1. Soft-reset ONLY V3D 7.1.6 via V3D_SMS (<= 50 us) — HVS6 & HDMI0/1 stay 100% untouched! */
-    KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
-    Ext->ActiveDetileBindValid = FALSE;
-    KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+    /* Quiesce any in-flight Node0Dpc across all cores before resetting V3D 7.1.6 or mutating Node0Ring */
+    (VOID)InterlockedExchange(&Ext->Node0InReset, 1L);
+    (VOID)KeRemoveQueueDpc(&Ext->Node0Dpc);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        KeFlushQueuedDpcs();
+    }
+    for (ULONG spin = 0UL; spin < 2000UL && ReadAcquire(&Ext->Node0DpcRescan) != 0L; spin++) {
+        KeStallExecutionProcessor(1);
+    }
 
-    (VOID)Vc7V3dSmsResetCore(Ext);
-    if (Ext->ActiveRootPdPhys != 0) {
-        (VOID)Vc7MmuSyncProcessToHw(Ext, Ext->ActiveRootPdPhys, TRUE);
+    /* 1. Soft-reset ONLY V3D 7.1.6 via V3D_SMS (<= 50 us) — HVS6 & HDMI0/1 stay 100% untouched! */
+    {
+        ULONGLONG prevActiveRootPd;
+        KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+        prevActiveRootPd           = Ext->ActiveRootPdPhys;
+        Ext->ActiveDetileBindValid = FALSE;
+        Ext->ActiveMmuGen          = 0L;
+        Vc7MmuInvalidateRootPdHwSlotLocked(Ext, 0ULL);
+        KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+
+        (VOID)Vc7V3dSmsResetCore(Ext);
+        if (prevActiveRootPd != 0ULL) {
+            (VOID)Vc7MmuSyncProcessToHw(Ext, prevActiveRootPd, FALSE);
+        }
     }
     Vc7Node0EnableHwIrqs(Ext);
 
@@ -2927,7 +2994,6 @@ Vc7Node0ResetEngine(
     Ext->Node0Tail               = 0;
     Ext->PreemptPending          = FALSE;
     (VOID)InterlockedExchange((volatile LONG *)&Ext->Node0LastPreemptFence, 0L);
-    (VOID)InterlockedExchange(&Ext->DxgkDpcPending, 0L);
     (VOID)InterlockedExchange(&Ext->DeferNode0Kick, 0);
     (VOID)InterlockedExchange(&Ext->Node0EngineHung, 0);
     (VOID)InterlockedExchange(&Ext->OverflowNextChunk, 0);
@@ -2938,6 +3004,14 @@ Vc7Node0ResetEngine(
     Ext->Node0LastSubmittedFence = abortedFence;
     Ext->Node0LastCompletedFence = abortedFence;
     KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+
+    (VOID)InterlockedExchange(&Ext->Node0InReset, 0L);
+    if (Ext->Started && !Ext->Removing &&
+        InterlockedCompareExchange(&Ext->PendingNotifyFlags, 0L, 0L) != 0L &&
+        InterlockedCompareExchange(&Ext->DxgkDpcPending, 0L, 0L) == 0L &&
+        InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) == 0L) {
+        (VOID)KeInsertQueueDpc(&Ext->DxgkNotifyDpc, NULL, NULL);
+    }
 
     (VOID)InterlockedIncrement(&Ext->Node0TdrResetCount);
 

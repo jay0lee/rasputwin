@@ -35,52 +35,57 @@ Vc7PremultiplyArgb(
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static VOID
 Vc7WriteRotatedCursorBuffer(
-    _Inout_ PVC7_SOURCE_STATE Src,
-    _In_ ULONG BackIdx
+    _Inout_updates_bytes_(VC7_CURSOR_BUF_BYTES) PVOID DstVirt,
+    _In_reads_(VC7_CURSOR_MAX_DIM * VC7_CURSOR_MAX_DIM) CONST ULONG *RawPixels,
+    _In_ ULONG Width,
+    _In_ ULONG Height,
+    _In_ D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation
 )
 {
-    ULONG w = Src->CursorWidth;
-    ULONG h = Src->CursorHeight;
-    PUCHAR dstBase = (PUCHAR)Src->CursorVirt[BackIdx];
-    CONST ULONG *raw = Src->CursorRawPixels;
+    PUCHAR dstBase = (PUCHAR)DstVirt;
 
-    if (dstBase == NULL || raw == NULL || w == 0 || h == 0 ||
-        w > VC7_CURSOR_MAX_DIM || h > VC7_CURSOR_MAX_DIM) {
+    if (dstBase == NULL) {
         return;
     }
 
     RtlZeroMemory(dstBase, VC7_CURSOR_BUF_BYTES);
 
-    switch (Src->Rotation) {
+    if (RawPixels == NULL || Width == 0 || Height == 0 ||
+        Width > VC7_CURSOR_MAX_DIM || Height > VC7_CURSOR_MAX_DIM) {
+        return;
+    }
+
+    switch (Rotation) {
     case D3DKMDT_VPPR_ROTATE90:
-        for (ULONG y = 0; y < h; y++) {
-            CONST ULONG *srcRow = raw + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
-            for (ULONG x = 0; x < w; x++) {
+        for (ULONG y = 0; y < Height; y++) {
+            CONST ULONG *srcRow = RawPixels + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
+            for (ULONG x = 0; x < Width; x++) {
                 ULONG dx = y;
-                ULONG dy = w - 1UL - x;
+                ULONG dy = Width - 1UL - x;
                 volatile ULONG *d = (volatile ULONG *)(dstBase + ((SIZE_T)dy * VC7_CURSOR_PITCH) + ((SIZE_T)dx * 4ULL));
                 *d = srcRow[x];
             }
         }
         break;
     case D3DKMDT_VPPR_ROTATE180:
-        for (ULONG y = 0; y < h; y++) {
-            CONST ULONG *srcRow = raw + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
-            ULONG dy = h - 1UL - y;
-            for (ULONG x = 0; x < w; x++) {
-                ULONG dx = w - 1UL - x;
+        for (ULONG y = 0; y < Height; y++) {
+            CONST ULONG *srcRow = RawPixels + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
+            ULONG dy = Height - 1UL - y;
+            for (ULONG x = 0; x < Width; x++) {
+                ULONG dx = Width - 1UL - x;
                 volatile ULONG *d = (volatile ULONG *)(dstBase + ((SIZE_T)dy * VC7_CURSOR_PITCH) + ((SIZE_T)dx * 4ULL));
                 *d = srcRow[x];
             }
         }
         break;
     case D3DKMDT_VPPR_ROTATE270:
-        for (ULONG y = 0; y < h; y++) {
-            CONST ULONG *srcRow = raw + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
-            for (ULONG x = 0; x < w; x++) {
-                ULONG dx = h - 1UL - y;
+        for (ULONG y = 0; y < Height; y++) {
+            CONST ULONG *srcRow = RawPixels + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
+            for (ULONG x = 0; x < Width; x++) {
+                ULONG dx = Height - 1UL - y;
                 ULONG dy = x;
                 volatile ULONG *d = (volatile ULONG *)(dstBase + ((SIZE_T)dy * VC7_CURSOR_PITCH) + ((SIZE_T)dx * 4ULL));
                 *d = srcRow[x];
@@ -88,16 +93,15 @@ Vc7WriteRotatedCursorBuffer(
         }
         break;
     default:
-        for (ULONG y = 0; y < h; y++) {
-            CONST ULONG *srcRow = raw + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
+        for (ULONG y = 0; y < Height; y++) {
+            CONST ULONG *srcRow = RawPixels + ((SIZE_T)y * VC7_CURSOR_MAX_DIM);
             PUCHAR dstRow = dstBase + ((SIZE_T)y * VC7_CURSOR_PITCH);
-            RtlCopyMemory(dstRow, srcRow, (SIZE_T)w * sizeof(ULONG));
+            RtlCopyMemory(dstRow, srcRow, (SIZE_T)Width * sizeof(ULONG));
         }
         break;
     }
 
     __dsb(_ARM64_BARRIER_SY);
-    Src->CursorFrontIdx = BackIdx;
 }
 
 _Use_decl_annotations_
@@ -113,12 +117,32 @@ Vc7CursorReapplyRotation(
         return;
     }
     src = &Ext->Sources[SourceId];
-    if (!src->CursorHasShape || src->CursorVirt[0] == NULL || src->CursorVirt[1] == NULL ||
-        src->CursorRawPixels == NULL) {
-        return;
-    }
 
-    Vc7WriteRotatedCursorBuffer(src, src->CursorFrontIdx ^ 1UL);
+    /* Lock order: ModeLock (optional caller) -> CursorShapeMutex (PASSIVE_LEVEL) -> HvsLock */
+    Vc7AcquireCursorShapeLock(Ext);
+    if (src->CursorHasShape && src->CursorVirt[0] != NULL && src->CursorVirt[1] != NULL &&
+        src->CursorRawPixels != NULL) {
+        KIRQL oldIrql;
+        ULONG w;
+        ULONG h;
+        ULONG backIdx;
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot;
+
+        KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+        w       = src->CursorWidth;
+        h       = src->CursorHeight;
+        rot     = src->Rotation;
+        backIdx = (src->CursorFrontIdx ^ 1UL) & 1UL;
+        KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+
+        if (w > 0UL && h > 0UL && w <= VC7_CURSOR_MAX_DIM && h <= VC7_CURSOR_MAX_DIM) {
+            Vc7WriteRotatedCursorBuffer(src->CursorVirt[backIdx], src->CursorRawPixels, w, h, rot);
+            KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+            src->CursorFrontIdx = backIdx;
+            KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+        }
+    }
+    Vc7ReleaseCursorShapeLock(Ext);
 }
 
 static VOID
@@ -181,10 +205,14 @@ Vc7SetPointerShape(
 
     if (pSetPointerShape->Flags.Color) {
         KIRQL oldIrql;
+        ULONG backIdx;
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot;
         if (pitch < (w * 4UL)) {
             return STATUS_INVALID_PARAMETER;
         }
-        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        /* Read pageable win32k pPixels and populate 256 KB WC cursor backbuffer at PASSIVE_LEVEL
+         * under CursorShapeMutex; acquire HvsLock (< 0.5 us) strictly for scalar swap. */
+        Vc7AcquireCursorShapeLock(ext);
         RtlZeroMemory(src->CursorRawPixels, VC7_CURSOR_BUF_BYTES);
         for (ULONG y = 0; y < h; y++) {
             CONST ULONG *srcRow = (CONST ULONG *)(pix + ((SIZE_T)y * pitch));
@@ -193,15 +221,26 @@ Vc7SetPointerShape(
                 dstRow[x] = Vc7PremultiplyArgb(srcRow[x]);
             }
         }
+        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        rot     = src->Rotation;
+        backIdx = (src->CursorFrontIdx ^ 1UL) & 1UL;
+        KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+
+        Vc7WriteRotatedCursorBuffer(src->CursorVirt[backIdx], src->CursorRawPixels, w, h, rot);
+
+        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
         src->CursorWidth    = w;
         src->CursorHeight   = h;
         src->CursorHotX     = pSetPointerShape->XHot;
         src->CursorHotY     = pSetPointerShape->YHot;
         src->CursorHasShape = TRUE;
-        Vc7WriteRotatedCursorBuffer(src, src->CursorFrontIdx ^ 1UL);
+        src->CursorFrontIdx = backIdx;
         KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+        Vc7ReleaseCursorShapeLock(ext);
     } else if (pSetPointerShape->Flags.Monochrome) {
         KIRQL oldIrql;
+        ULONG backIdx;
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot;
         ULONG monoStride = (w + 7UL) / 8UL;
         if (pitch < monoStride) {
             return STATUS_INVALID_PARAMETER;
@@ -217,7 +256,7 @@ Vc7SetPointerShape(
                 }
             }
         }
-        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        Vc7AcquireCursorShapeLock(ext);
         RtlZeroMemory(src->CursorRawPixels, VC7_CURSOR_BUF_BYTES);
         for (ULONG y = 0; y < h; y++) {
             CONST UCHAR *andRow = pix + ((SIZE_T)y * pitch);
@@ -236,13 +275,22 @@ Vc7SetPointerShape(
                 }
             }
         }
+        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        rot     = src->Rotation;
+        backIdx = (src->CursorFrontIdx ^ 1UL) & 1UL;
+        KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+
+        Vc7WriteRotatedCursorBuffer(src->CursorVirt[backIdx], src->CursorRawPixels, w, h, rot);
+
+        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
         src->CursorWidth    = w;
         src->CursorHeight   = h;
         src->CursorHotX     = pSetPointerShape->XHot;
         src->CursorHotY     = pSetPointerShape->YHot;
         src->CursorHasShape = TRUE;
-        Vc7WriteRotatedCursorBuffer(src, src->CursorFrontIdx ^ 1UL);
+        src->CursorFrontIdx = backIdx;
         KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+        Vc7ReleaseCursorShapeLock(ext);
     } else {
         /* MaskedColor or unsupported cursor format: win32k will convert cleanly to Color */
         return STATUS_NOT_SUPPORTED;

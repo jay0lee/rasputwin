@@ -232,9 +232,18 @@ Vc7TfuRunCopyWait(
         KeStallExecutionProcessor(10);
     }
 
-    /* Reset TFU cleanly on error/timeout */
+    /* Reset TFU and clear sticky Hub MMU W1C fault bits cleanly on error/timeout */
     Vc7MmioWrite32(Ext, Vc7MmioV3dHub, V3D_V7_TFU_CS, V3D_TFU_CS_TFURST);
     KeStallExecutionProcessor(50);
+    {
+        ULONG mmuClear = (Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_MMU_CTL) &
+                          ~(V3D_MMU_CTL_TLB_CLEAR | V3D_MMU_CTL_TLB_STATS_CLEAR)) |
+                         V3D_MMU_CTL_PT_INVALID_CLR |
+                         V3D_MMU_CTL_WR_VIO_CLR |
+                         V3D_MMU_CTL_CAP_EXCEEDED_CLR;
+        Vc7MmioWrite32(Ext, Vc7MmioV3dHub, V3D_MMU_CTL, mmuClear);
+    }
+    Vc7MmioWrite32(Ext, Vc7MmioV3dHub, V3D_HUB_INT_CLR, 0xFFFFFFFFUL);
     return FALSE;
 }
 
@@ -471,6 +480,7 @@ Vc7TfuInitialize(
     Vc7GpuClkInitialize(Ext);
 
     if (!Vc7V3dSmsEnsureAwake(Ext)) {
+        Vc7GpuClkShutdown(Ext);
         (VOID)Vc7MboxSetClockState(RPI_CLK_ID_V3D, FALSE);
         return STATUS_SUCCESS;
     }
@@ -481,6 +491,7 @@ Vc7TfuInitialize(
     Ext->MmuPtAllocVirt = Vc7AllocContiguous40Bit(Ext->MmuPtAllocBytes, MmWriteCombined, &rawPtPhys);
     if (Ext->MmuPtAllocVirt == NULL) {
         Ext->MmuPtAllocBytes = 0;
+        Vc7GpuClkShutdown(Ext);
         Vc7V3dSmsSleep(Ext, TRUE);
         return STATUS_SUCCESS;
     }
@@ -680,6 +691,7 @@ Vc7TfuShutdown(
         return;
     }
 
+    Vc7GpuClkShutdown(Ext);
     Vc7V3dSmsSleep(Ext, FALSE);
 
     Ext->TfuReady          = FALSE;

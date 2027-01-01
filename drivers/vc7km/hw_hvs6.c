@@ -1682,11 +1682,47 @@ Vc7Hvs6UpdateChannelPlanes(
                 }
             }
         } else {
-            /* Safety fallback: blank rather than ever triggering SCALER6_BAD_LBM / BAD_UPM */
+            /* Safety fallback: emit 1-plane BlankPlanePhys rather than bare SCALER6_CTL0_END
+             * (STATUS_EMPTY) so HVS6 FIFO stays lock-stepped with PixelValve without BAD_LBM/UPM. */
             activeContentPlanes = 0UL;
             usedHandles = 0UL;
             usedUpm     = 0UL;
             usedLbm     = 0UL;
+            if (targetW > 0UL && targetH > 0UL && Ext->BlankPlanePhys.QuadPart != 0LL) {
+                VC7_HVS_PLANE_DESC bp;
+                ULONG bw = (targetW <= 1920UL) ? targetW : 1920UL;
+                ULONG bh = (targetH <= 1080UL) ? targetH : 1080UL;
+                RtlZeroMemory(&bp, sizeof(bp));
+                bp.Enabled        = TRUE;
+                bp.LayerIndex     = 0UL;
+                bp.PhysAddrY      = (ULONGLONG)Ext->BlankPlanePhys.QuadPart;
+                bp.PitchY         = bw * 4UL;
+                bp.SurfWidth      = bw;
+                bp.SurfHeight     = bh;
+                bp.DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+                bp.TilingMode     = VC7_TILING_RASTER;
+                bp.SrcRect.right  = (LONG)bw;
+                bp.SrcRect.bottom = (LONG)bh;
+                bp.DstRect.right  = (LONG)targetW;
+                bp.DstRect.bottom = (LONG)targetH;
+                bp.AlphaBlend     = FALSE;
+                if (Vc7HvsAssignChannelResources(Ext, TargetId, chosenBank, &bp, 1UL,
+                                                 targetW, targetH, &usedHandles, &usedUpm, &usedLbm)) {
+                    ULONGLONG pMask = 0ULL;
+                    ULONG rem = VC7_DLIST_MAX_PLANE_WORDS - 1UL;
+                    ULONG n = Vc7HvsBuildMpoPlaneWords(Ext, &bp, targetW, targetH,
+                                                       &dlistWords[0], rem, &pMask);
+                    if (n > 0UL && n < VC7_DLIST_MAX_PLANE_WORDS) {
+                        tgt->SlotUpmBank[chosenSlot] = (UCHAR)chosenBank;
+                        slotCtxMask = pMask;
+                        wordCount   = n;
+                    } else {
+                        usedHandles = 0UL;
+                        usedUpm     = 0UL;
+                        usedLbm     = 0UL;
+                    }
+                }
+            }
         }
     }
 
