@@ -181,7 +181,7 @@ FvbGetLbaAddress (
 
   StartLba = 0;
   Offset   = 0;
-  BlockMap = &(mFvInstance->VolumeHeader->BlockMap[0]);
+  BlockMap = &(mFvInstance->VolumeHeader.BlockMap[0]);
 
   while (TRUE) {
     NumBlocks   = BlockMap->NumBlocks;
@@ -220,7 +220,7 @@ FvbProtocolGetAttributes (
   OUT EFI_FVB_ATTRIBUTES_2                      *Attributes
   )
 {
-  *Attributes = mFvInstance->VolumeHeader->Attributes;
+  *Attributes = mFvInstance->VolumeHeader.Attributes;
   return EFI_SUCCESS;
 }
 
@@ -236,7 +236,7 @@ FvbProtocolSetAttributes (
   EFI_FVB_ATTRIBUTES_2  OldAttributes;
   UINT32                NewStatus;
 
-  AttribPtr     = (EFI_FVB_ATTRIBUTES_2 *)&(mFvInstance->VolumeHeader->Attributes);
+  AttribPtr     = (EFI_FVB_ATTRIBUTES_2 *)&(mFvInstance->VolumeHeader.Attributes);
   OldAttributes = *AttribPtr;
   NewStatus     = *Attributes & EFI_FVB2_STATUS;
 
@@ -301,7 +301,7 @@ FvbProtocolRead (
     return Status;
   }
 
-  Attributes = mFvInstance->VolumeHeader->Attributes;
+  Attributes = mFvInstance->VolumeHeader.Attributes;
   if ((Attributes & EFI_FVB2_READ_STATUS) == 0) {
     return EFI_ACCESS_DENIED;
   }
@@ -348,7 +348,7 @@ FvbProtocolWrite (
     return RetStatus;
   }
 
-  Attributes = mFvInstance->VolumeHeader->Attributes;
+  Attributes = mFvInstance->VolumeHeader.Attributes;
   if ((Attributes & EFI_FVB2_WRITE_STATUS) == 0) {
     return EFI_ACCESS_DENIED;
   }
@@ -426,14 +426,16 @@ FvbProtocolEraseBlocks (
       break;
     }
     NumOfLba = VA_ARG (Args, UINTN);
-    if ((NumOfLba == 0) || ((StartingLba + NumOfLba) > mFvInstance->NumOfBlocks)) {
+    if ((StartingLba >= mFvInstance->NumOfBlocks) ||
+        (NumOfLba == 0) ||
+        (NumOfLba > (mFvInstance->NumOfBlocks - StartingLba))) {
       VA_END (Args);
       return EFI_INVALID_PARAMETER;
     }
   }
   VA_END (Args);
 
-  if ((mFvInstance->VolumeHeader->Attributes & EFI_FVB2_WRITE_STATUS) == 0) {
+  if ((mFvInstance->VolumeHeader.Attributes & EFI_FVB2_WRITE_STATUS) == 0) {
     return EFI_ACCESS_DENIED;
   }
 
@@ -493,7 +495,8 @@ FvbVirtualAddressChangeEvent (
   IN VOID       *Context
   )
 {
-  // FvBase and VolumeHeader share a union; convert once.
+  // VolumeHeader is embedded inside mFvInstance so EraseBlocks(0, ...) wiping
+  // the shadow buffer at FvBase to 0xFF never corrupts BlockMap[0] or Attributes.
   EfiConvertPointer (0x0, (VOID **)&mFvInstance->FvBase);
   EfiConvertPointer (0x0, (VOID **)&mFvInstance);
 }
@@ -623,20 +626,27 @@ FvbInitialize (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  EFI_STATUS               Status;
-  ARM_SMC_ARGS             SmcArgs;
-  EFI_FW_VOL_BLOCK_DEVICE  *FvbDevice;
-  FV_MEMMAP_DEVICE_PATH    *MemMapDp;
-  EFI_HANDLE               FwbHandle;
-  EFI_EVENT                VirtualAddressChangeEvent;
-  RETURN_STATUS            PcdStatus;
-  UINTN                    Length;
-  UINTN                    Lba;
+  EFI_STATUS                  Status;
+  ARM_SMC_ARGS                SmcArgs;
+  EFI_FIRMWARE_VOLUME_HEADER  *GoodFvHdr;
+  CONST EFI_FIRMWARE_VOLUME_HEADER  *ShadowFvHdr;
+  EFI_FW_VOL_BLOCK_DEVICE     *FvbDevice;
+  FV_MEMMAP_DEVICE_PATH       *MemMapDp;
+  EFI_HANDLE                  FwbHandle;
+  EFI_EVENT                   VirtualAddressChangeEvent;
+  RETURN_STATUS               PcdStatus;
+  UINTN                       Length;
+  UINTN                       Lba;
 
   Length = FixedPcdGet32 (PcdFlashNvStorageVariableSize) +
            FixedPcdGet32 (PcdNvStorageEventLogSize) +
            FixedPcdGet32 (PcdFlashNvStorageFtwWorkingSize) +
            FixedPcdGet32 (PcdFlashNvStorageFtwSpareSize);
+
+  Status = GetFvbInfo (Length, &GoodFvHdr);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
 
   mFvInstance = AllocateRuntimeZeroPool (sizeof (EFI_FW_VOL_INSTANCE));
   if (mFvInstance == NULL) {
@@ -646,6 +656,7 @@ FvbInitialize (
   mFvInstance->FvBase      = (UINTN)PcdGet32 (PcdNvStorageVariableBase);
   mFvInstance->FvLength    = Length;
   mFvInstance->NumOfBlocks = SPI_FVB_NUM_BLOCKS;
+  CopyMem (&mFvInstance->VolumeHeader, GoodFvHdr, GoodFvHdr->HeaderLength);
 
   ZeroMem (&SmcArgs, sizeof (SmcArgs));
   SmcArgs.Arg0 = RPI5_SMC32_NVRAM_GET_INFO;
@@ -671,14 +682,17 @@ FvbInitialize (
       ));
   }
 
+  ShadowFvHdr = (CONST EFI_FIRMWARE_VOLUME_HEADER *)mFvInstance->FvBase;
   if (mFvInstance->SpiReady) {
-    if (!IsVarStoreValid (mFvInstance->VolumeHeader, Length)) {
+    if (!IsVarStoreValid (ShadowFvHdr, Length)) {
       DEBUG ((DEBUG_WARN, "SpiFlashFvb: Formatting clean SPI NVRAM Variable Store...\n"));
       Status = FormatFreshVarStore (mFvInstance->FvBase, Length, TRUE);
       if (EFI_ERROR (Status)) {
         DEBUG ((DEBUG_ERROR, "SpiFlashFvb: Initial SPI NVRAM format failed (%r)\n", Status));
         mFvInstance->SpiReady = FALSE;
       }
+    } else {
+      mFvInstance->VolumeHeader.Attributes = ShadowFvHdr->Attributes;
     }
   } else {
     // Minimal read-only RAM store only so DXE reaches PlatformBm error screen and halts boot
