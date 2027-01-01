@@ -59,7 +59,7 @@ typedef struct _VC7_ESCAPE_PACKET {
     ULONG   Param0;     /* Width / RotationDeg / DpmsOff */
     ULONG   Param1;     /* Height / ModeFlag */
     ULONG   Param2;     /* Hz */
-    ULONG   Reserved;
+    ULONG   Reserved;   /* Out: packed ISR telemetry (see VC7_ESC_ISR_* macros below) */
 
     /* Output telemetry fields populated on Vc7EscapeQueryTelemetry */
     ULONG   HvsVersion;
@@ -84,6 +84,18 @@ typedef struct _VC7_ESCAPE_PACKET {
     ULONG   TfuDiagSampleExp;
     VC7_TARGET_TELEMETRY Targets[2];
 } VC7_ESCAPE_PACKET, *PVC7_ESCAPE_PACKET;
+
+/* Packed ISR latency & affinity diagnostics returned in VC7_ESCAPE_PACKET::Reserved (0-byte ABI delta):
+ *   bits [15:0]  = AvgIsrTimeTenthsUs (average ISR wall duration in 0.1 us units; 0 if IsrCount == 0)
+ *   bits [23:16] = IsrCpuMask         (bitmask of logical CPUs 0..7 observed in Vc7InterruptRoutine)
+ *   bits [31:24] = IsrOver15UsClamped (clamped 0..255 count of ISR samples > 15 us since reset) */
+#define VC7_ESC_PACK_ISR_DIAG(_avgTenths, _cpuMask, _over15) \
+    ((((ULONG)(_avgTenths)) & 0xFFFFUL) | \
+     ((((ULONG)(_cpuMask)) & 0xFFUL) << 16) | \
+     ((((ULONG)(_over15)) & 0xFFUL) << 24))
+#define VC7_ESC_ISR_AVG_TENTHS(_pktBase) ((ULONG)((_pktBase).Reserved & 0xFFFFUL))
+#define VC7_ESC_ISR_CPU_MASK(_pktBase)   ((ULONG)(((_pktBase).Reserved >> 16) & 0xFFUL))
+#define VC7_ESC_ISR_OVER15(_pktBase)     ((ULONG)(((_pktBase).Reserved >> 24) & 0xFFUL))
 
 /* Extended WDDM 2.7 / Node 0 telemetry packet (Op == Vc7EscapeQueryWddm2Telemetry) */
 typedef struct _VC7_WDDM2_ESCAPE_PACKET {

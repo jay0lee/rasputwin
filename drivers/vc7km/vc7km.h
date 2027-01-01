@@ -852,10 +852,13 @@ struct _VC7_DEVICE_EXTENSION {
 
     /* CPU 1 lockless ISR / Node 0 telemetry counters */
     volatile LONGLONG         IsrCount;
+    volatile LONGLONG         TotalIsrTicks;
     volatile LONGLONG         VsyncCount[VC7_MAX_DISPLAY_TARGETS];
     volatile LONGLONG         HpdCount;
     volatile LONGLONG         TfuBlitCount;
     volatile LONG             MaxIsrTimeUs;
+    volatile LONG             IsrOver15UsCount;
+    volatile LONG             IsrCpuMask;
     volatile LONGLONG         Node0TfuJobs;
     volatile LONGLONG         Node0CsdJobs;
     volatile LONGLONG         Node0ClJobs;

@@ -1803,6 +1803,18 @@ Vc7InterruptRoutine(
         BOOLEAN polledHevc = FALSE;
         BOOLEAN polledAon  = FALSE;
 
+        /* Predict the firing PixelValve on dual-HDMI across refresh beat-slips so Step 2
+         * avoids a wasted ~9 us 27 MHz APB PV_INTSTAT miss when WDDM passes MessageNumber==0. */
+        if (ext->PvVsyncEnabled[0] && ext->PvVsyncEnabled[1] &&
+            ext->PvPeriodEstQpc[0] > 0ULL && ext->PvPeriodEstQpc[1] > 0ULL &&
+            ext->PvLastVsyncQpc[0] > 0ULL && ext->PvLastVsyncQpc[1] > 0ULL) {
+            ULONGLONG due0  = ext->PvLastVsyncQpc[0] + ext->PvPeriodEstQpc[0];
+            ULONGLONG due1  = ext->PvLastVsyncQpc[1] + ext->PvPeriodEstQpc[1];
+            ULONGLONG dist0 = (nowQpc >= due0) ? (nowQpc - due0) : (due0 - nowQpc);
+            ULONGLONG dist1 = (nowQpc >= due1) ? (nowQpc - due1) : (due1 - nowQpc);
+            firstT = (dist1 < dist0) ? 1UL : 0UL;
+        }
+
         /* 0. Direct O(1) dispatch by WDDM interrupt resource index (Vc7Irq* 0..7) when provided */
         if (ext->FullWddmMode) {
             if (MessageNumber == (ULONG)Vc7IrqV3dCore0 && ext->Node0Ready) {
@@ -1898,9 +1910,21 @@ Vc7InterruptRoutine(
     cntEnd = Vc7ReadCntpct();
 
     if (handled) {
+        ULONG curCpu = KeGetCurrentProcessorNumberEx(NULL);
+        if (curCpu < 8UL) {
+            LONG cpuBit = (LONG)(1UL << curCpu);
+            if ((ReadNoFence(&ext->IsrCpuMask) & cpuBit) == 0L) {
+                (VOID)InterlockedOr(&ext->IsrCpuMask, cpuBit);
+            }
+        }
         (VOID)InterlockedIncrement64(&ext->IsrCount);
         if (ext->QpcFrequency > 0ULL && cntEnd >= cntStart) {
-            LONG us = (LONG)(((cntEnd - cntStart) * 1000000ULL) / ext->QpcFrequency);
+            ULONGLONG deltaTicks = cntEnd - cntStart;
+            LONG us = (LONG)((deltaTicks * 1000000ULL) / ext->QpcFrequency);
+            (VOID)InterlockedExchangeAdd64(&ext->TotalIsrTicks, (LONGLONG)deltaTicks);
+            if (us > 15L) {
+                (VOID)InterlockedIncrement(&ext->IsrOver15UsCount);
+            }
             Vc7AtomicMaxLong(&ext->MaxIsrTimeUs, us);
         }
     }
@@ -2343,6 +2367,29 @@ Vc7FillEscapeTelemetry(
     Pkt->TfuBlitCount      = (ULONGLONG)InterlockedCompareExchange64(&Ext->TfuBlitCount, 0, 0);
     Pkt->MaxIsrTimeUs      = (ULONG)InterlockedCompareExchange(&Ext->MaxIsrTimeUs, 0, 0);
     Pkt->MaxDpcTimeUs      = (ULONG)InterlockedCompareExchange(&Ext->MaxDpcTimeUs, 0, 0);
+    {
+        ULONGLONG isrCnt    = Pkt->IsrCount;
+        ULONGLONG totTicks  = (ULONGLONG)InterlockedCompareExchange64(&Ext->TotalIsrTicks, 0, 0);
+        ULONG     over15    = (ULONG)InterlockedCompareExchange(&Ext->IsrOver15UsCount, 0, 0);
+        ULONG     cpuMask   = (ULONG)InterlockedCompareExchange(&Ext->IsrCpuMask, 0, 0) & 0xFFUL;
+        ULONG     avgTenths = 0UL;
+        if (isrCnt > 0ULL && Ext->QpcFrequency > 0ULL) {
+            ULONGLONG avgTicksX16 = (totTicks < (1ULL << 59))
+                                        ? (((totTicks << 4) + (isrCnt >> 1)) / isrCnt)
+                                        : ((totTicks / isrCnt) << 4);
+            ULONGLONG denomX16    = Ext->QpcFrequency << 4;
+            ULONGLONG tenths      = (denomX16 > 0ULL)
+                                        ? ((avgTicksX16 * 10000000ULL + (denomX16 >> 1)) / denomX16)
+                                        : 0ULL;
+            avgTenths = (tenths > 0xFFFFULL) ? 0xFFFFUL : (ULONG)tenths;
+        }
+        if (over15 > 0xFFUL) {
+            over15 = 0xFFUL;
+        }
+        Pkt->Reserved = (((avgTenths) & 0xFFFFUL) |
+                         ((cpuMask & 0xFFUL) << 16) |
+                         ((over15 & 0xFFUL) << 24));
+    }
     Pkt->SourceRotation[0] = (ULONG)Ext->Sources[0].Rotation;
     Pkt->SourceRotation[1] = (ULONG)Ext->Sources[1].Rotation;
     Pkt->TfuDiagStage      = Ext->TfuDiagStage;
@@ -2701,12 +2748,15 @@ Vc7Escape(
 
     case Vc7EscapeResetCounters:
         (VOID)InterlockedExchange64(&ext->IsrCount, 0);
+        (VOID)InterlockedExchange64(&ext->TotalIsrTicks, 0);
         (VOID)InterlockedExchange64(&ext->DpcCount, 0);
         (VOID)InterlockedExchange64(&ext->VsyncCount[0], 0);
         (VOID)InterlockedExchange64(&ext->VsyncCount[1], 0);
         (VOID)InterlockedExchange64(&ext->HpdCount, 0);
         (VOID)InterlockedExchange64(&ext->TfuBlitCount, 0);
         (VOID)InterlockedExchange(&ext->MaxIsrTimeUs, 0);
+        (VOID)InterlockedExchange(&ext->IsrOver15UsCount, 0);
+        (VOID)InterlockedExchange(&ext->IsrCpuMask, 0);
         (VOID)InterlockedExchange(&ext->MaxDpcTimeUs, 0);
         (VOID)InterlockedExchange(&ext->PrimaryFlips, 0);
         (VOID)InterlockedExchange(&ext->MpoFlips, 0);
