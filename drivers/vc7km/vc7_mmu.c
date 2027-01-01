@@ -100,8 +100,10 @@ Vc7MmuFullInitialize(
     Ext->PtNextWriteGen     = 1UL;
     Ext->HwPtSlots          = NULL;
     Ext->HwPtSlotsAllocated = 0UL;
-    Ext->HwPtSlotCount      = 0UL;
-    Ext->HwPtUseCounter     = 0ULL;
+    Ext->HwPtSlotCount           = 0UL;
+    Ext->HwPtUseCounter          = 0ULL;
+    Ext->HwPtDetileOverlayActive = FALSE;
+    RtlZeroMemory(Ext->HwPtDetilePdeMask, sizeof(Ext->HwPtDetilePdeMask));
     RtlZeroMemory(Ext->HwPdePhys, sizeof(Ext->HwPdePhys));
     RtlZeroMemory(Ext->HwPdeGen, sizeof(Ext->HwPdeGen));
     InitializeListHead(&Ext->ProcessList);
@@ -111,6 +113,42 @@ Vc7MmuFullInitialize(
 #define VC7_HW_PT_BYTES         (1048576UL * sizeof(ULONG))
 #define VC7_HW_PT_ALIGN         65536ULL
 #define VC7_KMD_PDE_START_IDX   ((ULONG)(VC7_KMD_GPU_VA_START >> 22)) /* 504 */
+
+static VOID
+Vc7MmuPopulateHwPtSlab(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ PVOID AllocVirt,
+    _In_ SIZE_T AllocBytes,
+    _In_ PHYSICAL_ADDRESS RawPhys,
+    _In_ ULONG SlotCountInSlab,
+    _In_ SIZE_T KmdTailOffsetBytes,
+    _In_ SIZE_T KmdTailBytes
+)
+{
+    ULONGLONG alignedPhys = ((ULONGLONG)RawPhys.QuadPart + (VC7_HW_PT_ALIGN - 1ULL)) & ~(VC7_HW_PT_ALIGN - 1ULL);
+    SIZE_T delta          = (SIZE_T)(alignedPhys - (ULONGLONG)RawPhys.QuadPart);
+
+    for (ULONG i = 0UL; i < SlotCountInSlab && Ext->HwPtSlotCount < Ext->HwPtSlotsAllocated; i++) {
+        SIZE_T slotOff       = delta + ((SIZE_T)i * (SIZE_T)VC7_HW_PT_BYTES);
+        ULONGLONG slotPhys   = alignedPhys + ((ULONGLONG)i * (ULONGLONG)VC7_HW_PT_BYTES);
+        PVC7_HW_PT_SLOT slot = &Ext->HwPtSlots[Ext->HwPtSlotCount];
+
+        RtlZeroMemory(slot, sizeof(*slot));
+        /* Single-free invariant: only slot 0 of a packed slab owns AllocVirt/AllocBytes */
+        slot->AllocVirt       = (i == 0UL) ? AllocVirt : NULL;
+        slot->AllocBytes      = (i == 0UL) ? AllocBytes : 0;
+        slot->PtPhys.QuadPart = (LONGLONG)slotPhys;
+        slot->PtVirt          = (PULONG)((PUCHAR)AllocVirt + slotOff);
+
+        /* Replicate permanent KMD internal PDEs [504..511] (0x7E000000..0x7FFFFFFF) */
+        RtlCopyMemory(
+            (PUCHAR)slot->PtVirt + KmdTailOffsetBytes,
+            (const UCHAR *)Ext->MmuPtVirt + KmdTailOffsetBytes,
+            KmdTailBytes
+        );
+        Ext->HwPtSlotCount++;
+    }
+}
 
 _Use_decl_annotations_
 VOID
@@ -148,34 +186,61 @@ Vc7MmuInitHwPtPool(
         }
         Ext->HwPtSlotsAllocated = targetSlots;
 
-        for (ULONG s = 0; s < targetSlots; s++) {
+        /* Prefer 1 packed contiguous WC slab ((targetSlots * 4 MB) + 64 KB) or 2 half-slabs
+         * before falling back to single-slot allocations so vc7km StartDevice never scatters
+         * 16 odd-sized 4.0625-MB pins across [4 GB .. 8 GB] needed by <38-bit HEVC DPBs. */
+        if (targetSlots > 1UL) {
+            PHYSICAL_ADDRESS rawPhys = { 0 };
+            SIZE_T fullBytes = ((SIZE_T)targetSlots * (SIZE_T)VC7_HW_PT_BYTES) + (SIZE_T)VC7_HW_PT_ALIGN;
+            PVOID fullVirt   = Vc7AllocContiguous40Bit(fullBytes, MmWriteCombined, &rawPhys);
+            if (fullVirt != NULL) {
+                Vc7MmuPopulateHwPtSlab(
+                    Ext,
+                    fullVirt,
+                    fullBytes,
+                    rawPhys,
+                    targetSlots,
+                    kmdTailOffsetBytes,
+                    kmdTailBytes
+                );
+            } else if (targetSlots >= 2UL) {
+                ULONG halfSlots  = targetSlots / 2UL;
+                SIZE_T halfBytes = ((SIZE_T)halfSlots * (SIZE_T)VC7_HW_PT_BYTES) + (SIZE_T)VC7_HW_PT_ALIGN;
+                while ((Ext->HwPtSlotCount + halfSlots) <= targetSlots) {
+                    PHYSICAL_ADDRESS halfPhys = { 0 };
+                    PVOID halfVirt = Vc7AllocContiguous40Bit(halfBytes, MmWriteCombined, &halfPhys);
+                    if (halfVirt == NULL) {
+                        break;
+                    }
+                    Vc7MmuPopulateHwPtSlab(
+                        Ext,
+                        halfVirt,
+                        halfBytes,
+                        halfPhys,
+                        halfSlots,
+                        kmdTailOffsetBytes,
+                        kmdTailBytes
+                    );
+                }
+            }
+        }
+
+        while (Ext->HwPtSlotCount < targetSlots) {
             PHYSICAL_ADDRESS rawPhys = { 0 };
             SIZE_T allocBytes = (SIZE_T)VC7_HW_PT_BYTES + (SIZE_T)VC7_HW_PT_ALIGN;
-            PVOID allocVirt = Vc7AllocContiguous40Bit(allocBytes, MmWriteCombined, &rawPhys);
-            ULONGLONG alignedPhys;
-            SIZE_T delta;
-            PVC7_HW_PT_SLOT slot;
-
+            PVOID allocVirt   = Vc7AllocContiguous40Bit(allocBytes, MmWriteCombined, &rawPhys);
             if (allocVirt == NULL) {
                 break;
             }
-            alignedPhys = ((ULONGLONG)rawPhys.QuadPart + (VC7_HW_PT_ALIGN - 1ULL)) & ~(VC7_HW_PT_ALIGN - 1ULL);
-            delta       = (SIZE_T)(alignedPhys - (ULONGLONG)rawPhys.QuadPart);
-
-            slot                  = &Ext->HwPtSlots[Ext->HwPtSlotCount];
-            RtlZeroMemory(slot, sizeof(*slot));
-            slot->AllocVirt       = allocVirt;
-            slot->AllocBytes      = allocBytes;
-            slot->PtPhys.QuadPart = (LONGLONG)alignedPhys;
-            slot->PtVirt          = (PULONG)((PUCHAR)allocVirt + delta);
-
-            /* Replicate permanent KMD internal PDEs [504..511] (0x7E000000..0x7FFFFFFF) */
-            RtlCopyMemory(
-                (PUCHAR)slot->PtVirt + kmdTailOffsetBytes,
-                (const UCHAR *)Ext->MmuPtVirt + kmdTailOffsetBytes,
+            Vc7MmuPopulateHwPtSlab(
+                Ext,
+                allocVirt,
+                allocBytes,
+                rawPhys,
+                1UL,
+                kmdTailOffsetBytes,
                 kmdTailBytes
             );
-            Ext->HwPtSlotCount++;
         }
 
         if (Ext->HwPtSlotCount == 0UL) {
@@ -209,7 +274,11 @@ Vc7MmuFreeHwPtPool(
                     Ext->HwPtSlots[s].AllocBytes,
                     MmWriteCombined
                 );
+                Ext->HwPtSlots[s].AllocVirt  = NULL;
+                Ext->HwPtSlots[s].AllocBytes = 0;
             }
+            Ext->HwPtSlots[s].PtVirt          = NULL;
+            Ext->HwPtSlots[s].PtPhys.QuadPart = 0;
         }
         ExFreePoolWithTag(Ext->HwPtSlots, VC7_POOL_TAG);
         Ext->HwPtSlots = NULL;
@@ -245,6 +314,18 @@ Vc7MmuFullShutdown(
     Ext->CacheMaintMdlBusy = 0L;
 
     if (Ext->PtMapTable != NULL) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+        for (ULONG i = 0; i < VC7_PT_MAP_CAPACITY; i++) {
+            if (Ext->PtMapTable[i].OwnerProc != NULL) {
+                RemoveEntryList(&Ext->PtMapTable[i].ProcLink);
+                Ext->PtMapTable[i].ProcLink.Flink = NULL;
+                Ext->PtMapTable[i].ProcLink.Blink = NULL;
+                Ext->PtMapTable[i].OwnerProc      = NULL;
+            }
+        }
+        KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+
         for (ULONG i = 0; i < VC7_PT_MAP_CAPACITY; i++) {
             if (Ext->PtMapTable[i].ShadowKva != NULL) {
                 ExFreePoolWithTag(Ext->PtMapTable[i].ShadowKva, VC7_POOL_TAG);
@@ -270,13 +351,80 @@ Vc7MmuNextWriteGenLocked(
     return Ext->PtNextWriteGen;
 }
 
+_Requires_lock_held_(Ext->MmuLock)
+static PVC7_PROCESS_CTX
+Vc7MmuResolveOwnerProcLocked(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_opt_ HANDLE hProcess
+)
+{
+    if (hProcess == NULL) {
+        return NULL;
+    }
+    for (PLIST_ENTRY le = Ext->ProcessList.Flink; le != &Ext->ProcessList; le = le->Flink) {
+        PVC7_PROCESS_CTX proc = CONTAINING_RECORD(le, VC7_PROCESS_CTX, ListEntry);
+        if ((HANDLE)proc == hProcess || proc->DxgkProcessHandle == hProcess) {
+            return proc;
+        }
+    }
+    return NULL;
+}
+
+static BOOLEAN
+Vc7MmuBindPtOwnerLocked(
+    _Inout_ PVC7_PT_MAP_ENTRY Entry,
+    _In_opt_ PVC7_PROCESS_CTX NewOwner
+)
+{
+    BOOLEAN ownerSwitched = FALSE;
+
+    if (NewOwner == NULL || Entry->OwnerProc == NewOwner) {
+        return FALSE;
+    }
+    if (Entry->OwnerProc != NULL) {
+        RemoveEntryList(&Entry->ProcLink);
+        Entry->ProcLink.Flink = NULL;
+        Entry->ProcLink.Blink = NULL;
+        Entry->OwnerProc      = NULL;
+        ownerSwitched         = TRUE;
+    }
+    Entry->OwnerProc = NewOwner;
+    InsertTailList(&NewOwner->PtPageList, &Entry->ProcLink);
+    return ownerSwitched;
+}
+
+static VOID
+Vc7MmuMovePtSlotLocked(
+    _Out_ PVC7_PT_MAP_ENTRY Dst,
+    _Inout_ PVC7_PT_MAP_ENTRY Src
+)
+{
+    PVC7_PROCESS_CTX owner = Src->OwnerProc;
+
+    *Dst = *Src;
+    if (owner != NULL) {
+        PLIST_ENTRY prev    = Src->ProcLink.Blink;
+        PLIST_ENTRY next    = Src->ProcLink.Flink;
+        Dst->ProcLink.Blink = prev;
+        Dst->ProcLink.Flink = next;
+        prev->Flink         = &Dst->ProcLink;
+        next->Blink         = &Dst->ProcLink;
+        Src->OwnerProc      = NULL;
+        Src->ProcLink.Flink = NULL;
+        Src->ProcLink.Blink = NULL;
+    }
+    RtlZeroMemory(Src, sizeof(*Src));
+}
+
 _Use_decl_annotations_
 VOID
 Vc7MmuRegisterPtPage(
     PVC7_DEVICE_EXTENSION Ext,
     ULONGLONG PhysAddr,
     PVOID CpuVa,
-    ULONG Level
+    ULONG Level,
+    HANDLE hProcess,
+    BOOLEAN InitialUpdate
 )
 {
     KIRQL oldIrql;
@@ -284,6 +432,7 @@ Vc7MmuRegisterPtPage(
     ULONG idx;
     ULONG firstFree = VC7_PT_MAP_CAPACITY;
     BOOLEAN foundWithShadow = FALSE;
+    BOOLEAN canCopyCpuVa    = (CpuVa != NULL && !InitialUpdate && KeGetCurrentIrql() <= APC_LEVEL);
     PVOID newShadow = NULL;
 
     if (Ext == NULL || Ext->PtMapTable == NULL || aligned == 0) {
@@ -291,26 +440,34 @@ Vc7MmuRegisterPtPage(
     }
 
     KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
-    idx = Vc7PtHash(aligned);
-    for (ULONG probe = 0; probe < VC7_PT_MAP_CAPACITY; probe++) {
-        ULONG slot = (idx + probe) & (VC7_PT_MAP_CAPACITY - 1UL);
-        PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[slot];
-        if (e->InUse == VC7_PT_SLOT_EMPTY) {
-            break;
-        }
-        if (e->InUse == VC7_PT_SLOT_ACTIVE && e->PhysAddr == aligned) {
-            if (e->ShadowKva != NULL) {
-                if (e->Level != Level) {
-                    RtlZeroMemory(e->ShadowKva, V3D_MMU_PAGE_SIZE);
-                    e->Level    = Level;
-                    e->WriteGen = Vc7MmuNextWriteGenLocked(Ext);
-                }
-                if (CpuVa != NULL) {
-                    e->CpuVa = CpuVa;
-                }
-                foundWithShadow = TRUE;
+    {
+        PVC7_PROCESS_CTX ownerProc = Vc7MmuResolveOwnerProcLocked(Ext, hProcess);
+        idx = Vc7PtHash(aligned);
+        for (ULONG probe = 0; probe < VC7_PT_MAP_CAPACITY; probe++) {
+            ULONG slot = (idx + probe) & (VC7_PT_MAP_CAPACITY - 1UL);
+            PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[slot];
+            if (e->InUse == VC7_PT_SLOT_EMPTY) {
+                break;
             }
-            break;
+            if (e->InUse == VC7_PT_SLOT_ACTIVE && e->PhysAddr == aligned) {
+                if (e->ShadowKva != NULL) {
+                    BOOLEAN ownerSwitched = Vc7MmuBindPtOwnerLocked(e, ownerProc);
+                    if (e->Level != Level || ownerSwitched || InitialUpdate) {
+                        if (canCopyCpuVa) {
+                            RtlCopyMemory(e->ShadowKva, CpuVa, V3D_MMU_PAGE_SIZE);
+                        } else {
+                            RtlZeroMemory(e->ShadowKva, V3D_MMU_PAGE_SIZE);
+                        }
+                        e->Level    = Level;
+                        e->WriteGen = Vc7MmuNextWriteGenLocked(Ext);
+                    }
+                    if (CpuVa != NULL) {
+                        e->CpuVa = CpuVa;
+                    }
+                    foundWithShadow = TRUE;
+                }
+                break;
+            }
         }
     }
     KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
@@ -323,50 +480,63 @@ Vc7MmuRegisterPtPage(
     if (newShadow == NULL) {
         return;
     }
-    if (CpuVa != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (canCopyCpuVa) {
         RtlCopyMemory(newShadow, CpuVa, V3D_MMU_PAGE_SIZE);
     }
 
     KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
-    idx = Vc7PtHash(aligned);
-    firstFree = VC7_PT_MAP_CAPACITY;
-    for (ULONG probe = 0; probe < VC7_PT_MAP_CAPACITY; probe++) {
-        ULONG slot = (idx + probe) & (VC7_PT_MAP_CAPACITY - 1UL);
-        PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[slot];
-        if (e->InUse == VC7_PT_SLOT_ACTIVE && e->PhysAddr == aligned) {
-            if (e->ShadowKva == NULL) {
-                e->ShadowKva = newShadow;
-                e->WriteGen  = Vc7MmuNextWriteGenLocked(Ext);
-                newShadow    = NULL;
+    {
+        PVC7_PROCESS_CTX ownerProc = Vc7MmuResolveOwnerProcLocked(Ext, hProcess);
+        idx = Vc7PtHash(aligned);
+        firstFree = VC7_PT_MAP_CAPACITY;
+        for (ULONG probe = 0; probe < VC7_PT_MAP_CAPACITY; probe++) {
+            ULONG slot = (idx + probe) & (VC7_PT_MAP_CAPACITY - 1UL);
+            PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[slot];
+            if (e->InUse == VC7_PT_SLOT_ACTIVE && e->PhysAddr == aligned) {
+                BOOLEAN ownerSwitched = FALSE;
+                if (e->ShadowKva == NULL) {
+                    e->ShadowKva = newShadow;
+                    e->WriteGen  = Vc7MmuNextWriteGenLocked(Ext);
+                    newShadow    = NULL;
+                    (VOID)Vc7MmuBindPtOwnerLocked(e, ownerProc);
+                } else {
+                    ownerSwitched = Vc7MmuBindPtOwnerLocked(e, ownerProc);
+                }
+                if (e->Level != Level || ownerSwitched || InitialUpdate) {
+                    if (canCopyCpuVa) {
+                        RtlCopyMemory(e->ShadowKva, CpuVa, V3D_MMU_PAGE_SIZE);
+                    } else {
+                        RtlZeroMemory(e->ShadowKva, V3D_MMU_PAGE_SIZE);
+                    }
+                    e->Level    = Level;
+                    e->WriteGen = Vc7MmuNextWriteGenLocked(Ext);
+                }
+                if (CpuVa != NULL) {
+                    e->CpuVa = CpuVa;
+                }
+                firstFree = VC7_PT_MAP_CAPACITY;
+                break;
             }
-            if (e->Level != Level) {
-                RtlZeroMemory(e->ShadowKva, V3D_MMU_PAGE_SIZE);
-                e->Level    = Level;
-                e->WriteGen = Vc7MmuNextWriteGenLocked(Ext);
+            if (e->InUse != VC7_PT_SLOT_ACTIVE && firstFree == VC7_PT_MAP_CAPACITY) {
+                firstFree = slot;
             }
-            if (CpuVa != NULL) {
-                e->CpuVa = CpuVa;
+            if (e->InUse == VC7_PT_SLOT_EMPTY) {
+                break;
             }
-            firstFree = VC7_PT_MAP_CAPACITY;
-            break;
         }
-        if (e->InUse != VC7_PT_SLOT_ACTIVE && firstFree == VC7_PT_MAP_CAPACITY) {
-            firstFree = slot;
-        }
-        if (e->InUse == VC7_PT_SLOT_EMPTY) {
-            break;
-        }
-    }
 
-    if (newShadow != NULL && firstFree < VC7_PT_MAP_CAPACITY) {
-        PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[firstFree];
-        e->PhysAddr  = aligned;
-        e->CpuVa     = CpuVa;
-        e->ShadowKva = newShadow;
-        e->Level     = Level;
-        e->InUse     = VC7_PT_SLOT_ACTIVE;
-        e->WriteGen  = Vc7MmuNextWriteGenLocked(Ext);
-        newShadow    = NULL;
+        if (newShadow != NULL && firstFree < VC7_PT_MAP_CAPACITY) {
+            PVC7_PT_MAP_ENTRY e = &Ext->PtMapTable[firstFree];
+            RtlZeroMemory(e, sizeof(*e));
+            e->PhysAddr  = aligned;
+            e->CpuVa     = CpuVa;
+            e->ShadowKva = newShadow;
+            e->Level     = Level;
+            e->InUse     = VC7_PT_SLOT_ACTIVE;
+            e->WriteGen  = Vc7MmuNextWriteGenLocked(Ext);
+            (VOID)Vc7MmuBindPtOwnerLocked(e, ownerProc);
+            newShadow    = NULL;
+        }
     }
     KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
 
@@ -403,6 +573,12 @@ Vc7MmuRemovePtEntryLocked(
             if (OutLevel != NULL) {
                 *OutLevel = e->Level;
             }
+            if (e->OwnerProc != NULL) {
+                RemoveEntryList(&e->ProcLink);
+                e->ProcLink.Flink = NULL;
+                e->ProcLink.Blink = NULL;
+                e->OwnerProc      = NULL;
+            }
             RtlZeroMemory(e, sizeof(*e));
 
             /* Backward-shift linear-probe compaction (zero tombstones, O(1) steady-state lookup) */
@@ -414,8 +590,7 @@ Vc7MmuRemovePtEntryLocked(
                 }
                 natural = Vc7PtHash(cand->PhysAddr);
                 if (((emptySlot - natural) & mask) < ((scan - natural) & mask)) {
-                    Ext->PtMapTable[emptySlot] = *cand;
-                    RtlZeroMemory(cand, sizeof(*cand));
+                    Vc7MmuMovePtSlotLocked(&Ext->PtMapTable[emptySlot], cand);
                     emptySlot = scan;
                 }
                 scan = (scan + 1UL) & mask;
@@ -424,6 +599,103 @@ Vc7MmuRemovePtEntryLocked(
         }
     }
     return NULL;
+}
+
+static BOOLEAN
+Vc7MmuConsumeDetileOverlayMask(
+    _Inout_ PBOOLEAN OverlayActive,
+    _Inout_updates_(VC7_DETILE_PDE_MASK_WORDS) PULONGLONG DetilePdeMask,
+    _Inout_updates_(VC7_USER_PDE_COUNT) PULONGLONG HwPdePhys,
+    _Inout_updates_(VC7_USER_PDE_COUNT) PULONG HwPdeGen
+)
+{
+    BOOLEAN dirtyAny = FALSE;
+
+    if (!(*OverlayActive)) {
+        return FALSE;
+    }
+
+    for (ULONG w = 0UL; w < VC7_DETILE_PDE_MASK_WORDS; w++) {
+        ULONGLONG mask = DetilePdeMask[w];
+        if (mask == 0ULL) {
+            continue;
+        }
+        DetilePdeMask[w] = 0ULL;
+        for (ULONG bit = 0UL; bit < 64UL && mask != 0ULL; bit++) {
+            if ((mask & (1ULL << bit)) != 0ULL) {
+                SIZE_T pde = ((SIZE_T)w << 6) + (SIZE_T)bit;
+                if (pde < (SIZE_T)VC7_USER_PDE_COUNT) {
+                    HwPdePhys[pde] = VC7_HW_PDE_DIRTY_SENTINEL;
+                    HwPdeGen[pde]  = 0UL;
+                    dirtyAny       = TRUE;
+                }
+                mask &= ~(1ULL << bit);
+            }
+        }
+    }
+
+    *OverlayActive = FALSE;
+    return dirtyAny;
+}
+
+static VOID
+Vc7MmuDirtyPopulatedPdes(
+    _Inout_ PBOOLEAN OverlayActive,
+    _Inout_updates_(VC7_DETILE_PDE_MASK_WORDS) PULONGLONG DetilePdeMask,
+    _Inout_updates_(VC7_USER_PDE_COUNT) PULONGLONG HwPdePhys,
+    _Inout_updates_(VC7_USER_PDE_COUNT) PULONG HwPdeGen
+)
+{
+    (VOID)Vc7MmuConsumeDetileOverlayMask(OverlayActive, DetilePdeMask, HwPdePhys, HwPdeGen);
+    for (ULONG pde = 0UL; pde < VC7_USER_PDE_COUNT; pde++) {
+        if (HwPdePhys[pde] != 0ULL) {
+            HwPdePhys[pde] = VC7_HW_PDE_DIRTY_SENTINEL;
+            HwPdeGen[pde]  = 0UL;
+        }
+    }
+}
+
+_Requires_lock_held_(Ext->MmuLock)
+static VOID
+Vc7MmuScrubHwRootPdLocked(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG AlignedPhys
+)
+{
+    if (AlignedPhys == 0ULL) {
+        return;
+    }
+    if (Ext->ActiveDetileBindValid && Ext->ActiveDetileRootPd == AlignedPhys) {
+        Ext->ActiveDetileBindValid = FALSE;
+    }
+    if (Ext->ActiveRootPdPhys == AlignedPhys) {
+        Ext->ActiveRootPdPhys = 0ULL;
+        Ext->ActiveMmuGen     = 0L;
+        Vc7MmuDirtyPopulatedPdes(
+            &Ext->HwPtDetileOverlayActive,
+            Ext->HwPtDetilePdeMask,
+            Ext->HwPdePhys,
+            Ext->HwPdeGen
+        );
+    }
+    if (Ext->HwPtSlots != NULL) {
+        for (ULONG s = 0; s < Ext->HwPtSlotCount; s++) {
+            PVC7_HW_PT_SLOT slot = &Ext->HwPtSlots[s];
+            if (slot->OwnerRootPdPhys == AlignedPhys) {
+                slot->OwnerRootPdPhys   = 0ULL;
+                slot->SyncedGlobalGen   = 0L;
+                slot->SyncedPdWriteGen  = 0UL;
+                slot->SyncedUnscopedGen = 0L;
+                slot->LastUseTick       = 0ULL;
+                Vc7MmuDirtyPopulatedPdes(
+                    &slot->DetileOverlayActive,
+                    slot->DetilePdeMask,
+                    slot->HwPdePhys,
+                    slot->HwPdeGen
+                );
+            }
+        }
+    }
 }
 
 _Use_decl_annotations_
@@ -444,20 +716,7 @@ Vc7MmuUnregisterPtPage(
 
     KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
     toFree = Vc7MmuRemovePtEntryLocked(Ext, aligned, &removedLevel);
-    if (Ext->ActiveRootPdPhys == aligned) {
-        Ext->ActiveRootPdPhys = 0ULL;
-    }
-    if (Ext->HwPtSlots != NULL) {
-        for (ULONG s = 0; s < Ext->HwPtSlotCount; s++) {
-            if (Ext->HwPtSlots[s].OwnerRootPdPhys == aligned) {
-                Ext->HwPtSlots[s].OwnerRootPdPhys   = 0ULL;
-                Ext->HwPtSlots[s].SyncedGlobalGen   = 0L;
-                Ext->HwPtSlots[s].SyncedPdWriteGen  = 0UL;
-                Ext->HwPtSlots[s].SyncedUnscopedGen = 0L;
-                Ext->HwPtSlots[s].LastUseTick       = 0ULL;
-            }
-        }
-    }
+    Vc7MmuScrubHwRootPdLocked(Ext, aligned);
     KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
     (VOID)InterlockedIncrement(&Ext->MmuUnscopedGen);
     (VOID)InterlockedIncrement(&Ext->MmuUnmapGen);
@@ -486,11 +745,91 @@ Vc7MmuUnregisterPtPage(
 }
 
 _Use_decl_annotations_
+VOID
+Vc7MmuCleanupProcess(
+    PVC7_DEVICE_EXTENSION Ext,
+    PVC7_PROCESS_CTX Proc
+)
+{
+    BOOLEAN removedAny = FALSE;
+
+    if (Ext == NULL || Proc == NULL || Ext->PtMapTable == NULL) {
+        return;
+    }
+
+    for (;;) {
+        PVOID toFree[32];
+        ULONG levels[32];
+        ULONGLONG physAddrs[32];
+        ULONG count = 0UL;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+        while (!IsListEmpty(&Proc->PtPageList) && count < RTL_NUMBER_OF(toFree)) {
+            PVC7_PT_MAP_ENTRY head = CONTAINING_RECORD(Proc->PtPageList.Flink, VC7_PT_MAP_ENTRY, ProcLink);
+            ULONGLONG pagePhys     = head->PhysAddr;
+            ULONG pageLvl          = 0UL;
+            PVOID sh               = Vc7MmuRemovePtEntryLocked(Ext, pagePhys, &pageLvl);
+            if (sh == NULL && head->PhysAddr == pagePhys && head->OwnerProc == Proc) {
+                RemoveEntryList(&head->ProcLink);
+                head->ProcLink.Flink = NULL;
+                head->ProcLink.Blink = NULL;
+                head->OwnerProc      = NULL;
+            }
+            if (pageLvl == 1UL) {
+                Vc7MmuScrubHwRootPdLocked(Ext, pagePhys);
+            }
+            if (sh != NULL) {
+                toFree[count]    = sh;
+                levels[count]    = pageLvl;
+                physAddrs[count] = pagePhys;
+                count++;
+                removedAny = TRUE;
+            }
+        }
+        KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+
+        if (count == 0UL) {
+            break;
+        }
+
+        for (ULONG k = 0UL; k < count; k++) {
+            if (levels[k] == 1UL) {
+                const ULONGLONG *pdes = (const ULONGLONG *)toFree[k];
+                for (ULONG i = 0UL; i < VC7_L1_PDE_COUNT; i++) {
+                    if ((pdes[i] & 1ULL) != 0ULL) {
+                        ULONGLONG childLeafPhys = pdes[i] & ~0xFFFULL;
+                        if (childLeafPhys != 0ULL && childLeafPhys != physAddrs[k]) {
+                            PVOID leafShadow = NULL;
+                            KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+                            leafShadow = Vc7MmuRemovePtEntryLocked(Ext, childLeafPhys, NULL);
+                            KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+                            if (leafShadow != NULL) {
+                                ExFreePoolWithTag(leafShadow, VC7_POOL_TAG);
+                            }
+                        }
+                    }
+                }
+            }
+            ExFreePoolWithTag(toFree[k], VC7_POOL_TAG);
+        }
+    }
+
+    if (Proc->RootPdPhys != 0ULL) {
+        Vc7MmuUnregisterPtPage(Ext, Proc->RootPdPhys);
+    } else if (removedAny) {
+        (VOID)InterlockedIncrement(&Ext->MmuUnscopedGen);
+        (VOID)InterlockedIncrement(&Ext->MmuUnmapGen);
+    }
+}
+
+_Use_decl_annotations_
 ULONGLONG
 Vc7MmuNormalizePtAddr(
     PVC7_DEVICE_EXTENSION Ext,
     ULONGLONG AddrOrVa,
-    ULONG Level
+    ULONG Level,
+    HANDLE hProcess
 )
 {
     ULONGLONG aligned = AddrOrVa & ~0xFFFULL;
@@ -501,7 +840,7 @@ Vc7MmuNormalizePtAddr(
         PVOID va = (PVOID)(ULONG_PTR)aligned;
         ULONGLONG phys = (ULONGLONG)MmGetPhysicalAddress(va).QuadPart & ~0xFFFULL;
         if (phys != 0 && Ext != NULL) {
-            Vc7MmuRegisterPtPage(Ext, phys, va, Level);
+            Vc7MmuRegisterPtPage(Ext, phys, va, Level, hProcess, FALSE);
         }
         return phys;
     }
@@ -624,7 +963,14 @@ Vc7MmuUpdatePageTable(
 
     ptCpuVa = Update->PageTableAddress.CpuVirtual;
     ptPhys  = (ULONGLONG)MmGetPhysicalAddress(ptCpuVa).QuadPart & ~0xFFFULL;
-    Vc7MmuRegisterPtPage(Ext, ptPhys, ptCpuVa, Update->PageTableLevel);
+    Vc7MmuRegisterPtPage(
+        Ext,
+        ptPhys,
+        ptCpuVa,
+        Update->PageTableLevel,
+        Update->hProcess,
+        Update->Flags.InitialUpdate ? TRUE : FALSE
+    );
 
     if (Update->PageTableLevel == 0) {
         PULONG leafPt = (PULONG)ptCpuVa;
@@ -747,10 +1093,25 @@ Vc7MmuUpdatePageTable(
                             replacedLeaf[replacedCnt++] = oldPd & ~0xFFFULL;
                         }
                     }
-                    if (shadowPd != NULL) {
+                    if (pdEntry != NULL && shadowPd != NULL) {
+                        PVC7_PROCESS_CTX pdOwner = (pdEntry->OwnerProc != NULL)
+                                                       ? pdEntry->OwnerProc
+                                                       : Vc7MmuResolveOwnerProcLocked(Ext, Update->hProcess);
                         RtlCopyMemory(&shadowPd[Update->StartIndex + base], chunkBuf, (SIZE_T)n * sizeof(ULONGLONG));
                         pdEntry->WriteGen = Vc7MmuNextWriteGenLocked(Ext);
                         bumpedPdGen       = TRUE;
+
+                        if (pdOwner != NULL) {
+                            for (UINT k = 0; k < n; k++) {
+                                if ((chunkBuf[k] & 1ULL) != 0ULL) {
+                                    ULONGLONG childPhys = chunkBuf[k] & ~0xFFFULL;
+                                    PVC7_PT_MAP_ENTRY childEntry = Vc7MmuResolvePtEntryLocked(Ext, childPhys);
+                                    if (childEntry != NULL && childEntry->OwnerProc == NULL) {
+                                        (VOID)Vc7MmuBindPtOwnerLocked(childEntry, pdOwner);
+                                    }
+                                }
+                            }
+                        }
 
                         for (ULONG r = 0; r < replacedCnt; r++) {
                             ULONGLONG candPhys = replacedLeaf[r];
@@ -854,12 +1215,71 @@ Vc7MmuFlushTlb(
     (VOID)InterlockedIncrement(&Ext->MmuGlobalGen);
 }
 
+_Use_decl_annotations_
+VOID
+Vc7MmuInvalidateRootPdHwSlotLocked(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONGLONG RootPdPhys
+)
+{
+    BOOLEAN anyInvalidated = FALSE;
+
+    /* Caller holds Ext->MmuLock; never acquire Ext->MmuLock recursively here.
+     * Surgical per-PDE detile invalidation: mark ONLY the exact 4-MB PDEs overlaid
+     * by Vc7CmdHevcDetileBind as VC7_HW_PDE_DIRTY_SENTINEL (~0ULL) on the specific
+     * HwPtSlot(s) that received a detile overlay, keeping MmuLock hold < 2 us and
+     * leaving non-overlaid slots (e.g. dwm.exe) on the O(1) zero-copy fast path. */
+    if ((RootPdPhys == 0ULL || Ext->ActiveRootPdPhys == RootPdPhys) &&
+        Ext->HwPtDetileOverlayActive) {
+        if (Vc7MmuConsumeDetileOverlayMask(
+                &Ext->HwPtDetileOverlayActive,
+                Ext->HwPtDetilePdeMask,
+                Ext->HwPdePhys,
+                Ext->HwPdeGen)) {
+            Ext->ActiveMmuGen = 0L;
+            anyInvalidated    = TRUE;
+        }
+    }
+
+    if (Ext->HwPtSlots != NULL) {
+        for (ULONG s = 0UL; s < Ext->HwPtSlotCount; s++) {
+            PVC7_HW_PT_SLOT slot = &Ext->HwPtSlots[s];
+            if ((RootPdPhys == 0ULL || slot->OwnerRootPdPhys == RootPdPhys) &&
+                slot->DetileOverlayActive) {
+                if (Vc7MmuConsumeDetileOverlayMask(
+                        &slot->DetileOverlayActive,
+                        slot->DetilePdeMask,
+                        slot->HwPdePhys,
+                        slot->HwPdeGen)) {
+                    slot->SyncedGlobalGen   = 0L;
+                    slot->SyncedPdWriteGen  = 0UL;
+                    slot->SyncedUnscopedGen = 0L;
+                    if (Ext->ActiveRootPdPhys == slot->OwnerRootPdPhys ||
+                        Ext->ActiveHwPtPhys.QuadPart == slot->PtPhys.QuadPart) {
+                        Ext->ActiveMmuGen = 0L;
+                    }
+                    anyInvalidated = TRUE;
+                }
+            }
+        }
+    }
+
+    if (anyInvalidated) {
+        LONG nextGen = InterlockedIncrement(&Ext->MmuGlobalGen);
+        if (nextGen == 0L) {
+            (VOID)InterlockedIncrement(&Ext->MmuGlobalGen);
+        }
+    }
+}
+
 _Requires_lock_held_(Ext->MmuLock)
 static BOOLEAN
 Vc7MmuApplyActiveDetileLocked(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONGLONG RootPdPhys,
-    _Inout_updates_(VC7_USER_PDE_COUNT * VC7_L0_PTE_COUNT) PULONG PtVirt
+    _Inout_updates_(VC7_USER_PDE_COUNT * VC7_L0_PTE_COUNT) PULONG PtVirt,
+    _Inout_ PBOOLEAN OverlayActive,
+    _Inout_updates_(VC7_DETILE_PDE_MASK_WORDS) PULONGLONG DetilePdeMask
 )
 {
     ULONG pteFlags;
@@ -880,6 +1300,7 @@ Vc7MmuApplyActiveDetileLocked(
 
     {
         ULONG endPage = startPage + pageCount;
+        Vc7MmuRecordDetileOverlayPages(OverlayActive, DetilePdeMask, startPage, endPage);
         for (ULONG idx = startPage; idx < endPage && idx < maxPages; idx++) {
             ULONGLONG relOff = (ULONGLONG)Ext->ActiveDetileSrcOff +
                                ((ULONGLONG)(idx - startPage) << V3D_MMU_PAGE_SHIFT);
@@ -934,6 +1355,7 @@ Vc7MmuSyncProcessToHw(
     if (Ext->HwPtSlots != NULL && Ext->HwPtSlotCount > 0UL) {
         PVC7_HW_PT_SLOT chosen = NULL;
         BOOLEAN sameOwner = FALSE;
+        BOOLEAN slotForceFull;
 
         for (ULONG s = 0; s < Ext->HwPtSlotCount; s++) {
             if (Ext->HwPtSlots[s].OwnerRootPdPhys == RootPdPhys) {
@@ -961,14 +1383,21 @@ Vc7MmuSyncProcessToHw(
 
         Ext->HwPtUseCounter++;
         chosen->LastUseTick = Ext->HwPtUseCounter;
+        slotForceFull       = (ForceFullSync || chosen->NeedsFullSync) ? TRUE : FALSE;
 
         /* O(1) zero-copy context switch when process's dedicated HW PT slot has zero PTE changes! */
-        if (sameOwner && !ForceFullSync &&
-            (chosen->SyncedGlobalGen == curGen ||
+        if (sameOwner && !slotForceFull &&
+            ((curGen != 0L && chosen->SyncedGlobalGen == curGen) ||
              (pdWriteGen != 0UL &&
               chosen->SyncedPdWriteGen == pdWriteGen &&
               chosen->SyncedUnscopedGen == unscopedGen))) {
-            BOOLEAN detileApplied = Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, chosen->PtVirt);
+            BOOLEAN detileApplied = Vc7MmuApplyActiveDetileLocked(
+                Ext,
+                RootPdPhys,
+                chosen->PtVirt,
+                &chosen->DetileOverlayActive,
+                chosen->DetilePdeMask
+            );
             chosen->SyncedGlobalGen = curGen;
             if (!detileApplied &&
                 Ext->ActiveRootPdPhys == RootPdPhys &&
@@ -994,9 +1423,18 @@ Vc7MmuSyncProcessToHw(
             return TRUE;
         }
 
-        if (ForceFullSync) {
+        if (slotForceFull) {
+            chosen->DetileOverlayActive = FALSE;
+            RtlZeroMemory(chosen->DetilePdeMask, sizeof(chosen->DetilePdeMask));
             RtlZeroMemory(chosen->HwPdePhys, sizeof(chosen->HwPdePhys));
             RtlZeroMemory(chosen->HwPdeGen, sizeof(chosen->HwPdeGen));
+        } else if (!sameOwner) {
+            Vc7MmuDirtyPopulatedPdes(
+                &chosen->DetileOverlayActive,
+                chosen->DetilePdeMask,
+                chosen->HwPdePhys,
+                chosen->HwPdeGen
+            );
         }
 
         for (ULONG pde = 0; pde < VC7_USER_PDE_COUNT; pde++) {
@@ -1006,7 +1444,7 @@ Vc7MmuSyncProcessToHw(
                 const VC7_PT_MAP_ENTRY *leafEntry = Vc7MmuResolvePtEntryLocked(Ext, leafPhys);
                 if (leafEntry != NULL && leafEntry->ShadowKva != NULL) {
                     ULONG leafGen = leafEntry->WriteGen;
-                    if (!ForceFullSync &&
+                    if (!slotForceFull &&
                         chosen->HwPdePhys[pde] == leafPhys &&
                         chosen->HwPdeGen[pde] == leafGen) {
                         continue;
@@ -1022,7 +1460,7 @@ Vc7MmuSyncProcessToHw(
                 }
             }
 
-            if (ForceFullSync || chosen->HwPdePhys[pde] != 0ULL) {
+            if (slotForceFull || chosen->HwPdePhys[pde] != 0ULL) {
                 RtlZeroMemory(
                     &chosen->PtVirt[pde * VC7_L0_PTE_COUNT],
                     VC7_L0_PTE_COUNT * sizeof(ULONG)
@@ -1032,8 +1470,15 @@ Vc7MmuSyncProcessToHw(
             }
         }
 
-        (VOID)Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, chosen->PtVirt);
+        (VOID)Vc7MmuApplyActiveDetileLocked(
+            Ext,
+            RootPdPhys,
+            chosen->PtVirt,
+            &chosen->DetileOverlayActive,
+            chosen->DetilePdeMask
+        );
         chosen->OwnerRootPdPhys   = RootPdPhys;
+        chosen->NeedsFullSync     = FALSE;
         chosen->SyncedGlobalGen   = curGen;
         chosen->SyncedPdWriteGen  = pdWriteGen;
         chosen->SyncedUnscopedGen = unscopedGen;
@@ -1053,49 +1498,68 @@ Vc7MmuSyncProcessToHw(
     }
 
     /* Fallback single-table path if 8-slot pool could not be allocated */
-    if (ForceFullSync) {
-        RtlZeroMemory(Ext->HwPdePhys, sizeof(Ext->HwPdePhys));
-        RtlZeroMemory(Ext->HwPdeGen, sizeof(Ext->HwPdeGen));
-    }
+    {
+        BOOLEAN baseForceFull = (ForceFullSync || Ext->HwPtNeedsFullSync) ? TRUE : FALSE;
+        if (baseForceFull) {
+            Ext->HwPtDetileOverlayActive = FALSE;
+            RtlZeroMemory(Ext->HwPtDetilePdeMask, sizeof(Ext->HwPtDetilePdeMask));
+            RtlZeroMemory(Ext->HwPdePhys, sizeof(Ext->HwPdePhys));
+            RtlZeroMemory(Ext->HwPdeGen, sizeof(Ext->HwPdeGen));
+        } else if (Ext->ActiveRootPdPhys != RootPdPhys) {
+            Vc7MmuDirtyPopulatedPdes(
+                &Ext->HwPtDetileOverlayActive,
+                Ext->HwPtDetilePdeMask,
+                Ext->HwPdePhys,
+                Ext->HwPdeGen
+            );
+        }
 
-    for (ULONG pde = 0; pde < VC7_USER_PDE_COUNT; pde++) {
-        ULONGLONG entry = rootPd[pde];
-        if ((entry & 1ULL) != 0) {
-            ULONGLONG leafPhys = entry & ~0xFFFULL;
-            const VC7_PT_MAP_ENTRY *leafEntry = Vc7MmuResolvePtEntryLocked(Ext, leafPhys);
-            if (leafEntry != NULL && leafEntry->ShadowKva != NULL) {
-                ULONG leafGen = leafEntry->WriteGen;
-                if (!ForceFullSync &&
-                    Ext->HwPdePhys[pde] == leafPhys &&
-                    Ext->HwPdeGen[pde] == leafGen) {
+        for (ULONG pde = 0; pde < VC7_USER_PDE_COUNT; pde++) {
+            ULONGLONG entry = rootPd[pde];
+            if ((entry & 1ULL) != 0) {
+                ULONGLONG leafPhys = entry & ~0xFFFULL;
+                const VC7_PT_MAP_ENTRY *leafEntry = Vc7MmuResolvePtEntryLocked(Ext, leafPhys);
+                if (leafEntry != NULL && leafEntry->ShadowKva != NULL) {
+                    ULONG leafGen = leafEntry->WriteGen;
+                    if (!baseForceFull &&
+                        Ext->HwPdePhys[pde] == leafPhys &&
+                        Ext->HwPdeGen[pde] == leafGen) {
+                        continue;
+                    }
+                    RtlCopyMemory(
+                        &Ext->MmuPtVirt[pde * VC7_L0_PTE_COUNT],
+                        leafEntry->ShadowKva,
+                        VC7_L0_PTE_COUNT * sizeof(ULONG)
+                    );
+                    Ext->HwPdePhys[pde] = leafPhys;
+                    Ext->HwPdeGen[pde]  = leafGen;
                     continue;
                 }
-                RtlCopyMemory(
-                    &Ext->MmuPtVirt[pde * VC7_L0_PTE_COUNT],
-                    leafEntry->ShadowKva,
-                    VC7_L0_PTE_COUNT * sizeof(ULONG)
-                );
-                Ext->HwPdePhys[pde] = leafPhys;
-                Ext->HwPdeGen[pde]  = leafGen;
-                continue;
+            }
+
+            if (baseForceFull || Ext->HwPdePhys[pde] != 0ULL) {
+                volatile ULONGLONG *dst64 =
+                    (volatile ULONGLONG *)&Ext->MmuPtVirt[pde * VC7_L0_PTE_COUNT];
+                for (ULONG j = 0; j < (VC7_L0_PTE_COUNT / 2UL); j++) {
+                    dst64[j] = 0ULL;
+                }
+                Ext->HwPdePhys[pde] = 0ULL;
+                Ext->HwPdeGen[pde]  = 0UL;
             }
         }
 
-        if (ForceFullSync || Ext->HwPdePhys[pde] != 0ULL) {
-            volatile ULONGLONG *dst64 =
-                (volatile ULONGLONG *)&Ext->MmuPtVirt[pde * VC7_L0_PTE_COUNT];
-            for (ULONG j = 0; j < (VC7_L0_PTE_COUNT / 2UL); j++) {
-                dst64[j] = 0ULL;
-            }
-            Ext->HwPdePhys[pde] = 0ULL;
-            Ext->HwPdeGen[pde]  = 0UL;
-        }
+        (VOID)Vc7MmuApplyActiveDetileLocked(
+            Ext,
+            RootPdPhys,
+            Ext->MmuPtVirt,
+            &Ext->HwPtDetileOverlayActive,
+            Ext->HwPtDetilePdeMask
+        );
+        Ext->HwPtNeedsFullSync = FALSE;
+        Ext->ActiveHwPtPhys    = Ext->MmuPtPhys;
+        Ext->ActiveRootPdPhys  = RootPdPhys;
+        Ext->ActiveMmuGen      = curGen;
     }
-
-    (VOID)Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, Ext->MmuPtVirt);
-    Ext->ActiveHwPtPhys   = Ext->MmuPtPhys;
-    Ext->ActiveRootPdPhys = RootPdPhys;
-    Ext->ActiveMmuGen     = curGen;
     KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
 
     __dsb(_ARM64_BARRIER_SY);

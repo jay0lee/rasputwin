@@ -46,6 +46,63 @@ Vc7GdiLookupAllocVa(
     return AllocList[Index].VirtualAddress;
 }
 
+static ULONG
+Vc7GdiResolveAllocPitch(
+    _In_reads_opt_(AllocListSize) const DXGK_ALLOCATIONLIST *AllocList,
+    _In_ UINT AllocListSize,
+    _In_ UINT Index,
+    _In_ ULONG ExplicitPitch
+)
+{
+    if (ExplicitPitch != 0UL) {
+        return ExplicitPitch;
+    }
+    if (AllocList != NULL && Index < AllocListSize &&
+        AllocList[Index].hDeviceSpecificAllocation != NULL) {
+        const VC7_ALLOCATION *alloc = (const VC7_ALLOCATION *)AllocList[Index].hDeviceSpecificAllocation;
+        if (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) {
+            return alloc->PitchBytes;
+        }
+    }
+    return 0UL;
+}
+
+static BOOLEAN
+Vc7GdiComputeSubSrcRect(
+    _In_ const RECT *BaseSrc,
+    _In_ const RECT *BaseDst,
+    _In_ const RECT *SubDst,
+    _Out_ RECT *OutSrc
+)
+{
+    LONGLONG srcLeft, srcTop, srcRight, srcBottom;
+    LONGLONG subW, subH;
+
+    RtlZeroMemory(OutSrc, sizeof(*OutSrc));
+    if (SubDst->left < 0 || SubDst->top < 0 ||
+        SubDst->right <= SubDst->left || SubDst->bottom <= SubDst->top ||
+        SubDst->right > 16384L || SubDst->bottom > 16384L) {
+        return FALSE;
+    }
+
+    subW      = (LONGLONG)SubDst->right - (LONGLONG)SubDst->left;
+    subH      = (LONGLONG)SubDst->bottom - (LONGLONG)SubDst->top;
+    srcLeft   = (LONGLONG)BaseSrc->left + ((LONGLONG)SubDst->left - (LONGLONG)BaseDst->left);
+    srcTop    = (LONGLONG)BaseSrc->top  + ((LONGLONG)SubDst->top  - (LONGLONG)BaseDst->top);
+    srcRight  = srcLeft + subW;
+    srcBottom = srcTop  + subH;
+    if (srcLeft < 0LL || srcTop < 0LL || srcRight <= srcLeft || srcBottom <= srcTop ||
+        srcRight > 16384LL || srcBottom > 16384LL) {
+        return FALSE;
+    }
+
+    OutSrc->left   = (LONG)srcLeft;
+    OutSrc->top    = (LONG)srcTop;
+    OutSrc->right  = (LONG)srcRight;
+    OutSrc->bottom = (LONG)srcBottom;
+    return TRUE;
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Vc7RenderGdi(
@@ -91,10 +148,16 @@ Vc7RenderGdi(
             const DXGK_GDIARG_BITBLT *a = &hdr->Command.BitBlt;
             ULONGLONG srcVa = Vc7GdiLookupAllocVa(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->SrcAllocationIndex);
             ULONGLONG dstVa = Vc7GdiLookupAllocVa(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->DstAllocationIndex);
+            ULONG srcPitch  = Vc7GdiResolveAllocPitch(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->SrcAllocationIndex, a->SrcPitch);
+            ULONG dstPitch  = Vc7GdiResolveAllocPitch(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->DstAllocationIndex, a->DstPitch);
             ULONG numRects  = (a->NumSubRects > 0 && a->pSubRects != NULL) ? a->NumSubRects : 1UL;
             for (ULONG r = 0; r < numRects; r++) {
                 RECT sub = (a->NumSubRects > 0 && a->pSubRects != NULL) ? a->pSubRects[r] : a->DstRect;
+                RECT srcSub;
                 VC7_CMD_PACKET pkt;
+                if (!Vc7GdiComputeSubSrcRect(&a->SrcRect, &a->DstRect, &sub, &srcSub)) {
+                    continue;
+                }
                 RtlZeroMemory(&pkt, sizeof(pkt));
                 pkt.Opcode           = Vc7CmdGdiOp;
                 pkt.SizeBytes        = sizeof(pkt);
@@ -102,12 +165,12 @@ Vc7RenderGdi(
                 pkt.u.Gdi.Rop        = a->Rop;
                 pkt.u.Gdi.SrcGpuVa   = srcVa;
                 pkt.u.Gdi.DstGpuVa   = dstVa;
-                pkt.u.Gdi.SrcPitch   = a->SrcPitch;
-                pkt.u.Gdi.DstPitch   = a->DstPitch;
-                pkt.u.Gdi.SrcLeft    = a->SrcRect.left + (sub.left - a->DstRect.left);
-                pkt.u.Gdi.SrcTop     = a->SrcRect.top  + (sub.top  - a->DstRect.top);
-                pkt.u.Gdi.SrcRight   = pkt.u.Gdi.SrcLeft + (sub.right - sub.left);
-                pkt.u.Gdi.SrcBottom  = pkt.u.Gdi.SrcTop  + (sub.bottom - sub.top);
+                pkt.u.Gdi.SrcPitch   = srcPitch;
+                pkt.u.Gdi.DstPitch   = dstPitch;
+                pkt.u.Gdi.SrcLeft    = srcSub.left;
+                pkt.u.Gdi.SrcTop     = srcSub.top;
+                pkt.u.Gdi.SrcRight   = srcSub.right;
+                pkt.u.Gdi.SrcBottom  = srcSub.bottom;
                 pkt.u.Gdi.DstLeft    = sub.left;
                 pkt.u.Gdi.DstTop     = sub.top;
                 pkt.u.Gdi.DstRight   = sub.right;
@@ -132,14 +195,12 @@ Vc7RenderGdi(
                 pkt.u.Gdi.SubOp     = Vc7GdiColorFill;
                 pkt.u.Gdi.Rop       = a->Rop;
                 pkt.u.Gdi.DstGpuVa  = dstVa;
-                pkt.u.Gdi.DstPitch  = 0;
-                if (a->DstAllocationIndex < pRenderGdi->AllocationListSize &&
-                    pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation != NULL) {
-                    PVC7_ALLOCATION da = (PVC7_ALLOCATION)pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation;
-                    if (da->Magic == VC7_ALLOC_PRIV_MAGIC) {
-                        pkt.u.Gdi.DstPitch = da->PitchBytes;
-                    }
-                }
+                pkt.u.Gdi.DstPitch  = Vc7GdiResolveAllocPitch(
+                    pRenderGdi->pAllocationList,
+                    pRenderGdi->AllocationListSize,
+                    a->DstAllocationIndex,
+                    0UL
+                );
                 pkt.u.Gdi.DstLeft   = sub.left;
                 pkt.u.Gdi.DstTop    = sub.top;
                 pkt.u.Gdi.DstRight  = sub.right;
@@ -156,28 +217,28 @@ Vc7RenderGdi(
             const DXGK_GDIARG_ALPHABLEND *a = &hdr->Command.AlphaBlend;
             ULONGLONG srcVa = Vc7GdiLookupAllocVa(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->SrcAllocationIndex);
             ULONGLONG dstVa = Vc7GdiLookupAllocVa(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->DstAllocationIndex);
+            ULONG srcPitch  = Vc7GdiResolveAllocPitch(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->SrcAllocationIndex, a->SrcPitch);
+            ULONG dstPitch  = Vc7GdiResolveAllocPitch(pRenderGdi->pAllocationList, pRenderGdi->AllocationListSize, a->DstAllocationIndex, 0UL);
             ULONG numRects  = (a->NumSubRects > 0 && a->pSubRects != NULL) ? a->NumSubRects : 1UL;
             for (ULONG r = 0; r < numRects; r++) {
                 RECT sub = (a->NumSubRects > 0 && a->pSubRects != NULL) ? a->pSubRects[r] : a->DstRect;
+                RECT srcSub;
                 VC7_CMD_PACKET pkt;
+                if (!Vc7GdiComputeSubSrcRect(&a->SrcRect, &a->DstRect, &sub, &srcSub)) {
+                    continue;
+                }
                 RtlZeroMemory(&pkt, sizeof(pkt));
                 pkt.Opcode           = Vc7CmdGdiOp;
                 pkt.SizeBytes        = sizeof(pkt);
                 pkt.u.Gdi.SubOp      = Vc7GdiAlphaBlend;
                 pkt.u.Gdi.SrcGpuVa   = srcVa;
                 pkt.u.Gdi.DstGpuVa   = dstVa;
-                pkt.u.Gdi.SrcPitch   = a->SrcPitch;
-                if (a->DstAllocationIndex < pRenderGdi->AllocationListSize &&
-                    pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation != NULL) {
-                    PVC7_ALLOCATION da = (PVC7_ALLOCATION)pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation;
-                    if (da->Magic == VC7_ALLOC_PRIV_MAGIC) {
-                        pkt.u.Gdi.DstPitch = da->PitchBytes;
-                    }
-                }
-                pkt.u.Gdi.SrcLeft    = a->SrcRect.left + (sub.left - a->DstRect.left);
-                pkt.u.Gdi.SrcTop     = a->SrcRect.top  + (sub.top  - a->DstRect.top);
-                pkt.u.Gdi.SrcRight   = pkt.u.Gdi.SrcLeft + (sub.right - sub.left);
-                pkt.u.Gdi.SrcBottom  = pkt.u.Gdi.SrcTop  + (sub.bottom - sub.top);
+                pkt.u.Gdi.SrcPitch   = srcPitch;
+                pkt.u.Gdi.DstPitch   = dstPitch;
+                pkt.u.Gdi.SrcLeft    = srcSub.left;
+                pkt.u.Gdi.SrcTop     = srcSub.top;
+                pkt.u.Gdi.SrcRight   = srcSub.right;
+                pkt.u.Gdi.SrcBottom  = srcSub.bottom;
                 pkt.u.Gdi.DstLeft    = sub.left;
                 pkt.u.Gdi.DstTop     = sub.top;
                 pkt.u.Gdi.DstRight   = sub.right;
@@ -202,14 +263,18 @@ Vc7RenderGdi(
             pkt.u.Gdi.SubOp     = Vc7GdiStretchBlt;
             pkt.u.Gdi.SrcGpuVa  = srcVa;
             pkt.u.Gdi.DstGpuVa  = dstVa;
-            pkt.u.Gdi.SrcPitch  = a->SrcPitch;
-            if (a->DstAllocationIndex < pRenderGdi->AllocationListSize &&
-                pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation != NULL) {
-                PVC7_ALLOCATION da = (PVC7_ALLOCATION)pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation;
-                if (da->Magic == VC7_ALLOC_PRIV_MAGIC) {
-                    pkt.u.Gdi.DstPitch = da->PitchBytes;
-                }
-            }
+            pkt.u.Gdi.SrcPitch  = Vc7GdiResolveAllocPitch(
+                pRenderGdi->pAllocationList,
+                pRenderGdi->AllocationListSize,
+                a->SrcAllocationIndex,
+                a->SrcPitch
+            );
+            pkt.u.Gdi.DstPitch  = Vc7GdiResolveAllocPitch(
+                pRenderGdi->pAllocationList,
+                pRenderGdi->AllocationListSize,
+                a->DstAllocationIndex,
+                0UL
+            );
             pkt.u.Gdi.SrcLeft   = a->SrcRect.left;
             pkt.u.Gdi.SrcTop    = a->SrcRect.top;
             pkt.u.Gdi.SrcRight  = a->SrcRect.right;
@@ -235,14 +300,18 @@ Vc7RenderGdi(
             pkt.u.Gdi.SubOp     = Vc7GdiTransparentBlt;
             pkt.u.Gdi.SrcGpuVa  = srcVa;
             pkt.u.Gdi.DstGpuVa  = dstVa;
-            pkt.u.Gdi.SrcPitch  = a->SrcPitch;
-            if (a->DstAllocationIndex < pRenderGdi->AllocationListSize &&
-                pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation != NULL) {
-                PVC7_ALLOCATION da = (PVC7_ALLOCATION)pRenderGdi->pAllocationList[a->DstAllocationIndex].hDeviceSpecificAllocation;
-                if (da->Magic == VC7_ALLOC_PRIV_MAGIC) {
-                    pkt.u.Gdi.DstPitch = da->PitchBytes;
-                }
-            }
+            pkt.u.Gdi.SrcPitch  = Vc7GdiResolveAllocPitch(
+                pRenderGdi->pAllocationList,
+                pRenderGdi->AllocationListSize,
+                a->SrcAllocationIndex,
+                a->SrcPitch
+            );
+            pkt.u.Gdi.DstPitch  = Vc7GdiResolveAllocPitch(
+                pRenderGdi->pAllocationList,
+                pRenderGdi->AllocationListSize,
+                a->DstAllocationIndex,
+                0UL
+            );
             pkt.u.Gdi.SrcLeft   = a->SrcRect.left;
             pkt.u.Gdi.SrcTop    = a->SrcRect.top;
             pkt.u.Gdi.SrcRight  = a->SrcRect.right;
@@ -314,13 +383,23 @@ Vc7GdiExecutePacket(
         return STATUS_INVALID_PARAMETER;
     }
 
-    w = Pkt->u.Gdi.DstRight - Pkt->u.Gdi.DstLeft;
-    h = Pkt->u.Gdi.DstBottom - Pkt->u.Gdi.DstTop;
-    if (w <= 0 || h <= 0 ||
-        Pkt->u.Gdi.DstLeft < 0 || Pkt->u.Gdi.DstTop < 0 ||
-        Pkt->u.Gdi.DstGpuVa == 0 || Pkt->u.Gdi.DstPitch == 0 ||
+    if (Pkt->u.Gdi.DstLeft < 0 || Pkt->u.Gdi.DstTop < 0 ||
+        Pkt->u.Gdi.DstRight <= Pkt->u.Gdi.DstLeft ||
+        Pkt->u.Gdi.DstBottom <= Pkt->u.Gdi.DstTop ||
+        Pkt->u.Gdi.DstRight > 16384L || Pkt->u.Gdi.DstBottom > 16384L ||
+        Pkt->u.Gdi.DstGpuVa == 0 || Pkt->u.Gdi.DstGpuVa >= VC7_USER_GPU_VA_LIMIT ||
+        Pkt->u.Gdi.DstPitch == 0 || Pkt->u.Gdi.DstPitch > (16384UL * 16UL) ||
         (ULONG)Pkt->u.Gdi.DstRight > (Pkt->u.Gdi.DstPitch / 4UL)) {
         return STATUS_SUCCESS;
+    }
+    w = Pkt->u.Gdi.DstRight - Pkt->u.Gdi.DstLeft;
+    h = Pkt->u.Gdi.DstBottom - Pkt->u.Gdi.DstTop;
+    {
+        ULONGLONG maxDstOff = (((ULONGLONG)Pkt->u.Gdi.DstBottom - 1ULL) * (ULONGLONG)Pkt->u.Gdi.DstPitch) +
+                              ((ULONGLONG)Pkt->u.Gdi.DstRight * 4ULL);
+        if (maxDstOff > ((ULONGLONG)VC7_USER_GPU_VA_LIMIT - Pkt->u.Gdi.DstGpuVa)) {
+            return STATUS_SUCCESS;
+        }
     }
 
     switch (Pkt->u.Gdi.SubOp) {
@@ -339,10 +418,19 @@ Vc7GdiExecutePacket(
     case Vc7GdiBitBlt: {
         ULONG rowBytes = (ULONG)w * 4UL;
         BOOLEAN bottomUp;
-        if (Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcPitch == 0 ||
+        if (Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcGpuVa >= VC7_USER_GPU_VA_LIMIT ||
+            Pkt->u.Gdi.SrcPitch == 0 || Pkt->u.Gdi.SrcPitch > (16384UL * 16UL) ||
             Pkt->u.Gdi.SrcLeft < 0 || Pkt->u.Gdi.SrcTop < 0 ||
+            Pkt->u.Gdi.SrcLeft > (16384L - w) || Pkt->u.Gdi.SrcTop > (16384L - h) ||
             ((ULONG)Pkt->u.Gdi.SrcLeft + (ULONG)w) > (Pkt->u.Gdi.SrcPitch / 4UL)) {
             return STATUS_SUCCESS;
+        }
+        {
+            ULONGLONG maxSrcOff = ((((ULONGLONG)Pkt->u.Gdi.SrcTop + (ULONGLONG)h) - 1ULL) * (ULONGLONG)Pkt->u.Gdi.SrcPitch) +
+                                  (((ULONGLONG)Pkt->u.Gdi.SrcLeft + (ULONGLONG)w) * 4ULL);
+            if (maxSrcOff > ((ULONGLONG)VC7_USER_GPU_VA_LIMIT - Pkt->u.Gdi.SrcGpuVa)) {
+                return STATUS_SUCCESS;
+            }
         }
         bottomUp = (Pkt->u.Gdi.SrcGpuVa == Pkt->u.Gdi.DstGpuVa && Pkt->u.Gdi.DstTop > Pkt->u.Gdi.SrcTop);
         for (LONG idx = 0; idx < h; idx++) {
@@ -364,10 +452,19 @@ Vc7GdiExecutePacket(
     case Vc7GdiTransparentBlt: {
         ULONG srcBuf[256];
         ULONG dstBuf[256];
-        if (Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcPitch == 0 ||
+        if (Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcGpuVa >= VC7_USER_GPU_VA_LIMIT ||
+            Pkt->u.Gdi.SrcPitch == 0 || Pkt->u.Gdi.SrcPitch > (16384UL * 16UL) ||
             Pkt->u.Gdi.SrcLeft < 0 || Pkt->u.Gdi.SrcTop < 0 ||
+            Pkt->u.Gdi.SrcLeft > (16384L - w) || Pkt->u.Gdi.SrcTop > (16384L - h) ||
             ((ULONG)Pkt->u.Gdi.SrcLeft + (ULONG)w) > (Pkt->u.Gdi.SrcPitch / 4UL)) {
             return STATUS_SUCCESS;
+        }
+        {
+            ULONGLONG maxSrcOff = ((((ULONGLONG)Pkt->u.Gdi.SrcTop + (ULONGLONG)h) - 1ULL) * (ULONGLONG)Pkt->u.Gdi.SrcPitch) +
+                                  (((ULONGLONG)Pkt->u.Gdi.SrcLeft + (ULONGLONG)w) * 4ULL);
+            if (maxSrcOff > ((ULONGLONG)VC7_USER_GPU_VA_LIMIT - Pkt->u.Gdi.SrcGpuVa)) {
+                return STATUS_SUCCESS;
+            }
         }
         for (LONG y = 0; y < h; y++) {
             ULONGLONG srcY = (ULONGLONG)((LONGLONG)Pkt->u.Gdi.SrcTop + (LONGLONG)y);
@@ -406,15 +503,26 @@ Vc7GdiExecutePacket(
     }
 
     case Vc7GdiStretchBlt: {
-        LONG sw = Pkt->u.Gdi.SrcRight - Pkt->u.Gdi.SrcLeft;
-        LONG sh = Pkt->u.Gdi.SrcBottom - Pkt->u.Gdi.SrcTop;
+        LONG sw, sh;
         ULONG dstBuf[256];
-        if (sw <= 0 || sh <= 0 ||
-            Pkt->u.Gdi.SrcLeft < 0 || Pkt->u.Gdi.SrcTop < 0 ||
-            Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcPitch == 0 ||
+        if (Pkt->u.Gdi.SrcLeft < 0 || Pkt->u.Gdi.SrcTop < 0 ||
+            Pkt->u.Gdi.SrcRight <= Pkt->u.Gdi.SrcLeft ||
+            Pkt->u.Gdi.SrcBottom <= Pkt->u.Gdi.SrcTop ||
+            Pkt->u.Gdi.SrcRight > 16384L || Pkt->u.Gdi.SrcBottom > 16384L ||
+            Pkt->u.Gdi.SrcGpuVa == 0 || Pkt->u.Gdi.SrcGpuVa >= VC7_USER_GPU_VA_LIMIT ||
+            Pkt->u.Gdi.SrcPitch == 0 || Pkt->u.Gdi.SrcPitch > (16384UL * 16UL) ||
             (ULONG)Pkt->u.Gdi.SrcRight > (Pkt->u.Gdi.SrcPitch / 4UL)) {
             return STATUS_SUCCESS;
         }
+        {
+            ULONGLONG maxSrcOff = (((ULONGLONG)Pkt->u.Gdi.SrcBottom - 1ULL) * (ULONGLONG)Pkt->u.Gdi.SrcPitch) +
+                                  ((ULONGLONG)Pkt->u.Gdi.SrcRight * 4ULL);
+            if (maxSrcOff > ((ULONGLONG)VC7_USER_GPU_VA_LIMIT - Pkt->u.Gdi.SrcGpuVa)) {
+                return STATUS_SUCCESS;
+            }
+        }
+        sw = Pkt->u.Gdi.SrcRight - Pkt->u.Gdi.SrcLeft;
+        sh = Pkt->u.Gdi.SrcBottom - Pkt->u.Gdi.SrcTop;
         for (LONG y = 0; y < h; y++) {
             ULONGLONG sy   = (ULONGLONG)((LONGLONG)Pkt->u.Gdi.SrcTop + (((LONGLONG)y * (LONGLONG)sh) / (LONGLONG)h));
             ULONGLONG dstY = (ULONGLONG)((LONGLONG)Pkt->u.Gdi.DstTop + (LONGLONG)y);
