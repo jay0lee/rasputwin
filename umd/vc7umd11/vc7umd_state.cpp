@@ -242,8 +242,8 @@ static void CreateGraphicsShaderCommon(
     const UINT32 *spirvWords = NULL;
     UINT32 wordCount = 0u;
     char errBuf[256] = { 0 };
-    if (!Vc7UmdShaderCacheGetOrTranslateDxbc(
-            &Dev->ShaderCache, stageTag,
+    if (!Vc7UmdShaderCacheGetOrTranslateDxbcEx(
+            Dev->Adapter, &Dev->ShaderCache, stageTag,
             sh->DxbcBytes, sh->DxbcSize,
             &sh->StageKey, &spirvWords, &wordCount,
             errBuf, sizeof(errBuf))) {
@@ -315,7 +315,7 @@ static void SetStageConstantBuffersCommon(
             changed                    = TRUE;
         }
     }
-    if (changed) {
+    if (changed && Stage != &Dev->State.CsStage) {
         Dev->DirtyFlags |= VC7_DIRTY_CB;
     }
 }
@@ -353,7 +353,9 @@ static void SetStageShaderResourcesCommon(
                Stage->Srv[Stage->MaxSrvBoundPlus1 - 1u] == NULL) {
             Stage->MaxSrvBoundPlus1--;
         }
-        Dev->DirtyFlags |= VC7_DIRTY_SRV;
+        if (Stage != &Dev->State.CsStage) {
+            Dev->DirtyFlags |= VC7_DIRTY_SRV;
+        }
     }
 }
 
@@ -382,7 +384,7 @@ static void SetStageSamplersCommon(
             changed              = TRUE;
         }
     }
-    if (changed) {
+    if (changed && Stage != &Dev->State.CsStage) {
         Dev->DirtyFlags |= VC7_DIRTY_SAMPLER;
     }
 }
@@ -442,7 +444,6 @@ static void CreateQueryCommon(
 
     switch (QueryType) {
     case D3D10DDI_QUERY_TIMESTAMP:
-    case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
     case D3D10DDI_QUERY_OCCLUSION:
     case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
         q->PoolSlot = AllocQuerySlot(Dev);
@@ -479,6 +480,113 @@ static void UnlinkActiveOcclusionQuery(VC7_UMD_DEVICE *Dev, VC7_UMD_QUERY *Query
     }
 }
 
+#define VC7_MAX_STAGE_IO_SIG_ENTRIES 256u
+#define VC7_STACK_STAGE_IO_SIG_CAP   32u
+
+static void CreateGraphicsShader11_1WithSigs(
+    VC7_UMD_DEVICE *Dev,
+    VC7_SHADER_STAGE Stage,
+    CONST UINT *pCode,
+    CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+    D3D10DDI_HSHADER hShader)
+{
+    VC7_D3D11_SIG_ENTRY inStack[VC7_STACK_STAGE_IO_SIG_CAP];
+    VC7_D3D11_SIG_ENTRY outStack[VC7_STACK_STAGE_IO_SIG_CAP];
+    VC7_D3D11_SIG_ENTRY *inHeap  = NULL;
+    VC7_D3D11_SIG_ENTRY *outHeap = NULL;
+    VC7_D3D11_SIG_ENTRY *inPtr   = inStack;
+    VC7_D3D11_SIG_ENTRY *outPtr  = outStack;
+    UINT inCount = 0u, outCount = 0u;
+
+    if (pSignatures) {
+        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
+            inCount = (pSignatures->NumInputSignatureEntries <= VC7_MAX_STAGE_IO_SIG_ENTRIES)
+                ? pSignatures->NumInputSignatureEntries : VC7_MAX_STAGE_IO_SIG_ENTRIES;
+            if (inCount > VC7_STACK_STAGE_IO_SIG_CAP) {
+                inHeap = (VC7_D3D11_SIG_ENTRY *)HeapAlloc(
+                    GetProcessHeap(), 0, (SIZE_T)inCount * sizeof(VC7_D3D11_SIG_ENTRY));
+                if (!inHeap) {
+                    Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+                    return;
+                }
+                inPtr = inHeap;
+            }
+            ConvertSigEntries11_1(pSignatures->pInputSignature, inCount, inPtr, inCount);
+        }
+        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
+            outCount = (pSignatures->NumOutputSignatureEntries <= VC7_MAX_STAGE_IO_SIG_ENTRIES)
+                ? pSignatures->NumOutputSignatureEntries : VC7_MAX_STAGE_IO_SIG_ENTRIES;
+            if (outCount > VC7_STACK_STAGE_IO_SIG_CAP) {
+                outHeap = (VC7_D3D11_SIG_ENTRY *)HeapAlloc(
+                    GetProcessHeap(), 0, (SIZE_T)outCount * sizeof(VC7_D3D11_SIG_ENTRY));
+                if (!outHeap) {
+                    if (inHeap) HeapFree(GetProcessHeap(), 0, inHeap);
+                    Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+                    return;
+                }
+                outPtr = outHeap;
+            }
+            ConvertSigEntries11_1(pSignatures->pOutputSignature, outCount, outPtr, outCount);
+        }
+    }
+
+    CreateGraphicsShaderCommon(Dev, Stage, pCode, inPtr, inCount, outPtr, outCount, hShader);
+    if (outHeap) HeapFree(GetProcessHeap(), 0, outHeap);
+    if (inHeap)  HeapFree(GetProcessHeap(), 0, inHeap);
+}
+
+static void CreateGraphicsShader10WithSigs(
+    VC7_UMD_DEVICE *Dev,
+    VC7_SHADER_STAGE Stage,
+    CONST UINT *pCode,
+    CONST D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+    D3D10DDI_HSHADER hShader)
+{
+    VC7_D3D11_SIG_ENTRY inStack[VC7_STACK_STAGE_IO_SIG_CAP];
+    VC7_D3D11_SIG_ENTRY outStack[VC7_STACK_STAGE_IO_SIG_CAP];
+    VC7_D3D11_SIG_ENTRY *inHeap  = NULL;
+    VC7_D3D11_SIG_ENTRY *outHeap = NULL;
+    VC7_D3D11_SIG_ENTRY *inPtr   = inStack;
+    VC7_D3D11_SIG_ENTRY *outPtr  = outStack;
+    UINT inCount = 0u, outCount = 0u;
+
+    if (pSignatures) {
+        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
+            inCount = (pSignatures->NumInputSignatureEntries <= VC7_MAX_STAGE_IO_SIG_ENTRIES)
+                ? pSignatures->NumInputSignatureEntries : VC7_MAX_STAGE_IO_SIG_ENTRIES;
+            if (inCount > VC7_STACK_STAGE_IO_SIG_CAP) {
+                inHeap = (VC7_D3D11_SIG_ENTRY *)HeapAlloc(
+                    GetProcessHeap(), 0, (SIZE_T)inCount * sizeof(VC7_D3D11_SIG_ENTRY));
+                if (!inHeap) {
+                    Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+                    return;
+                }
+                inPtr = inHeap;
+            }
+            ConvertSigEntries10(pSignatures->pInputSignature, inCount, inPtr, inCount);
+        }
+        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
+            outCount = (pSignatures->NumOutputSignatureEntries <= VC7_MAX_STAGE_IO_SIG_ENTRIES)
+                ? pSignatures->NumOutputSignatureEntries : VC7_MAX_STAGE_IO_SIG_ENTRIES;
+            if (outCount > VC7_STACK_STAGE_IO_SIG_CAP) {
+                outHeap = (VC7_D3D11_SIG_ENTRY *)HeapAlloc(
+                    GetProcessHeap(), 0, (SIZE_T)outCount * sizeof(VC7_D3D11_SIG_ENTRY));
+                if (!outHeap) {
+                    if (inHeap) HeapFree(GetProcessHeap(), 0, inHeap);
+                    Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+                    return;
+                }
+                outPtr = outHeap;
+            }
+            ConvertSigEntries10(pSignatures->pOutputSignature, outCount, outPtr, outCount);
+        }
+    }
+
+    CreateGraphicsShaderCommon(Dev, Stage, pCode, inPtr, inCount, outPtr, outCount, hShader);
+    if (outHeap) HeapFree(GetProcessHeap(), 0, outHeap);
+    if (inHeap)  HeapFree(GetProcessHeap(), 0, inHeap);
+}
+
 } /* anonymous namespace */
 
 /* =========================================================================
@@ -508,22 +616,7 @@ extern "C" VOID APIENTRY Vc7CreateVertexShader11_1(
 {
     (void)hRTShader;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStageVertex, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader11_1WithSigs(dev, Vc7ShaderStageVertex, pCode, pSignatures, hShader);
 }
 
 extern "C" VOID APIENTRY Vc7CreateVertexShader10(
@@ -533,22 +626,7 @@ extern "C" VOID APIENTRY Vc7CreateVertexShader10(
 {
     (void)hRTShader;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStageVertex, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader10WithSigs(dev, Vc7ShaderStageVertex, pCode, pSignatures, hShader);
 }
 
 extern "C" VOID APIENTRY Vc7CreatePixelShader11_1(
@@ -558,22 +636,7 @@ extern "C" VOID APIENTRY Vc7CreatePixelShader11_1(
 {
     (void)hRTShader;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStagePixel, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader11_1WithSigs(dev, Vc7ShaderStagePixel, pCode, pSignatures, hShader);
 }
 
 extern "C" VOID APIENTRY Vc7CreatePixelShader10(
@@ -583,22 +646,7 @@ extern "C" VOID APIENTRY Vc7CreatePixelShader10(
 {
     (void)hRTShader;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStagePixel, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader10WithSigs(dev, Vc7ShaderStagePixel, pCode, pSignatures, hShader);
 }
 
 extern "C" VOID APIENTRY Vc7CreateGeometryShader11_1(
@@ -617,22 +665,7 @@ extern "C" VOID APIENTRY Vc7CreateGeometryShader11_1(
         }
         return;
     }
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries11_1(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStageGeometry, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader11_1WithSigs(dev, Vc7ShaderStageGeometry, pCode, pSignatures, hShader);
 }
 
 extern "C" VOID APIENTRY Vc7CreateGeometryShader10(
@@ -651,22 +684,7 @@ extern "C" VOID APIENTRY Vc7CreateGeometryShader10(
         }
         return;
     }
-    VC7_D3D11_SIG_ENTRY inSig[32];
-    VC7_D3D11_SIG_ENTRY outSig[32];
-    UINT inCount = 0u, outCount = 0u;
-    if (pSignatures) {
-        if (pSignatures->pInputSignature && pSignatures->NumInputSignatureEntries > 0u) {
-            inCount = (pSignatures->NumInputSignatureEntries < 32u)
-                ? pSignatures->NumInputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pInputSignature, inCount, inSig, 32u);
-        }
-        if (pSignatures->pOutputSignature && pSignatures->NumOutputSignatureEntries > 0u) {
-            outCount = (pSignatures->NumOutputSignatureEntries < 32u)
-                ? pSignatures->NumOutputSignatureEntries : 32u;
-            ConvertSigEntries10(pSignatures->pOutputSignature, outCount, outSig, 32u);
-        }
-    }
-    CreateGraphicsShaderCommon(dev, Vc7ShaderStageGeometry, pCode, inSig, inCount, outSig, outCount, hShader);
+    CreateGraphicsShader10WithSigs(dev, Vc7ShaderStageGeometry, pCode, pSignatures, hShader);
 }
 
 extern "C" SIZE_T APIENTRY Vc7CalcPrivateGeometryShaderWithStreamOutput11_1(
@@ -727,8 +745,8 @@ extern "C" VOID APIENTRY Vc7CreateComputeShader(
     }
 
     char errBuf[256] = { 0 };
-    if (!Vc7UmdShaderCacheGetOrTranslateDxbc(
-            &dev->ShaderCache, 0x53433756u,
+    if (!Vc7UmdShaderCacheGetOrTranslateDxbcEx(
+            dev->Adapter, &dev->ShaderCache, 0x53433756u,
             sh->DxbcBytes, sh->DxbcSize,
             &sh->StageKey, &sh->SpirvWords, &sh->SpirvWordCount,
             errBuf, sizeof(errBuf))) {
@@ -1278,8 +1296,26 @@ extern "C" VOID APIENTRY Vc7DestroyQuery(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUE
             dev->State.PredicateValue = FALSE;
         }
         if (q->PoolSlot >= 0) {
-            if (q->TargetFenceValue > 0ull) {
-                (void)Vc7UmdWaitFenceValue(dev, q->TargetFenceValue);
+            if (!dev->DeviceLost && q->TargetFenceValue > 0ull) {
+                BOOL retired = (dev->pFenceCpuVa &&
+                                *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
+                if (!retired) {
+                    if (q->TargetFenceValue > dev->NextFenceValue) {
+                        (void)Vc7UmdEndPass(dev);
+                        Vc7UmdFlushAllPendingClears(dev);
+                        if (dev->RingInitialized && dev->Ring[dev->CurRingSlot].PacketCount > 0u) {
+                            (void)Vc7UmdFlushCommandStream(dev, FALSE);
+                        }
+                        if (q->TargetFenceValue > dev->NextFenceValue) {
+                            q->TargetFenceValue = dev->NextFenceValue;
+                        }
+                    }
+                    if (q->TargetFenceValue > 0ull &&
+                        (!dev->pFenceCpuVa ||
+                         *(volatile UINT64 *)dev->pFenceCpuVa < q->TargetFenceValue)) {
+                        (void)Vc7UmdWaitFenceValue(dev, q->TargetFenceValue);
+                    }
+                }
             }
             FreeQuerySlot(dev, q->PoolSlot);
             q->PoolSlot = -1;
@@ -1819,7 +1855,6 @@ extern "C" VOID APIENTRY Vc7CsSetUnorderedAccessViews(
         }
         dev->State.CsUavs[slot] = uav;
     }
-    dev->DirtyFlags |= VC7_DIRTY_UAV;
 }
 
 extern "C" VOID APIENTRY Vc7SetRenderTargets11(
@@ -1839,10 +1874,6 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets11(
     BOOL changed    = FALSE;
     BOOL uavChanged = FALSE;
     UINT boundRtvs  = (NumRTVs < VC7_UMD_MAX_RTVS) ? NumRTVs : VC7_UMD_MAX_RTVS;
-    if (dev->State.NumRtvs != boundRtvs) {
-        dev->State.NumRtvs = boundRtvs;
-        changed = TRUE;
-    }
     for (UINT i = 0u; i < boundRtvs; ++i) {
         VC7_UMD_RTV *rtv = phRTVs ? (VC7_UMD_RTV *)phRTVs[i].pDrvPrivate : NULL;
         if (rtv && rtv->Magic != VC7_UMD_RTV_MAGIC) {
@@ -1863,6 +1894,13 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets11(
             changed = TRUE;
         }
     }
+    UINT effNumRtvs = 0u;
+    for (UINT i = 0u; i < VC7_UMD_MAX_RTVS; ++i) {
+        if (dev->State.Rtvs[i] != NULL) {
+            effNumRtvs = i + 1u;
+        }
+    }
+    dev->State.NumRtvs = effNumRtvs;
 
     VC7_UMD_DSV *dsv = (VC7_UMD_DSV *)hDSV.pDrvPrivate;
     if (dsv && dsv->Magic != VC7_UMD_DSV_MAGIC) {
@@ -1919,6 +1957,34 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets10(
                           NULL, NULL, 0u, 0u, 0u, VC7_UMD_MAX_UAV_SLOTS);
 }
 
+static BOOL BlendFactorIsConst(VC7_BLEND_FACTOR Bf)
+{
+    return (Bf == VC7_BF_CONST_COLOR ||
+            Bf == VC7_BF_INV_CONST_COLOR ||
+            Bf == VC7_BF_CONST_ALPHA ||
+            Bf == VC7_BF_INV_CONST_ALPHA) ? TRUE : FALSE;
+}
+
+static BOOL BlendStateUsesConstFactor(const VC7_UMD_BLEND_STATE *Bs)
+{
+    if (!Bs) {
+        return FALSE;
+    }
+    UINT count = Bs->IndependentBlendEnable ? VC7_UMD_MAX_RTVS : 1u;
+    for (UINT i = 0u; i < count; ++i) {
+        if (!Bs->Rt[i].Enabled) {
+            continue;
+        }
+        if (BlendFactorIsConst(Bs->Rt[i].SrcColor) ||
+            BlendFactorIsConst(Bs->Rt[i].DstColor) ||
+            BlendFactorIsConst(Bs->Rt[i].SrcAlpha) ||
+            BlendFactorIsConst(Bs->Rt[i].DstAlpha)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 extern "C" VOID APIENTRY Vc7SetBlendState(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
     CONST FLOAT BlendFactor[4], UINT SampleMask)
@@ -1934,9 +2000,15 @@ extern "C" VOID APIENTRY Vc7SetBlendState(
     const FLOAT defFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     const FLOAT *srcFactor   = BlendFactor ? BlendFactor : defFactor;
     if (dev->State.BlendState == bs &&
-        dev->State.SampleMask == SampleMask &&
-        memcmp(dev->State.BlendFactor, srcFactor, 4u * sizeof(FLOAT)) == 0) {
-        return;
+        ((dev->State.SampleMask & 0xFu) == (SampleMask & 0xFu))) {
+        BOOL factorSame = (memcmp(dev->State.BlendFactor, srcFactor, 4u * sizeof(FLOAT)) == 0);
+        if (factorSame || !BlendStateUsesConstFactor(bs)) {
+            if (!factorSame) {
+                memcpy(dev->State.BlendFactor, srcFactor, 4u * sizeof(FLOAT));
+            }
+            dev->State.SampleMask = SampleMask;
+            return;
+        }
     }
     dev->State.BlendState = bs;
     memcpy(dev->State.BlendFactor, srcFactor, 4u * sizeof(FLOAT));
@@ -1956,8 +2028,14 @@ extern "C" VOID APIENTRY Vc7SetDepthStencilState(
         ds = NULL;
     }
     UINT ref8 = StencilRef & 0xFFu;
-    if (dev->State.DepthStencilState == ds && dev->State.StencilRef == ref8) {
-        return;
+    if (dev->State.DepthStencilState == ds) {
+        if (dev->State.StencilRef == ref8) {
+            return;
+        }
+        if (!ds || !ds->State.StencilEnable) {
+            dev->State.StencilRef = ref8;
+            return;
+        }
     }
     dev->State.DepthStencilState = ds;
     dev->State.StencilRef        = ref8;

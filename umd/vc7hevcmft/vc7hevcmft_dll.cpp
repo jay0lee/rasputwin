@@ -91,7 +91,8 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvRe
     return TRUE;
 }
 
-extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv)
+_Check_return_
+STDAPI DllGetClassObject(_In_ REFCLSID rclsid, _In_ REFIID riid, _Outptr_ LPVOID FAR *ppv)
 {
     if (!ppv) {
         return E_POINTER;
@@ -111,7 +112,8 @@ extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid
     return hr;
 }
 
-extern "C" HRESULT STDAPICALLTYPE DllCanUnloadNow(void)
+__control_entrypoint(DllExport)
+STDAPI DllCanUnloadNow(void)
 {
     return (InterlockedCompareExchange(&g_Vc7HevcMftModuleRefs, 0, 0) == 0) ? S_OK : S_FALSE;
 }

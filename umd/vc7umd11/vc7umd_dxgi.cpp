@@ -187,12 +187,21 @@ static HRESULT PresentCommon(
             (void)Vc7UmdWaitHevcFenceOnNode0(Dev, SrcRes, SrcSub);
         }
     }
+    const BOOL isBltPresent = (SrcRes && DstRes && DstRes != SrcRes && (Flags.Blt || !Flags.Flip));
+    const BOOL isFullDstOverwriteBlt = (DstRes != NULL && isBltPresent &&
+                                        (DirtyRectCount == 0u || pDirtyRects == NULL) &&
+                                        DstRes->MipLevels <= 1u && DstRes->ArraySize <= 1u &&
+                                        !DstRes->PendingDepthClear && !DstRes->PendingStencilClear);
     if (DstRes && DstRes != SrcRes) {
         (void)Vc7UmdEnsureBoResident(Dev, &DstRes->Bo);
-        Vc7UmdMaterializePendingClear(Dev, DstRes);
+        if (!isFullDstOverwriteBlt) {
+            Vc7UmdMaterializePendingClear(Dev, DstRes);
+        }
     }
     (void)Vc7UmdEndPass(Dev);
-    Vc7UmdFlushAllPendingClears(Dev);
+    if (!isFullDstOverwriteBlt) {
+        Vc7UmdFlushAllPendingClears(Dev);
+    }
 
     /*
      * In WDDM 2.x, Flip presents have hDstResource == 0 (or == hSrc) and dxgkrnl
@@ -201,7 +210,7 @@ static HRESULT PresentCommon(
      * staging copy); honor DXGI Present1 pDirtyRects when matching dimensions so
      * partial Chrome/DWM updates only DMA dirty regions instead of full-frame surfaces.
      */
-    if (SrcRes && DstRes && DstRes != SrcRes && (Flags.Blt || !Flags.Flip)) {
+    if (SrcRes && DstRes && isBltPresent) {
         HRESULT hrBlit = S_OK;
         if (DirtyRectCount > 0u && pDirtyRects != NULL &&
             SrcRes->Width > 0u && SrcRes->Height > 0u &&
@@ -239,14 +248,8 @@ static HRESULT PresentCommon(
             if (validCnt == 0u) {
                 hrBlit = S_OK;
             } else if (validCnt <= 8u && sumArea * 4ull < fullArea * 3ull) {
-                for (UINT32 k = 0u; k < validCnt; ++k) {
-                    hrBlit = Vc7UmdGpuBlitSubresource(
-                        Dev, DstRes, DstSub, &clipped[k], SrcRes, SrcSub, &clipped[k],
-                        DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
-                    if (FAILED(hrBlit)) {
-                        break;
-                    }
-                }
+                hrBlit = Vc7UmdGpuBlitSubresourceRects(
+                    Dev, DstRes, DstSub, SrcRes, SrcSub, clipped, validCnt, TRUE);
             } else {
                 UINT64 unionArea = (UINT64)(unionR.right - unionR.left) *
                                    (UINT64)(unionR.bottom - unionR.top);
@@ -268,6 +271,9 @@ static HRESULT PresentCommon(
         if (FAILED(hrBlit)) {
             return hrBlit;
         }
+    }
+    if (isFullDstOverwriteBlt) {
+        Vc7UmdFlushAllPendingClears(Dev);
     }
 
     /* Flush all pending V3D Node 0 commands BEFORE submitting the DXGI present token */
@@ -781,7 +787,7 @@ static HRESULT ReclaimSingleResource(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res,
         cb2.pDiscarded       = &disc;
         cb2.PagingFenceValue = 0ull;
         hr = Dev->KTCallbacks.pfnReclaimAllocations2Cb(Dev->hRTDevice.handle, &cb2);
-        BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+        BOOL pending = Vc7UmdIsPendingHr(hr);
         if (SUCCEEDED(hr) || pending) {
             if (pending || cb2.PagingFenceValue > 0ull) {
                 hr = Vc7UmdWaitPagingFence(Dev, cb2.PagingFenceValue);
@@ -875,7 +881,7 @@ static HRESULT __stdcall Vc7DxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1
                 cb3.pResults         = &resVal;
                 cb3.PagingFenceValue = 0ull;
                 hr = dev->KTCallbacks.pfnReclaimAllocations3Cb(dev->hRTDevice.handle, &cb3);
-                BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+                BOOL pending = Vc7UmdIsPendingHr(hr);
                 if (SUCCEEDED(hr) || pending) {
                     hr = (pending || cb3.PagingFenceValue > 0ull)
                              ? Vc7UmdWaitPagingFence(dev, cb3.PagingFenceValue)

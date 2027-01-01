@@ -67,6 +67,16 @@ static const UCHAR kDefaultScaling8x8InterDiag[64] = {
 #define VC7_MFT_MAX_NALUS_PER_AU    664u
 #define VC7_MFT_MAX_MARKERS         16u
 
+static inline BOOL IsMftDeviceLostHr(HRESULT Hr)
+{
+    return (Hr == (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */ ||
+            Hr == (HRESULT)0x887A0006L /* DXGI_ERROR_DEVICE_HUNG */ ||
+            Hr == (HRESULT)0x887A0007L /* DXGI_ERROR_DEVICE_RESET */ ||
+            Hr == (HRESULT)0x887A0020L /* DXGI_ERROR_DRIVER_INTERNAL_ERROR */ ||
+            Hr == (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */ ||
+            Hr == MF_E_DXGI_NEW_VIDEO_DEVICE) ? TRUE : FALSE;
+}
+
 static inline UINT32 CeilLog2U32(UINT32 v)
 {
     if (v <= 1u) return 0u;
@@ -683,14 +693,19 @@ static void ParseVuiParameters(HevcRbspReader *Br, HevcSps *Sps)
     }
 }
 
-static BOOL ParseSpsNal(const UINT8 *Nal, UINT32 Len, HevcSps *SpsTable, UINT32 *OutParsedSpsId)
+static BOOL ParseSpsNal(
+    const UINT8 *Nal,
+    UINT32 Len,
+    HevcSps *SpsTable,
+    HevcSps *ScratchSps,
+    UINT32 *OutParsedSpsId)
 {
-    if (Len < 8u) return FALSE;
+    if (Len < 8u || !SpsTable || !ScratchSps) return FALSE;
     HevcRbspReader br;
     RbspInit(&br, Nal, Len);
     (void)RbspReadBits(&br, 16u); /* NAL unit header */
 
-    HevcSps sps;
+    HevcSps &sps = *ScratchSps;
     memset(&sps, 0, sizeof(sps));
 
     sps.VpsId                = RbspReadBits(&br, 4u);
@@ -1179,17 +1194,19 @@ struct Vc7DpbSlot {
 };
 
 struct Vc7ReadyFrame {
-    UINT32   SliceIdx;
-    UINT32   Width;
-    UINT32   Height;
-    UINT32   BitDepth;
-    BOOL     HasSampleTime;
-    LONGLONG SampleTime;
-    BOOL     HasSampleDuration;
-    LONGLONG SampleDuration;
-    BOOL     IsCleanPoint;
-    BOOL     HasMarkerAfter;
-    ULONG_PTR MarkerContext;
+    ID3D11Texture2D *pDpbTex;
+    UINT32           PoolGen;
+    UINT32           SliceIdx;
+    UINT32           Width;
+    UINT32           Height;
+    UINT32           BitDepth;
+    BOOL             HasSampleTime;
+    LONGLONG         SampleTime;
+    BOOL             HasSampleDuration;
+    LONGLONG         SampleDuration;
+    BOOL             IsCleanPoint;
+    BOOL             HasMarkerAfter;
+    ULONG_PTR        MarkerContext;
 };
 
 struct HevcNalSpan {
@@ -1217,6 +1234,8 @@ public:
           m_bOutputTypeSet(FALSE),
           m_InputSubtype(MFVideoFormat_HEVC),
           m_OutputSubtype(MFVideoFormat_NV12),
+          m_OutputCodedWidth(0u),
+          m_OutputCodedHeight(0u),
           m_HasHvccConfig(FALSE),
           m_NalLengthSize(4u),
           m_ActiveSpsId(0xFFFFFFFFu),
@@ -1248,6 +1267,9 @@ public:
           m_pInternalDev(NULL),
           m_pInternalCtx(NULL),
           m_pStagingTex(NULL),
+          m_StagingWidth(0u),
+          m_StagingHeight(0u),
+          m_StagingBitDepth(0u),
           m_pVideoDecoder(NULL),
           m_pDpbTex(NULL),
           m_DpbPoolSize(0u),
@@ -1260,7 +1282,11 @@ public:
         InitializeCriticalSection(&m_Lock);
         memset(m_Vps, 0, sizeof(m_Vps));
         memset(m_Sps, 0, sizeof(m_Sps));
+        memset(&m_ScratchSps, 0, sizeof(m_ScratchSps));
         memset(m_Pps, 0, sizeof(m_Pps));
+        memset(m_NalSpans, 0, sizeof(m_NalSpans));
+        memset(m_VclSlices, 0, sizeof(m_VclSlices));
+        memset(m_SliceShort, 0, sizeof(m_SliceShort));
         memset(m_Dpb, 0, sizeof(m_Dpb));
         memset(m_ReadyQueue, 0, sizeof(m_ReadyQueue));
         memset(m_pSliceVdov, 0, sizeof(m_pSliceVdov));
@@ -1270,6 +1296,7 @@ public:
     ~Vc7HevcMft()
     {
         (void)Shutdown();
+        ClearReadyQueueLocked();
         if (m_pBridge) {
             m_pBridge->MarkShutdown();
             m_pBridge->Release();
@@ -1738,7 +1765,9 @@ public:
         if (!pType) {
             if ((dwFlags & MFT_SET_TYPE_TEST_ONLY) == 0u) {
                 if (m_pOutputType) { m_pOutputType->Release(); m_pOutputType = NULL; }
-                m_bOutputTypeSet = FALSE;
+                m_bOutputTypeSet    = FALSE;
+                m_OutputCodedWidth  = 0u;
+                m_OutputCodedHeight = 0u;
             }
             LeaveCriticalSection(&m_Lock);
             return S_OK;
@@ -1798,9 +1827,11 @@ public:
         }
 
         if (m_pOutputType) m_pOutputType->Release();
-        m_pOutputType    = cloned;
-        m_bOutputTypeSet = TRUE;
-        m_OutputSubtype  = sub;
+        m_pOutputType       = cloned;
+        m_bOutputTypeSet    = TRUE;
+        m_OutputSubtype     = sub;
+        m_OutputCodedWidth  = m_CodedWidth;
+        m_OutputCodedHeight = m_CodedHeight;
 
         BOOL wasPendingFmtChange = m_PendingFormatChange;
         m_PendingFormatChange = FALSE;
@@ -1976,7 +2007,10 @@ public:
                 InterlockedExchange(&m_pBridge->DeferredNeedInput, 0);
             }
             DrainReorderBufferLocked();
-            if (m_ReadyCount == 0u && !m_PendingFormatChange) {
+            if (CountDpbOutputNeededLocked() == 0u) {
+                ResetPostDrainStreamRefsLocked();
+            }
+            if (m_ReadyCount == 0u && CountDpbOutputNeededLocked() == 0u && !m_PendingFormatChange) {
                 m_bDraining = FALSE;
                 if (m_pEventQueue) {
                     (void)m_pEventQueue->QueueEventParamVar(
@@ -2059,6 +2093,13 @@ public:
         if (SUCCEEDED(hr) && rawPtr && rawLen > 0u) {
             hr = ProcessCompressedAccessUnitLocked(rawPtr, (UINT32)rawLen, hasTime, sampleTime, hasDur, sampleDur);
             (void)contigBuf->Unlock();
+        } else if (SUCCEEDED(hr)) {
+            (void)contigBuf->Unlock();
+        } else {
+            /* Keep async NeedInput armed on unreadable/empty buffers so pipeline does not stall */
+            if (m_bStreaming && !m_bDraining && !m_bEndOfStream && !m_PendingFormatChange) {
+                RequestNextInputLocked();
+            }
         }
         contigBuf->Release();
 
@@ -2089,10 +2130,22 @@ public:
         }
 
         if (m_PendingFormatChange) {
-            pOutputSamples[0].dwStatus = MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS;
-            *pdwStatus                 = MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS;
-            LeaveCriticalSection(&m_Lock);
-            return MF_E_TRANSFORM_STREAM_CHANGE;
+            BOOL canDrainPreSwitchFrame = FALSE;
+            if (m_bOutputTypeSet && m_ReadyCount > 0u) {
+                const Vc7ReadyFrame &headRf = m_ReadyQueue[m_ReadyHead];
+                GUID headSub = (headRf.BitDepth == 10u) ? MFVideoFormat_P010 : MFVideoFormat_NV12;
+                if (headRf.Width == m_OutputCodedWidth &&
+                    headRf.Height == m_OutputCodedHeight &&
+                    IsEqualGUID(headSub, m_OutputSubtype)) {
+                    canDrainPreSwitchFrame = TRUE;
+                }
+            }
+            if (!canDrainPreSwitchFrame) {
+                pOutputSamples[0].dwStatus = MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS;
+                *pdwStatus                 = MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS;
+                LeaveCriticalSection(&m_Lock);
+                return MF_E_TRANSFORM_STREAM_CHANGE;
+            }
         }
 
         if (!m_bOutputTypeSet) {
@@ -2106,9 +2159,10 @@ public:
         }
 
         Vc7ReadyFrame rf = m_ReadyQueue[m_ReadyHead];
+        m_ReadyQueue[m_ReadyHead].pDpbTex = NULL;
         m_ReadyHead = (m_ReadyHead + 1u) % VC7_MFT_MAX_READY_QUEUE;
         m_ReadyCount--;
-        if (rf.SliceIdx < m_DpbPoolSize) {
+        if (rf.PoolGen == m_PoolGeneration && rf.SliceIdx < m_DpbPoolSize) {
             m_Dpb[rf.SliceIdx].InReadyQueue = FALSE;
         }
 
@@ -2123,16 +2177,28 @@ public:
                 pOutputSamples[0].pSample = outSample;
             }
         }
+        if (rf.pDpbTex) {
+            rf.pDpbTex->Release();
+            rf.pDpbTex = NULL;
+        }
 
         if (rf.HasMarkerAfter) {
             QueueMarkerEventLocked(rf.MarkerContext);
         }
 
-        if (m_bDraining && m_ReadyCount == 0u && !m_PendingFormatChange) {
-            m_bDraining = FALSE;
-            if (m_pEventQueue) {
-                (void)m_pEventQueue->QueueEventParamVar(
-                    METransformDrainComplete, GUID_NULL, S_OK, NULL);
+        if (m_bDraining) {
+            if (CountDpbOutputNeededLocked() > 0u) {
+                DrainReorderBufferLocked();
+                if (CountDpbOutputNeededLocked() == 0u) {
+                    ResetPostDrainStreamRefsLocked();
+                }
+            }
+            if (m_ReadyCount == 0u && CountDpbOutputNeededLocked() == 0u && !m_PendingFormatChange) {
+                m_bDraining = FALSE;
+                if (m_pEventQueue) {
+                    (void)m_pEventQueue->QueueEventParamVar(
+                        METransformDrainComplete, GUID_NULL, S_OK, NULL);
+                }
             }
         } else {
             MaybeQueueDeferredNeedInputLocked();
@@ -2187,7 +2253,7 @@ private:
             m_bShutdown || !m_pEventQueue || !m_pBridge) {
             return;
         }
-        if (m_ReadyCount + 4u >= VC7_MFT_MAX_READY_QUEUE ||
+        if (m_ReadyCount >= 8u ||
             CountAvailableDpbSlicesLocked() < 2u) {
             InterlockedExchange(&m_pBridge->DeferredNeedInput, 1);
             return;
@@ -2217,10 +2283,22 @@ private:
         }
     }
 
+    void ClearReadyQueueLocked(void)
+    {
+        for (UINT32 i = 0u; i < VC7_MFT_MAX_READY_QUEUE; ++i) {
+            if (m_ReadyQueue[i].pDpbTex) {
+                m_ReadyQueue[i].pDpbTex->Release();
+                m_ReadyQueue[i].pDpbTex = NULL;
+            }
+        }
+        memset(m_ReadyQueue, 0, sizeof(m_ReadyQueue));
+        m_ReadyHead  = 0u;
+        m_ReadyCount = 0u;
+    }
+
     void FlushStreamStateLocked(void)
     {
-        m_ReadyHead           = 0u;
-        m_ReadyCount          = 0u;
+        ClearReadyQueueLocked();
         m_bDraining           = FALSE;
         m_bEndOfStream        = FALSE;
         m_PendingFormatChange = FALSE;
@@ -2232,6 +2310,7 @@ private:
         m_PrevTid0PocLsb      = 0;
         m_PrevTid0PocMsb      = 0;
         m_SkipRaslBeforePoc   = MININT32;
+        m_NextFallbackPts     = 0ll;
         m_OutputEpoch++;
 
         for (UINT32 i = 0u; i < VC7_MFT_MAX_DPB_POOL; ++i) {
@@ -2350,6 +2429,9 @@ private:
             m_pStagingTex->Release();
             m_pStagingTex = NULL;
         }
+        m_StagingWidth    = 0u;
+        m_StagingHeight   = 0u;
+        m_StagingBitDepth = 0u;
         if (m_pDpbTex) {
             m_pDpbTex->Release();
             m_pDpbTex = NULL;
@@ -2440,6 +2522,11 @@ private:
 
     HRESULT EnsureInternalVc7DeviceLocked(ID3D11Device **ppDev, ID3D11DeviceContext **ppCtx)
     {
+        if (m_pInternalDev && FAILED(m_pInternalDev->GetDeviceRemovedReason())) {
+            ClearReadyQueueLocked();
+            ReleaseDecoderResourcesLocked();
+            ReleaseInternalDeviceLocked();
+        }
         if (!m_pInternalDev || !m_pInternalCtx) {
             IDXGIFactory1 *fac = NULL;
             HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&fac);
@@ -2491,6 +2578,7 @@ private:
         if (m_pDxgiManager) {
             HRESULT hrTest = m_pDxgiManager->TestDevice(m_hDxgiDevice);
             if (hrTest == MF_E_DXGI_NEW_VIDEO_DEVICE || FAILED(hrTest)) {
+                ClearReadyQueueLocked();
                 ReleaseDecoderResourcesLocked();
                 if (m_hDxgiDevice) {
                     (void)m_pDxgiManager->CloseDeviceHandle(m_hDxgiDevice);
@@ -2545,8 +2633,17 @@ private:
         UINT32 BitDepth,
         UINT32 SpsMaxDpb)
     {
+        UINT32 poolSlices = SpsMaxDpb + 10u;
+        if (poolSlices < 16u) {
+            poolSlices = 16u;
+        }
+        if (poolSlices > VC7_MFT_MAX_DPB_POOL) {
+            poolSlices = VC7_MFT_MAX_DPB_POOL;
+        }
+
         if (m_pVideoDecoder && m_pDpbTex &&
-            m_DecoderWidth == Width && m_DecoderHeight == Height && m_DecoderBitDepth == BitDepth) {
+            m_DecoderWidth == Width && m_DecoderHeight == Height &&
+            m_DecoderBitDepth == BitDepth && m_DpbPoolSize >= poolSlices) {
             return S_OK;
         }
 
@@ -2595,11 +2692,9 @@ private:
             return FAILED(hr) ? hr : E_FAIL;
         }
 
-        /* Slices 1..15 are lazily backed on first decode use in KMD, so advertising all 16
-         * DPB slots gives B-pyramid reorder + async IMFSourceReader/EVR display queues full
-         * headroom without pre-allocating unused contiguous DRAM. */
-        (void)SpsMaxDpb;
-        UINT32 poolSlices = VC7_MFT_MAX_DPB_POOL;
+        /* Slices 1..N-1 are lazily backed on first decode use in KMD; sizing poolSlices to
+         * clamp(SpsMaxDpb + 10, 16, 28) gives B-pyramid reorder + async display queues full
+         * headroom while avoiding >350 MB of unnecessary <38-bit contiguous slice churn on 4K10. */
 
         D3D11_TEXTURE2D_DESC td;
         memset(&td, 0, sizeof(td));
@@ -2672,7 +2767,9 @@ private:
         GUID reqSubtype = (newDepth == 10u) ? MFVideoFormat_P010 : MFVideoFormat_NV12;
         BOOL fmtChanged = FALSE;
         if (m_bOutputTypeSet) {
-            if (newW != m_CodedWidth || newH != m_CodedHeight ||
+            UINT32 curW = (m_OutputCodedWidth  > 0u) ? m_OutputCodedWidth  : m_CodedWidth;
+            UINT32 curH = (m_OutputCodedHeight > 0u) ? m_OutputCodedHeight : m_CodedHeight;
+            if (newW != curW || newH != curH ||
                 !IsEqualGUID(m_OutputSubtype, reqSubtype)) {
                 fmtChanged = TRUE;
             }
@@ -2699,7 +2796,7 @@ private:
             (void)ParseVpsNal(Ptr, Len, m_Vps);
         } else if (NalType == 33u) {
             UINT32 parsedSpsId = 0u;
-            if (ParseSpsNal(Ptr, Len, m_Sps, &parsedSpsId)) {
+            if (ParseSpsNal(Ptr, Len, m_Sps, &m_ScratchSps, &parsedSpsId)) {
                 ApplyActiveSpsGeometryLocked(parsedSpsId);
             }
         } else if (NalType == 34u) {
@@ -2850,13 +2947,11 @@ private:
     /* ==================== ITU-T §C.5.2.2 DPB Bumping & Reorder Queue ==================== */
     void PushSliceToReadyQueueLocked(UINT32 SliceIdx)
     {
-        if (SliceIdx >= m_DpbPoolSize || !m_Dpb[SliceIdx].OutputNeeded) {
+        if (SliceIdx >= m_DpbPoolSize || !m_Dpb[SliceIdx].OutputNeeded || !m_pDpbTex ||
+            m_ReadyCount >= VC7_MFT_MAX_READY_QUEUE) {
             return;
         }
         m_Dpb[SliceIdx].OutputNeeded = FALSE;
-        if (m_ReadyCount >= VC7_MFT_MAX_READY_QUEUE) {
-            return;
-        }
 
         LONGLONG pts = m_Dpb[SliceIdx].SampleTime;
         LONGLONG dur = m_Dpb[SliceIdx].SampleDuration;
@@ -2873,6 +2968,13 @@ private:
 
         UINT32 tail = (m_ReadyHead + m_ReadyCount) % VC7_MFT_MAX_READY_QUEUE;
         Vc7ReadyFrame &rf     = m_ReadyQueue[tail];
+        if (rf.pDpbTex) {
+            rf.pDpbTex->Release();
+            rf.pDpbTex = NULL;
+        }
+        rf.pDpbTex            = m_pDpbTex;
+        rf.pDpbTex->AddRef();
+        rf.PoolGen            = m_PoolGeneration;
         rf.SliceIdx           = SliceIdx;
         rf.Width              = m_DecoderWidth;
         rf.Height             = m_DecoderHeight;
@@ -2895,6 +2997,9 @@ private:
 
     BOOL BumpEarliestOutputPictureLocked(void)
     {
+        if (m_ReadyCount >= VC7_MFT_MAX_READY_QUEUE) {
+            return FALSE;
+        }
         UINT32 bestIdx = 0xFFFFFFFFu;
         for (UINT32 i = 0u; i < m_DpbPoolSize; ++i) {
             if (!m_Dpb[i].OutputNeeded) continue;
@@ -2915,6 +3020,20 @@ private:
     void DrainReorderBufferLocked(void)
     {
         while (BumpEarliestOutputPictureLocked()) {
+        }
+    }
+
+    void ResetPostDrainStreamRefsLocked(void)
+    {
+        m_HasPrevTid0       = FALSE;
+        m_PrevTid0PocLsb    = 0;
+        m_PrevTid0PocMsb    = 0;
+        m_SkipRaslBeforePoc = MININT32;
+        m_OutputEpoch++;
+        for (UINT32 i = 0u; i < VC7_MFT_MAX_DPB_POOL; ++i) {
+            m_Dpb[i].IsRef      = FALSE;
+            m_Dpb[i].IsLongTerm = FALSE;
+            /* InReadyQueue and Bridge->DisplayRefs stay intact for queued frames */
         }
     }
 
@@ -2967,7 +3086,7 @@ private:
         BOOL HasSampleDuration,
         LONGLONG SampleDuration)
     {
-        HevcNalSpan spans[VC7_MFT_MAX_NALUS_PER_AU];
+        HevcNalSpan *spans = m_NalSpans;
         UINT32 nalCount = 0u;
 
         BOOL startsWith4ByteSc = (Len >= 4u && Buf[0] == 0u && Buf[1] == 0u &&
@@ -2988,7 +3107,7 @@ private:
             return S_OK;
         }
 
-        HevcNalSpan vclSlices[VC7_MFT_MAX_FRAME_SLICES];
+        HevcNalSpan *vclSlices = m_VclSlices;
         UINT32 vclCount = 0u;
         for (UINT32 i = 0u; i < nalCount; ++i) {
             UINT32 nt = spans[i].NalType;
@@ -3074,23 +3193,42 @@ private:
             m_HasPrevTid0    = TRUE;
         }
 
-        /* 2. Acquire VideoCore VII D3D11Device & ensure decoder + SAND128 DPB pool are ready */
-        ID3D11Device *dev = NULL;
-        ID3D11DeviceContext *ctx = NULL;
-        BOOL unlockMgr = FALSE;
-        HRESULT hr = AcquireD3dDeviceLocked(&dev, &ctx, &unlockMgr);
-        if (FAILED(hr)) {
-            return hr;
-        }
-
+        /* 2. Ensure decoder + SAND128 DPB pool are initialized; on steady-state frames skip
+         *    IMFDXGIDeviceManager::LockDevice until CPU RPS/DPB/PicParams setup completes so
+         *    IMFMediaEngine::TransferVideoFrame on the render thread never stalls behind CPU prep. */
         UINT32 maxSubIdx  = sps.MaxSubLayersMinus1;
         UINT32 spsMaxDpb  = sps.MaxDecPicBufferingMinus1[maxSubIdx] + 1u;
         UINT32 maxReorder = sps.MaxNumReorderPics[maxSubIdx];
+        UINT32 reqPoolSlices = spsMaxDpb + 10u;
+        if (reqPoolSlices < 16u) reqPoolSlices = 16u;
+        if (reqPoolSlices > VC7_MFT_MAX_DPB_POOL) reqPoolSlices = VC7_MFT_MAX_DPB_POOL;
 
-        hr = EnsureDecoderAndDpbReadyLocked(dev, m_CodedWidth, m_CodedHeight, m_BitDepth, spsMaxDpb);
-        if (FAILED(hr)) {
-            ReleaseAcquiredD3dDeviceLocked(dev, ctx, unlockMgr);
-            return hr;
+        BOOL d3dHealthy = FALSE;
+        if (m_pDxgiManager) {
+            d3dHealthy = (m_hDxgiDevice != NULL && SUCCEEDED(m_pDxgiManager->TestDevice(m_hDxgiDevice)))
+                ? TRUE : FALSE;
+        } else if (m_pInternalDev) {
+            d3dHealthy = SUCCEEDED(m_pInternalDev->GetDeviceRemovedReason()) ? TRUE : FALSE;
+        }
+        BOOL poolReady = (d3dHealthy && m_pVideoDecoder != NULL && m_pDpbTex != NULL &&
+                          m_DecoderWidth == m_CodedWidth && m_DecoderHeight == m_CodedHeight &&
+                          m_DecoderBitDepth == m_BitDepth && m_DpbPoolSize >= reqPoolSlices)
+            ? TRUE : FALSE;
+
+        if (!poolReady) {
+            ID3D11Device *initDev = NULL;
+            ID3D11DeviceContext *initCtx = NULL;
+            BOOL initUnlock = FALSE;
+            HRESULT hrInit = AcquireD3dDeviceLocked(&initDev, &initCtx, &initUnlock);
+            if (FAILED(hrInit)) {
+                return hrInit;
+            }
+            hrInit = EnsureDecoderAndDpbReadyLocked(
+                initDev, m_CodedWidth, m_CodedHeight, m_BitDepth, spsMaxDpb);
+            ReleaseAcquiredD3dDeviceLocked(initDev, initCtx, initUnlock);
+            if (FAILED(hrInit)) {
+                return hrInit;
+            }
         }
 
         /* 3. ITU-T §8.3.2 Reference Picture Set (RPS) marking & RefPicList construction */
@@ -3173,7 +3311,6 @@ private:
 
         UINT32 dstSlice = AllocateFreeDpbSliceLocked();
         if (dstSlice >= m_DpbPoolSize) {
-            ReleaseAcquiredD3dDeviceLocked(dev, ctx, unlockMgr);
             return E_OUTOFMEMORY;
         }
 
@@ -3293,7 +3430,37 @@ private:
         }
         pp.StatusReportFeedbackNumber = (m_StatusFeedback++ | 1u);
 
-        /* 5. Submit PictureParams + optional QMatrix + SliceControl + Bitstream via ID3D11VideoContext */
+        /* 5. Acquire D3D11Device solely around ID3D11VideoContext submission (minimal LockDevice hold) */
+        ID3D11Device *dev = NULL;
+        ID3D11DeviceContext *ctx = NULL;
+        BOOL unlockMgr = FALSE;
+        HRESULT hr = AcquireD3dDeviceLocked(&dev, &ctx, &unlockMgr);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (!m_pVideoDecoder || !m_pDpbTex ||
+            dstSlice >= m_DpbPoolSize || dstSlice >= VC7_MFT_MAX_DPB_POOL ||
+            !m_pSliceVdov[dstSlice]) {
+            hr = EnsureDecoderAndDpbReadyLocked(dev, m_CodedWidth, m_CodedHeight, m_BitDepth, spsMaxDpb);
+            if (SUCCEEDED(hr)) {
+                dstSlice = AllocateFreeDpbSliceLocked();
+                pp.CurrPic.Index7Bits = (UCHAR)dstSlice;
+                for (UINT32 i = 0u; i < 15u; ++i) {
+                    pp.RefPicList[i].bPicEntry = 0xFFu;
+                }
+                for (UINT32 i = 0u; i < 8u; ++i) {
+                    pp.RefPicSetStCurrBefore[i] = 0xFFu;
+                    pp.RefPicSetStCurrAfter[i]  = 0xFFu;
+                    pp.RefPicSetLtCurr[i]       = 0xFFu;
+                }
+            }
+            if (FAILED(hr) || dstSlice >= m_DpbPoolSize || dstSlice >= VC7_MFT_MAX_DPB_POOL ||
+                !m_pSliceVdov[dstSlice]) {
+                ReleaseAcquiredD3dDeviceLocked(dev, ctx, unlockMgr);
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+        }
+
         ID3D11VideoContext *vctx = NULL;
         hr = ctx->QueryInterface(__uuidof(ID3D11VideoContext), (void **)&vctx);
         if (FAILED(hr) || !vctx) {
@@ -3345,25 +3512,27 @@ private:
                 }
             }
 
-            /* Bitstream + Slice Control */
-            DXVA_Slice_HEVC_Short sliceShort[VC7_MFT_MAX_FRAME_SLICES];
+            /* Bitstream + Slice Control (stored in Vc7HevcMft member to keep worker stack < 2 KB) */
+            DXVA_Slice_HEVC_Short *sliceShort = m_SliceShort;
             UINT32 writtenSlices = 0u;
             UINT32 totalBsBytes  = 0u;
 
             if (SUCCEEDED(hr)) {
                 hr = vctx->GetDecoderBuffer(m_pVideoDecoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
                                             &bufSz, &pBuf);
-                if (SUCCEEDED(hr) && pBuf) {
+                if (SUCCEEDED(hr) && pBuf && bufSz >= 3u) {
                     UINT8 *dstBs = (UINT8 *)pBuf;
-                    for (UINT32 si = 0u; si < vclCount; ++si) {
-                        UINT32 chunkBytes = 3u + vclSlices[si].Len;
-                        if (totalBsBytes + chunkBytes > bufSz) {
+                    for (UINT32 si = 0u; si < vclCount && writtenSlices < VC7_MFT_MAX_FRAME_SLICES; ++si) {
+                        UINT32 nalLen = vclSlices[si].Len;
+                        if (totalBsBytes > bufSz || 3u > (bufSz - totalBsBytes) ||
+                            nalLen > (bufSz - totalBsBytes - 3u)) {
                             break;
                         }
+                        UINT32 chunkBytes = 3u + nalLen;
                         dstBs[totalBsBytes + 0u] = 0x00u;
                         dstBs[totalBsBytes + 1u] = 0x00u;
                         dstBs[totalBsBytes + 2u] = 0x01u;
-                        memcpy(dstBs + totalBsBytes + 3u, vclSlices[si].Ptr, vclSlices[si].Len);
+                        memcpy(dstBs + totalBsBytes + 3u, vclSlices[si].Ptr, nalLen);
 
                         sliceShort[writtenSlices].BSNALunitDataLocation = totalBsBytes;
                         sliceShort[writtenSlices].SliceBytesInBuffer    = chunkBytes;
@@ -3380,6 +3549,10 @@ private:
                         bds[numBufs].DataSize   = totalBsBytes;
                         numBufs++;
                     }
+                } else if (SUCCEEDED(hr)) {
+                    (void)vctx->ReleaseDecoderBuffer(m_pVideoDecoder,
+                                                     D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
+                    hr = E_OUTOFMEMORY;
                 }
             }
 
@@ -3411,6 +3584,13 @@ private:
         vctx->Release();
         ReleaseAcquiredD3dDeviceLocked(dev, ctx, unlockMgr);
         if (FAILED(hr)) {
+            if (IsMftDeviceLostHr(hr)) {
+                ClearReadyQueueLocked();
+                ReleaseDecoderResourcesLocked();
+                if (!m_pDxgiManager) {
+                    ReleaseInternalDeviceLocked();
+                }
+            }
             return hr;
         }
 
@@ -3442,7 +3622,8 @@ private:
     HRESULT BuildOutputSampleForSliceLocked(const Vc7ReadyFrame *Rf, IMFSample **ppSample)
     {
         *ppSample = NULL;
-        if (!m_pDpbTex || Rf->SliceIdx >= m_DpbPoolSize) {
+        ID3D11Texture2D *dpbTex = Rf->pDpbTex ? Rf->pDpbTex : m_pDpbTex;
+        if (!dpbTex || Rf->SliceIdx >= VC7_MFT_MAX_DPB_POOL) {
             return E_UNEXPECTED;
         }
 
@@ -3452,7 +3633,7 @@ private:
         if (m_pDxgiManager != NULL) {
             /* Zero-copy D3D11 Texture2DArray slice wrapped in MFCreateVideoSampleFromSurface */
             IMFMediaBuffer *dxgiBuf = NULL;
-            hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), m_pDpbTex,
+            hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), dpbTex,
                                            Rf->SliceIdx, FALSE, &dxgiBuf);
             if (FAILED(hr) || !dxgiBuf) {
                 return FAILED(hr) ? hr : E_FAIL;
@@ -3474,12 +3655,12 @@ private:
                 return hr;
             }
 
-            /* Track downstream display lifetime lock-free so active scanout/VP slices are never overwritten */
+            /* Track downstream display lifetime lock-free for active-generation DPB slices */
             IMFTrackedSample *tracked = NULL;
-            if (m_pBridge &&
+            if (m_pBridge && Rf->PoolGen == m_PoolGeneration &&
                 SUCCEEDED(sample->QueryInterface(__uuidof(IMFTrackedSample), (void **)&tracked)) && tracked) {
                 Vc7SliceReleaseCallback *cb = Vc7SliceReleaseCallback::Create(
-                    m_pBridge, m_PoolGeneration, Rf->SliceIdx);
+                    m_pBridge, Rf->PoolGen, Rf->SliceIdx);
                 if (cb) {
                     InterlockedIncrement(&m_pBridge->DisplayRefs[Rf->SliceIdx]);
                     if (FAILED(tracked->SetAllocator(cb, NULL))) {
@@ -3498,6 +3679,16 @@ private:
             if (FAILED(hr)) return hr;
 
             DXGI_FORMAT dxgiFmt = (Rf->BitDepth == 10u) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+            if (m_pStagingTex &&
+                (m_StagingWidth != Rf->Width ||
+                 m_StagingHeight != Rf->Height ||
+                 m_StagingBitDepth != Rf->BitDepth)) {
+                m_pStagingTex->Release();
+                m_pStagingTex     = NULL;
+                m_StagingWidth    = 0u;
+                m_StagingHeight   = 0u;
+                m_StagingBitDepth = 0u;
+            }
             if (!m_pStagingTex) {
                 D3D11_TEXTURE2D_DESC sd;
                 memset(&sd, 0, sizeof(sd));
@@ -3510,6 +3701,11 @@ private:
                 sd.Usage            = D3D11_USAGE_STAGING;
                 sd.CPUAccessFlags   = D3D11_CPU_ACCESS_READ;
                 hr = dev->CreateTexture2D(&sd, NULL, &m_pStagingTex);
+                if (SUCCEEDED(hr) && m_pStagingTex) {
+                    m_StagingWidth    = Rf->Width;
+                    m_StagingHeight   = Rf->Height;
+                    m_StagingBitDepth = Rf->BitDepth;
+                }
             }
 
             UINT32 rowBytes = (Rf->BitDepth == 10u) ? (Rf->Width * 2u) : Rf->Width;
@@ -3520,7 +3716,7 @@ private:
             }
             if (SUCCEEDED(hr) && memBuf && m_pStagingTex) {
                 ctx->CopySubresourceRegion(m_pStagingTex, 0u, 0u, 0u, 0u,
-                                           m_pDpbTex, Rf->SliceIdx, NULL);
+                                           dpbTex, Rf->SliceIdx, NULL);
                 D3D11_MAPPED_SUBRESOURCE mr;
                 memset(&mr, 0, sizeof(mr));
                 hr = ctx->Map(m_pStagingTex, 0u, D3D11_MAP_READ, 0u, &mr);
@@ -3588,12 +3784,18 @@ private:
     BOOL                          m_bOutputTypeSet;
     GUID                          m_InputSubtype;
     GUID                          m_OutputSubtype;
+    UINT32                        m_OutputCodedWidth;
+    UINT32                        m_OutputCodedHeight;
 
     BOOL                          m_HasHvccConfig;
     UINT32                        m_NalLengthSize;
     HevcVps                       m_Vps[16];
     HevcSps                       m_Sps[16];
+    HevcSps                       m_ScratchSps;
     HevcPps                       m_Pps[64];
+    HevcNalSpan                   m_NalSpans[VC7_MFT_MAX_NALUS_PER_AU];
+    HevcNalSpan                   m_VclSlices[VC7_MFT_MAX_FRAME_SLICES];
+    DXVA_Slice_HEVC_Short         m_SliceShort[VC7_MFT_MAX_FRAME_SLICES];
     UINT32                        m_ActiveSpsId;
 
     UINT32                        m_CodedWidth;
@@ -3629,6 +3831,9 @@ private:
     ID3D11Device                 *m_pInternalDev;
     ID3D11DeviceContext          *m_pInternalCtx;
     ID3D11Texture2D              *m_pStagingTex;
+    UINT32                        m_StagingWidth;
+    UINT32                        m_StagingHeight;
+    UINT32                        m_StagingBitDepth;
 
     ID3D11VideoDecoder           *m_pVideoDecoder;
     ID3D11Texture2D              *m_pDpbTex;

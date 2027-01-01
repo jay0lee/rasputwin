@@ -38,6 +38,13 @@ typedef LONG NTSTATUS;
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifndef D3DDDIERR_DEVICEREMOVED
+#define D3DDDIERR_DEVICEREMOVED ((HRESULT)0x88760870L)
+#endif
+#ifndef DXGI_DDI_ERR_WASSTILLDRAWING
+#define DXGI_DDI_ERR_WASSTILLDRAWING ((HRESULT)0x887A000AL)
+#endif
+
 #include "vc7_abi.h"
 #include "vc7v3d.h"
 
@@ -74,16 +81,18 @@ extern "C" {
 #define VC7_UMD_MAX_HEVC_DPB_SLICES 128u
 #define VC7_UMD_HEVC_RING_SLOTS     4u
 
-#define VC7_UMD_RING_SLOTS          8u
-#define VC7_UMD_CMD_BO_BYTES        (64u * 1024u)              /* 64 KB command stream BO per slot */
-#define VC7_UMD_ARENA_INIT_BYTES    (512u * 1024u)             /* 512 KB initial WC arena BO per slot (4 MB/device) */
-#define VC7_UMD_ARENA_MID_BYTES     (4u * 1024u * 1024u)       /* 4 MB mid-tier WC arena on first overflow */
-#define VC7_UMD_ARENA_MAX_BYTES     (24u * 1024u * 1024u)      /* 24 MB max WC arena (zero mid-frame flush on 1000+ fish) */
-#define VC7_UMD_ARENA_BO_BYTES      VC7_UMD_ARENA_INIT_BYTES
-#define VC7_UMD_QMA_BO_BYTES        (2u * 1024u * 1024u)       /* 2 MB lazy tile alloc BO (backed by 16 MB KMD INT_OUTOMEM pool) */
-#define VC7_UMD_QTS_INIT_BYTES      (256u * 1024u)             /* 256 KB lazy TSDA BO (grows to 1 MB only for >2048^2 RTs) */
-#define VC7_UMD_QTS_BO_BYTES        VC7_UMD_QTS_INIT_BYTES
-#define VC7_UMD_SHADER_SLAB_BYTES   (512u * 1024u)             /* 512 KB persistent QPU code slab (chains on demand) */
+#define VC7_UMD_RING_SLOTS              8u
+#define VC7_UMD_RING_EAGER_ARENAS       2u                         /* Eagerly alloc slots 0..1; lazy-alloc 2..7 on demand */
+#define VC7_UMD_CMD_BO_BYTES            (64u * 1024u)              /* 64 KB command stream BO per slot */
+#define VC7_UMD_ARENA_INIT_BYTES        (512u * 1024u)             /* 512 KB initial WC arena BO per slot */
+#define VC7_UMD_ARENA_MID_BYTES         (4u * 1024u * 1024u)       /* 4 MB mid-tier WC arena on first overflow */
+#define VC7_UMD_ARENA_MAX_BYTES         (24u * 1024u * 1024u)      /* 24 MB max WC arena (zero mid-frame flush on 1000+ fish) */
+#define VC7_UMD_ARENA_BO_BYTES          VC7_UMD_ARENA_INIT_BYTES
+#define VC7_UMD_QMA_BO_BYTES            (2u * 1024u * 1024u)       /* 2 MB lazy tile alloc BO (backed by 16 MB KMD INT_OUTOMEM pool) */
+#define VC7_UMD_QTS_INIT_BYTES          (256u * 1024u)             /* 256 KB lazy TSDA BO (grows to 1 MB only for >2048^2 RTs) */
+#define VC7_UMD_QTS_BO_BYTES            VC7_UMD_QTS_INIT_BYTES
+#define VC7_UMD_SHADER_SLAB_INIT_BYTES  (128u * 1024u)             /* 128 KB initial QPU code slab (~150-400 shaders/proc) */
+#define VC7_UMD_SHADER_SLAB_BYTES       (512u * 1024u)             /* 512 KB overflow QPU code slab (chains on demand) */
 #define VC7_UMD_QUERY_POOL_BYTES    (64u * 1024u)              /* 64 KB cached query pool (1024 x 64B slots) */
 #define VC7_UMD_QUERY_SLOT_BYTES    64u
 #define VC7_UMD_QUERY_SLOT_COUNT    (VC7_UMD_QUERY_POOL_BYTES / VC7_UMD_QUERY_SLOT_BYTES)
@@ -103,9 +112,16 @@ extern "C" {
 #define VC7_DUMMY_UBO_ZERO_OFF      4096u  /* 64 KB zeroed UBO fallback for unbound/OOB CB reads */
 #define VC7_UMD_MAX_PENDING_CLEARS  32u
 
-#define VC7_UMD_CACHE_BUCKETS       256u
-#define VC7_UMD_VARIANT_CACHE_SIZE  64u
-#define VC7_UMD_CACHE_SCHEMA_VER    0x00010009UL
+#define VC7_UMD_CACHE_BUCKETS               256u
+#define VC7_UMD_VARIANT_CACHE_SIZE          256u
+#define VC7_UMD_VARIANT_CACHE_WAYS          4u
+#define VC7_UMD_CACHE_SCHEMA_VER            0x0001000AUL
+#define VC7_UMD_ADAPTER_PROG_MAX_ENTRIES    4096u
+#define VC7_UMD_ADAPTER_PROG_MAX_BYTES      (64ull * 1024ull * 1024ull)
+#define VC7_UMD_ADAPTER_STAGE_MAX_ENTRIES   2048u
+#define VC7_UMD_ADAPTER_STAGE_MAX_BYTES     (32ull * 1024ull * 1024ull)
+#define VC7_UMD_BUILTIN_FMT_SLOTS           64u
+#define VC7_UMD_VP_SHADER_KIND_COUNT        12u
 
 /* Pipeline state limits */
 #define VC7_UMD_MAX_VB_SLOTS        16u
@@ -179,7 +195,15 @@ typedef struct _VC7_STAGE_CACHE_ENTRY {
     VC7_BLAKE3_HASH                Key;
     UINT32                        *SpirvWords;
     UINT32                         WordCount;
+    BOOL                           HeapOwned;
 } VC7_STAGE_CACHE_ENTRY;
+
+typedef struct _VC7_ADAPTER_STAGE_ENTRY {
+    struct _VC7_ADAPTER_STAGE_ENTRY *Next;
+    VC7_BLAKE3_HASH                  Key;
+    UINT32                          *SpirvWords;
+    UINT32                           WordCount;
+} VC7_ADAPTER_STAGE_ENTRY;
 
 typedef struct _VC7_PROG_CACHE_ENTRY {
     struct _VC7_PROG_CACHE_ENTRY *Next;
@@ -214,6 +238,10 @@ typedef struct _VC7_ADAPTER_PROG_ENTRY {
 typedef struct _VC7_SHADER_CACHE_SESSION {
     D3DWDDM2_2DDI_HRTCACHESESSION hRtSession;
     BOOL                          Active;
+    BOOL                          ReadDisabled;
+    BOOL                          WriteDisabled;
+    UINT32                        ConsecutiveReadFails;
+    UINT32                        ConsecutiveWriteFails;
 } VC7_SHADER_CACHE_SESSION;
 
 typedef struct _VC7_SHADER_CACHE_STATS {
@@ -251,6 +279,11 @@ typedef struct _VC7_UMD_ADAPTER {
     BOOL                     ProgCacheEnabled;
     SRWLOCK                  ProgCacheLock;
     VC7_ADAPTER_PROG_ENTRY  *ProgCacheBuckets[VC7_UMD_CACHE_BUCKETS];
+    UINT32                   ProgCacheCount;
+    UINT64                   ProgCacheBytes;
+    VC7_ADAPTER_STAGE_ENTRY *StageCacheBuckets[VC7_UMD_CACHE_BUCKETS];
+    UINT32                   StageCacheCount;
+    UINT64                   StageCacheBytes;
 } VC7_UMD_ADAPTER;
 
 /* =========================================================================
@@ -292,6 +325,7 @@ typedef struct _VC7_UMD_RESOURCE {
     VOID                      *ActiveCpuPtr;
     UINT32                     ActiveRingSlot;
     BOOL                       ArenaRenamed;
+    UINT8                      TrackedRingSlotPlus1; /* 0 = untracked, 1..8 = Ring[slot] + 1 */
     struct _VC7_UMD_RESOURCE  *RenamedPrev;
     struct _VC7_UMD_RESOURCE  *RenamedNext;
     UINT32                     MapRefCount;
@@ -728,12 +762,15 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_SHADER_VARIANT_SLOT               VariantCache[VC7_UMD_VARIANT_CACHE_SIZE];
     UINT32                                VariantCacheVictim;
 
-    /* Lazily computed StageKeys for built-in Blit/Clear/VideoProcessor DXBC shaders */
+    /* Lazily computed StageKeys & O(1) lock-free direct caches for built-in Blit/Clear/VP shaders */
     BOOL                                  BuiltinKeysValid;
     VC7_BLAKE3_HASH                       BuiltinBlitVsKey;
     VC7_BLAKE3_HASH                       BuiltinBlitPsKey;
     VC7_BLAKE3_HASH                       BuiltinClearPsKey;
+    const VC7_PROG_CACHE_ENTRY           *BuiltinClearProgFast[VC7_UMD_BUILTIN_FMT_SLOTS];
+    const VC7_PROG_CACHE_ENTRY           *BuiltinBlitProgFast[VC7_UMD_BUILTIN_FMT_SLOTS];
     BOOL                                  VpKeysValid;
+    VC7_BLAKE3_HASH                       BuiltinVpVsKey;
     VC7_BLAKE3_HASH                       BuiltinVpNv12LinPsKey;
     VC7_BLAKE3_HASH                       BuiltinVpP010LinPsKey;
     VC7_BLAKE3_HASH                       BuiltinVpSand8PsKey;
@@ -746,6 +783,7 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_BLAKE3_HASH                       BuiltinDetileSand30UvPsKey;
     VC7_BLAKE3_HASH                       BuiltinUnpackYuy2YPsKey;
     VC7_BLAKE3_HASH                       BuiltinUnpackYuy2UvPsKey;
+    const VC7_PROG_CACHE_ENTRY           *VpProgFast[VC7_UMD_VP_SHADER_KIND_COUNT][VC7_UMD_BUILTIN_FMT_SLOTS];
 
     /* HEVC-WP5: Lazy Node 0 GPU VA window for Vc7CmdHevcDetileBind & DPB resource list */
     VC7_UMD_BO                            HevcDetileWinBo;
@@ -817,6 +855,7 @@ HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
 HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
 VOID    Vc7UmdYieldShortWait(VC7_UMD_DEVICE *Dev);
 
+HRESULT Vc7UmdEnsurePacketHeadroom(VC7_UMD_DEVICE *Dev, UINT32 NeededPackets);
 HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET *Packet);
 HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdle);
 HRESULT Vc7UmdFlushAndGrowArena(VC7_UMD_DEVICE *Dev, UINT32 MinNeededBytes);
@@ -852,6 +891,19 @@ VOID Vc7UmdShaderCacheComputeStageKey(
 );
 
 BOOL Vc7UmdShaderCacheGetOrTranslateDxbc(
+    VC7_SHADER_CACHE *Cache,
+    UINT32 StageTag,
+    const VOID *DxbcData,
+    UINT32 DxbcSize,
+    VC7_BLAKE3_HASH *OutStageKey,
+    const UINT32 **OutSpirvWords,
+    UINT32 *OutWordCount,
+    char *ErrBuf,
+    SIZE_T ErrBufSize
+);
+
+BOOL Vc7UmdShaderCacheGetOrTranslateDxbcEx(
+    VC7_UMD_ADAPTER *Adapter,
     VC7_SHADER_CACHE *Cache,
     UINT32 StageTag,
     const VOID *DxbcData,
@@ -949,10 +1001,51 @@ VOID APIENTRY Vc7SetShaderCacheSession(
  * Device Error & Helper Utilities
  * ========================================================================= */
 
+static inline BOOL Vc7UmdIsPendingHr(HRESULT Hr)
+{
+    return (Hr == E_PENDING || Hr == (HRESULT)0x00000103L /* STATUS_PENDING */) ? TRUE : FALSE;
+}
+
+static inline BOOL Vc7UmdIsDeviceRemovedHr(HRESULT Hr)
+{
+    return (Hr == D3DDDIERR_DEVICEREMOVED ||
+            Hr == (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */ ||
+            Hr == (HRESULT)0x887A0006L /* DXGI_ERROR_DEVICE_HUNG */ ||
+            Hr == (HRESULT)0x887A0007L /* DXGI_ERROR_DEVICE_RESET */ ||
+            Hr == (HRESULT)0x887A0020L /* DXGI_ERROR_DRIVER_INTERNAL_ERROR */ ||
+            Hr == (HRESULT)0xC00002B6L /* STATUS_DEVICE_REMOVED */ ||
+            Hr == (HRESULT)0xD00002B6L /* HRESULT_FROM_NT(STATUS_DEVICE_REMOVED) */ ||
+            Hr == (HRESULT)0xC01E0200L /* STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE */ ||
+            Hr == (HRESULT)0xD01E0200L /* HRESULT_FROM_NT(STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE) */ ||
+            Hr == (HRESULT)0xC01E0201L /* STATUS_GRAPHICS_ADAPTER_MUST_BE_RESET */ ||
+            Hr == (HRESULT)0xD01E0201L) ? TRUE : FALSE;
+}
+
+static inline HRESULT Vc7UmdNormalizeDdiError(VC7_UMD_DEVICE *Dev, HRESULT Hr)
+{
+    if (Vc7UmdIsDeviceRemovedHr(Hr)) {
+        if (Dev) {
+            Dev->DeviceLost = TRUE;
+        }
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+    if (Hr == E_INVALIDARG) {
+        return E_INVALIDARG;
+    }
+    if (Dev && Dev->DeviceLost) {
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+    if (Hr == DXGI_DDI_ERR_WASSTILLDRAWING || Hr == E_OUTOFMEMORY) {
+        return Hr;
+    }
+    return E_OUTOFMEMORY;
+}
+
 static inline VOID Vc7UmdSetError(VC7_UMD_DEVICE *Dev, HRESULT Hr)
 {
     if (Dev && Dev->UMCallbacks.pfnSetErrorCb) {
-        Dev->UMCallbacks.pfnSetErrorCb(Dev->hRTCoreLayer, Hr);
+        HRESULT normHr = Vc7UmdNormalizeDdiError(Dev, Hr);
+        Dev->UMCallbacks.pfnSetErrorCb(Dev->hRTCoreLayer, normHr);
     }
 }
 
@@ -1368,6 +1461,16 @@ HRESULT Vc7UmdGpuBlitSubresource(
     const D3D10_DDI_RECT *SrcRect,
     DXGI_DDI_MODE_ROTATION Rotate,
     BOOL LinearFilter,
+    BOOL PreserveRawBits
+);
+HRESULT Vc7UmdGpuBlitSubresourceRects(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *DstRes,
+    UINT32 DstSubresource,
+    VC7_UMD_RESOURCE *SrcRes,
+    UINT32 SrcSubresource,
+    _In_reads_(RectCount) const D3D10_DDI_RECT *Rects,
+    UINT32 RectCount,
     BOOL PreserveRawBits
 );
 

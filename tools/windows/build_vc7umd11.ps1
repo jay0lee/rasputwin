@@ -495,9 +495,6 @@ foreach ($src in $cppFiles) {
     )
     if ($Analyze -or $StrictAnalyze) {
         $clArgs += @("/analyze", "/analyze:external-")
-        if (-not $StrictAnalyze) {
-            $clArgs += "/analyze:WX-"
-        }
     }
     $clArgs += @(
         "/Fo$obj",

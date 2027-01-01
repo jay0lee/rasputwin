@@ -517,6 +517,23 @@ typedef struct _VC7_RESOURCE_BINDINGS {
     VC7_BOUND_TEXTURE Images[VC7_MAX_UAVS];
 } VC7_RESOURCE_BINDINGS;
 
+#define VC7_DRAW_DIRTY_CLIP       (1u << 0)
+#define VC7_DRAW_DIRTY_VIEWPORT   (1u << 1)
+#define VC7_DRAW_DIRTY_RASTER_DS  (1u << 2)
+#define VC7_DRAW_DIRTY_BLEND      (1u << 3)
+#define VC7_DRAW_DIRTY_SHADE_VCM  (1u << 4)
+#define VC7_DRAW_DIRTY_ALL        0x0000001Fu
+
+#define VC7_UNIF_CACHE_MAX_WORDS  64u
+
+typedef struct _VC7_UNIF_STREAM_CACHE {
+    bool                  Valid;
+    const VC7_QPU_BINARY *Bin;
+    uint32_t              GpuVa;
+    uint32_t              Count;
+    uint32_t              Words[VC7_UNIF_CACHE_MAX_WORDS];
+} VC7_UNIF_STREAM_CACHE;
+
 typedef struct _VC7_DRAW_CALL {
     const VC7_COMPILED_GRAPHICS *Program;
     uint32_t                     CoordCodeGpuVa;
@@ -554,6 +571,7 @@ typedef struct _VC7_DRAW_CALL {
     uint32_t                     StartInstance;
     bool                         PipelineClean;  /* Steps 1..6 unchanged since previous draw in Pass */
     bool                         AttrsClean;     /* Vertex attribute records unchanged since previous draw in Pass */
+    uint32_t                     StateDirtyMask; /* 0 = check all VC7_DRAW_DIRTY_*; nonzero = granular subset */
 } VC7_DRAW_CALL;
 
 typedef struct _VC7_PASS_BUILDER {
@@ -600,10 +618,26 @@ typedef struct _VC7_PASS_BUILDER {
     bool             HasVcmCache;
     uint32_t         LastVcmBin;
     uint32_t         LastVcmRen;
+    bool             HasIndexBuffer;
+    uint32_t         LastIndexBufferGpuVa;
+    uint32_t         LastIndexBufferSizeBytes;
     bool             HasAttrRecCache;
     uint32_t         LastAttrRecCount;
     const VC7_COMPILED_GRAPHICS *LastAttrRecProg;
     uint8_t          LastAttrRecBytes[VC7_MAX_VERTEX_ATTRIBS * 16];
+    bool             HasShaderRecCache;
+    uint32_t         LastShaderRecVa;
+    const VC7_COMPILED_GRAPHICS *LastShaderRecProg;
+    uint32_t         LastShaderRecCoordCodeVa;
+    uint32_t         LastShaderRecVsCodeVa;
+    uint32_t         LastShaderRecFsCodeVa;
+    uint32_t         LastShaderRecCoordUnifVa;
+    uint32_t         LastShaderRecVsUnifVa;
+    uint32_t         LastShaderRecFsUnifVa;
+    bool             LastShaderRecTurnOffEz;
+    uint32_t         LastShaderRecAttrCount;
+    VC7_UNIF_STREAM_CACHE LastUnif[3]; /* 0 = Coord, 1 = Vs, 2 = Fs */
+    uint32_t         ZeroUnifGpuVa;
     bool             HasResolveRt0;
     VC7_RT_DESC      ResolveRt0;
     uint32_t         SpillGpuVa;
