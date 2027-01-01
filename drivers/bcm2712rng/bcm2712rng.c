@@ -201,6 +201,10 @@ Bcm2712RngEvtPrepareHardware(
     }
 
     if (ctx->MmioVirt == NULL || ctx->MmioLength < RNG_MIN_WINDOW_BYTES) {
+        if (ctx->MmioVirt != NULL) {
+            MmUnmapIoSpace(ctx->MmioVirt, ctx->MmioLength);
+            ctx->MmioVirt = NULL;
+        }
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 

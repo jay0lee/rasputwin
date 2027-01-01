@@ -101,6 +101,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RP1_I2C_CONTEXT, Rp1I2cGetContext);
 typedef struct _RP1_I2C_CTL_CONTEXT {
     KSPIN_LOCK       Lock;
     PRP1_I2C_CONTEXT I2cCtx;
+    ULONG            RawClaimCount;
 } RP1_I2C_CTL_CONTEXT, *PRP1_I2C_CTL_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RP1_I2C_CTL_CONTEXT, Rp1I2cGetCtlContext);
@@ -1021,7 +1022,18 @@ Rp1I2cCtlEvtFileCreate(
         } else {
             status = Rp1I2cClaimBusPins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_I2C_RAW, ctx->ControllerIndex));
             if (NT_SUCCESS(status)) {
-                fctx->PinsClaimed = TRUE;
+                BOOLEAN keepClaim = FALSE;
+                KeAcquireSpinLock(&ctlCtx->Lock, &oldIrql);
+                if (ctlCtx->I2cCtx == ctx) {
+                    fctx->PinsClaimed = TRUE;
+                    ctlCtx->RawClaimCount++;
+                    keepClaim = TRUE;
+                }
+                KeReleaseSpinLock(&ctlCtx->Lock, oldIrql);
+                if (!keepClaim) {
+                    Rp1I2cReleaseBusPins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_I2C_RAW, ctx->ControllerIndex));
+                    status = STATUS_DEVICE_NOT_READY;
+                }
             }
         }
     }
@@ -1042,6 +1054,9 @@ Rp1I2cCtlEvtFileClose(
 
     KeAcquireSpinLock(&ctlCtx->Lock, &oldIrql);
     if (fctx->PinsClaimed && ctlCtx->I2cCtx != NULL) {
+        if (ctlCtx->RawClaimCount > 0UL) {
+            ctlCtx->RawClaimCount--;
+        }
         Rp1I2cReleaseBusPins(ctlCtx->I2cCtx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_I2C_RAW, ctlCtx->I2cCtx->ControllerIndex));
     }
     fctx->PinsClaimed = FALSE;
@@ -1278,6 +1293,7 @@ Rp1I2cEvtReleaseHardware(
 
     if (ctx->ControlDevice != NULL) {
         PRP1_I2C_CTL_CONTEXT ctlCtx = Rp1I2cGetCtlContext(ctx->ControlDevice);
+        ULONG rawClaims = 0UL;
         KIRQL oldIrql;
 
         if (ctx->ControlQueue != NULL) {
@@ -1285,10 +1301,14 @@ Rp1I2cEvtReleaseHardware(
             ctx->ControlQueue = NULL;
         }
         KeAcquireSpinLock(&ctlCtx->Lock, &oldIrql);
-        ctlCtx->I2cCtx = NULL;
+        rawClaims             = ctlCtx->RawClaimCount;
+        ctlCtx->RawClaimCount = 0UL;
+        ctlCtx->I2cCtx        = NULL;
         KeReleaseSpinLock(&ctlCtx->Lock, oldIrql);
 
-        Rp1I2cReleaseBusPins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_I2C_RAW, ctx->ControllerIndex));
+        for (ULONG r = 0UL; r < rawClaims; r++) {
+            Rp1I2cReleaseBusPins(ctx, RP1_PIN_OWNER_MAKE(RP1_PIN_BUS_I2C_RAW, ctx->ControllerIndex));
+        }
         WdfObjectDelete(ctx->ControlDevice);
         ctx->ControlDevice = NULL;
     }

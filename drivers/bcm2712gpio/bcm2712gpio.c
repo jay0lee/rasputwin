@@ -157,13 +157,14 @@ Bcm2712GpioSetPinLocked(
     iodir = GioRead32(Ctx, GIO_REG(bank, GIO_IODIR_OFFSET));
 
     if (IsOutput) {
+        if (High &&
+            (oden & bit) == 0UL &&
+            (iodir & bit) == 0UL &&
+            (data & bit) != 0UL) {
+            return;
+        }
         oden &= ~bit; /* totem-pole push-pull */
         if (High) {
-            if ((oden & bit) == 0UL &&
-                (iodir & bit) == 0UL &&
-                (data & bit) != 0UL) {
-                return;
-            }
             data |= bit;
         } else {
             data &= ~bit;

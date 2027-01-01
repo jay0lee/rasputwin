@@ -132,6 +132,10 @@ Bcm2712PmEvtPrepareHardware(
     }
 
     if (ctx->MmioVirt == NULL || ctx->MmioLength < PM_MIN_WINDOW_BYTES) {
+        if (ctx->MmioVirt != NULL) {
+            MmUnmapIoSpace(ctx->MmioVirt, ctx->MmioLength);
+            ctx->MmioVirt = NULL;
+        }
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 

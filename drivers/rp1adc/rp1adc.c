@@ -90,6 +90,7 @@ Rp1AdcEnableClock(_In_ PRP1_ADC_CONTEXT Ctx, _In_ BOOLEAN Enable)
 }
 
 static EVT_WDF_IO_TARGET_QUERY_REMOVE Rp1AdcEvtClkTargetQueryRemove;
+static EVT_WDF_IO_TARGET_REMOVE_CANCELED Rp1AdcEvtClkTargetRemoveCanceled;
 static EVT_WDF_IO_TARGET_REMOVE_COMPLETE Rp1AdcEvtClkTargetRemoveComplete;
 
 static VOID
@@ -117,6 +118,59 @@ Rp1AdcEvtClkTargetQueryRemove(
     WdfWaitLockRelease(ctx->AdcLock);
     WdfIoTargetCloseForQueryRemove(IoTarget);
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static VOID
+Rp1AdcEvtClkTargetRemoveCanceled(
+    WDFIOTARGET IoTarget
+)
+{
+    PRP1_ADC_CONTEXT ctx = Rp1AdcGetContext(WdfIoTargetGetDevice(IoTarget));
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    RP1_CLK_INTERFACE tmpIf;
+    NTSTATUS status;
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
+    if (!NT_SUCCESS(WdfIoTargetOpen(IoTarget, &openParams))) {
+        return;
+    }
+
+    RtlZeroMemory(&tmpIf, sizeof(tmpIf));
+    status = WdfIoTargetQueryForInterface(
+        IoTarget,
+        &GUID_RP1_CLK_BUS_INTERFACE,
+        (PINTERFACE)&tmpIf,
+        sizeof(tmpIf),
+        1,
+        NULL
+    );
+    if (!NT_SUCCESS(status) || tmpIf.EnableClock == NULL) {
+        if (NT_SUCCESS(status) && tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+            tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+        }
+        WdfIoTargetClose(IoTarget);
+        return;
+    }
+
+    WdfWaitLockAcquire(ctx->AdcLock, NULL);
+    if (!ctx->HasClkIf) {
+        ctx->ClkIf    = tmpIf;
+        ctx->HasClkIf = TRUE;
+        Rp1AdcEnableClock(ctx, TRUE);
+        if (ctx->ClockEnabled && ctx->MmioVirt != NULL) {
+            AdcWrite32(ctx, RP1_ADC_DIV_OFFSET, RP1_ADC_DIV_500KHZ_AT_50MHZ);
+            AdcWrite32(ctx, RP1_ADC_FCS_OFFSET, 0UL);
+            AdcWrite32(ctx, RP1_ADC_CS_OFFSET, RP1_ADC_CS_EN | RP1_ADC_CS_TS_EN | RP1_ADC_CS_ERR_STICKY);
+            __dsb(_ARM64_BARRIER_SY);
+        }
+        WdfWaitLockRelease(ctx->AdcLock);
+    } else {
+        WdfWaitLockRelease(ctx->AdcLock);
+        if (tmpIf.InterfaceHeader.InterfaceDereference != NULL) {
+            tmpIf.InterfaceHeader.InterfaceDereference(tmpIf.InterfaceHeader.Context);
+        }
+    }
 }
 
 _Use_decl_annotations_
@@ -178,9 +232,10 @@ Rp1AdcClkInterfaceNotification(
         }
 
         WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, notif->SymbolicLinkName, FILE_READ_ACCESS);
-        openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        openParams.EvtIoTargetQueryRemove = Rp1AdcEvtClkTargetQueryRemove;
-        openParams.EvtIoTargetRemoveComplete = Rp1AdcEvtClkTargetRemoveComplete;
+        openParams.ShareAccess                 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        openParams.EvtIoTargetQueryRemove      = Rp1AdcEvtClkTargetQueryRemove;
+        openParams.EvtIoTargetRemoveCanceled   = Rp1AdcEvtClkTargetRemoveCanceled;
+        openParams.EvtIoTargetRemoveComplete   = Rp1AdcEvtClkTargetRemoveComplete;
 
         status = WdfIoTargetOpen(ctx->ClkTarget, &openParams);
         if (!NT_SUCCESS(status)) {
@@ -359,6 +414,10 @@ Rp1AdcEvtPrepareHardware(
     }
 
     if (ctx->MmioVirt == NULL || ctx->MmioLength < RP1_ADC_MIN_WINDOW_BYTES) {
+        if (ctx->MmioVirt != NULL) {
+            MmUnmapIoSpace(ctx->MmioVirt, ctx->MmioLength);
+            ctx->MmioVirt = NULL;
+        }
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 

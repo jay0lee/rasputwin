@@ -376,6 +376,14 @@ Rp1ClkEnableClock(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* Never gate off shared foundational RP1 southbridge fabric, FC0, or AXI DMA clocks */
+    if (!Enable &&
+        (ClockId == RP1_CLK_ID_SYS ||
+         ClockId == RP1_CLK_ID_SLOW_SYS ||
+         ClockId == RP1_CLK_ID_DMA)) {
+        return STATUS_SUCCESS;
+    }
+
     WdfSpinLockAcquire(ctx->RegLock);
     if (ctx->ClkVirt == NULL) {
         WdfSpinLockRelease(ctx->RegLock);

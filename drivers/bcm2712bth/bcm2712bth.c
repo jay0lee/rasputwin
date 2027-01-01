@@ -191,6 +191,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BTH_READ_REQ_CONTEXT, BthGetReadReqContext)
 /* Companion diagnostic control device singleton & DriverStore %13% package directory */
 static WDFSPINLOCK g_BthCtlLock = NULL;
 static WDFDEVICE   g_BthCtlDevice = NULL;
+static WDFQUEUE    g_BthCtlQueue = NULL;
 static PBCM2712_BTH_FDO_CONTEXT g_ActiveBthFdo = NULL;
 static WCHAR       g_BthDriverPkgDir[260] = { 0 };
 
@@ -1495,6 +1496,10 @@ BthHandleBthxIoctl(
             break;
         }
 
+        if (wrCtx->DataLen > BTH_MAX_H4_PAYLOAD) {
+            status = STATUS_INVALID_BUFFER_SIZE;
+            break;
+        }
         requiredIn = (size_t)FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + (size_t)wrCtx->DataLen;
         if (InputBufferLength < requiredIn) {
             status = STATUS_INVALID_BUFFER_SIZE;
@@ -1752,6 +1757,7 @@ BthEnsureControlDevice(
     WDF_IO_QUEUE_CONFIG qCfg;
     UNICODE_STRING devName, symName;
     WDFDEVICE ctlDev = NULL;
+    WDFQUEUE ctlQueue = NULL;
     NTSTATUS status;
 
     WdfSpinLockAcquire(g_BthCtlLock);
@@ -1792,7 +1798,7 @@ BthEnsureControlDevice(
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.EvtIoDeviceControl = BthCtlEvtIoDeviceControl;
-    status = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    status = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctlQueue);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(ctlDev);
         return;
@@ -1803,6 +1809,7 @@ BthEnsureControlDevice(
     WdfSpinLockAcquire(g_BthCtlLock);
     if (g_BthCtlDevice == NULL) {
         g_BthCtlDevice = ctlDev;
+        g_BthCtlQueue  = ctlQueue;
         ctlDev = NULL;
     }
     WdfSpinLockRelease(g_BthCtlLock);
@@ -1822,19 +1829,27 @@ BthEvtDriverUnload(
     )
 {
     WDFDEVICE ctlToDelete = NULL;
+    WDFQUEUE queueToPurge = NULL;
     UNREFERENCED_PARAMETER(Driver);
 
     if (g_BthCtlLock != NULL) {
         WdfSpinLockAcquire(g_BthCtlLock);
-        ctlToDelete = g_BthCtlDevice;
+        ctlToDelete    = g_BthCtlDevice;
+        queueToPurge   = g_BthCtlQueue;
         g_BthCtlDevice = NULL;
+        g_BthCtlQueue  = NULL;
         g_ActiveBthFdo = NULL;
         WdfSpinLockRelease(g_BthCtlLock);
     } else {
-        ctlToDelete = g_BthCtlDevice;
+        ctlToDelete    = g_BthCtlDevice;
+        queueToPurge   = g_BthCtlQueue;
         g_BthCtlDevice = NULL;
+        g_BthCtlQueue  = NULL;
     }
 
+    if (queueToPurge != NULL) {
+        WdfIoQueuePurgeSynchronously(queueToPurge);
+    }
     if (ctlToDelete != NULL) {
         WdfObjectDelete(ctlToDelete);
     }
@@ -1965,17 +1980,23 @@ BthEvtReleaseHardware(
 {
     PBCM2712_BTH_FDO_CONTEXT ctx = BthGetFdoContext(Device);
     WDFDEVICE ctlToDelete = NULL;
+    WDFQUEUE queueToPurge = NULL;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     WdfSpinLockAcquire(g_BthCtlLock);
     if (g_ActiveBthFdo == ctx) {
         g_ActiveBthFdo = NULL;
-        ctlToDelete = g_BthCtlDevice;
+        ctlToDelete    = g_BthCtlDevice;
+        queueToPurge   = g_BthCtlQueue;
         g_BthCtlDevice = NULL;
+        g_BthCtlQueue  = NULL;
     }
     WdfSpinLockRelease(g_BthCtlLock);
 
+    if (queueToPurge != NULL) {
+        WdfIoQueuePurgeSynchronously(queueToPurge);
+    }
     if (ctlToDelete != NULL) {
         WdfObjectDelete(ctlToDelete);
     }
