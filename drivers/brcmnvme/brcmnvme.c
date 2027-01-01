@@ -4873,7 +4873,7 @@ BrcmNvmeHandleIoControl(
 
         tel->Version       = BRCMNVME_TELEMETRY_VERSION_1;
         tel->Size          = sizeof(BRCMNVME_TELEMETRY_V1);
-        tel->DriverVersion = BRCMNVME_DRIVER_VERSION_1_6_0_0;
+        tel->DriverVersion = BRCMNVME_DRIVER_VERSION_1_6_1_0;
         tel->Flags         = BrcmNvmeComposeTelemetryFlags(DevExt);
 
         tel->MaxIsrUs     = (ULONG)InterlockedCompareExchange(&DevExt->MaxIsrUs, 0, 0);
