@@ -505,6 +505,7 @@ typedef struct _VC7_BOUND_SAMPLER {
 } VC7_BOUND_SAMPLER;
 
 typedef struct _VC7_RESOURCE_BINDINGS {
+    uint32_t          DummyZeroGpuVa; /* 64 KB zeroed fallback BO for OOB static UBO offsets */
     uint32_t          UboGpuVa[VC7_MAX_CBVS];
     uint32_t          UboSize[VC7_MAX_CBVS];
     uint32_t          SsboGpuVa[VC7_MAX_UAVS];
@@ -605,6 +606,8 @@ typedef struct _VC7_PASS_BUILDER {
     uint8_t          LastAttrRecBytes[VC7_MAX_VERTEX_ATTRIBS * 16];
     bool             HasResolveRt0;
     VC7_RT_DESC      ResolveRt0;
+    uint32_t         SpillGpuVa;
+    uint32_t         SpillBytesPerThread;
 } VC7_PASS_BUILDER;
 
 /* =========================================================================

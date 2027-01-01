@@ -213,6 +213,39 @@ float4 PSUavWrite(VSColOut i) : SV_Target0 {
     gPsImgUav[xy] = float4(0.25, 0.75, 0.5, 1.0);
     return i.col * gTint;
 }
+
+struct VSVidClipOut {
+    float4 pos  : SV_Position;
+    float2 clip : SV_ClipDistance0;
+};
+Buffer<uint4> gDynTexel : register(t0);
+VSVidClipOut VSVertexIdClip(uint vid : SV_VertexID) {
+    VSVidClipOut o;
+    float2 xy = float2((vid == 2u) ? 3.0 : -1.0, (vid == 1u) ? 3.0 : -1.0);
+    o.pos  = float4(xy, gTint.z, 1.0);
+    o.clip = float2(xy.x * gTint.x, xy.y * gTint.y);
+    return o;
+}
+float4 PSDynTexel(VSVidClipOut i) : SV_Target0 {
+    uint4 u = gDynTexel.Load(0);
+    return float4(u) / 255.0;
+}
+
+cbuffer DynUboCB : register(b1) {
+    float4 gDynArr[512];
+};
+float4 PSIcbAndDynUbo(VSVidClipOut i) : SV_Target0 {
+    static const float4 kIcb[4] = {
+        float4(0.10, 0.20, 0.30, 1.0),
+        float4(0.80, 0.25, 0.50, 1.0),
+        float4(0.15, 0.85, 0.35, 1.0),
+        float4(0.90, 0.70, 0.10, 1.0)
+    };
+    uint packed = asuint(gTint.w);
+    uint icbIdx = packed & 3u;
+    uint uboIdx = packed >> 4u;
+    return kIcb[icbIdx] + gDynArr[uboIdx] + gDynArr[300];
+}
 "@
 
 $gfxPath  = Join-Path $outDir "d3d11_smoke_gfx.hlsl"
@@ -259,6 +292,9 @@ $genH = New-Object System.Text.StringBuilder
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgLoadModStore"   "g_CsImgLoadModStoreDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgAtomicAndArray" "g_CsImgAtomicArrayDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_5_0"           "PSUavWrite"          "g_PsUavWriteDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0"           "VSVertexIdClip"      "g_VsVertexIdClipDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0"           "PSDynTexel"          "g_PsDynTexelDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0"           "PSIcbAndDynUbo"      "g_PsIcbAndDynUboDxbc"))
 [System.IO.File]::WriteAllText((Join-Path $outDir "vc7_d3d11_test_shaders_gen.h"), $genH.ToString(), [System.Text.UTF8Encoding]::new($false))
 
 # =============================================================================

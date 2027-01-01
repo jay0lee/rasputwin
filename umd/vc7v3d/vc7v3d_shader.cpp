@@ -233,6 +233,9 @@ SemanticNameForSystemValue(uint32_t sysVal, bool isInput, uint32_t regIdx)
     case 64u: return "SV_Target";
     case 65u: return "SV_Depth";
     case 66u: return "SV_Coverage";
+    case 67u: return "SV_DepthGreaterEqual";
+    case 68u: return "SV_DepthLessEqual";
+    case 69u: return "SV_StencilRef";
     default:
         return isInput ? "TEXCOORD" : ((regIdx == 0) ? "SV_Target" : "TEXCOORD");
     }
@@ -245,24 +248,36 @@ BuildSigChunk(const VC7_D3D11_SIG_ENTRY *Entries, uint32_t Count, bool IsInput, 
     uint32_t headerBytes = 8u + Count * 24u;
     std::vector<uint32_t> nameOffsets(Count, 0u);
     std::vector<uint32_t> semIndices(Count, 0u);
+    std::vector<uint32_t> sysValues(Count, 0u);
     std::vector<uint8_t> stringTable;
 
     for (uint32_t i = 0; i < Count; i++) {
         uint32_t sv = Entries[i].SystemValue;
         const char *name;
         uint32_t semIdx = 0;
-        if (IsPixelOut && sv == 0u) {
-            name = "SV_Target";
+        if (IsPixelOut && sv == 0u && Entries[i].Register == 0xFFFFFFFFu) {
+            if (Entries[i].RegisterComponentType == 1u) {
+                sv   = 66u; /* D3D10_SB_NAME_COVERAGE */
+                name = "SV_Coverage";
+            } else {
+                sv   = 65u; /* D3D10_SB_NAME_DEPTH */
+                name = "SV_Depth";
+            }
+            semIdx = 0u;
+        } else if (IsPixelOut && sv == 0u) {
+            sv     = 64u; /* D3D10_SB_NAME_TARGET */
+            name   = "SV_Target";
             semIdx = Entries[i].Register;
         } else if (sv == 0u) {
-            name = "ATTRIBUTE";
-            semIdx = Entries[i].Register;
+            name   = "ATTRIBUTE";
+            semIdx = i;
         } else {
-            name = SemanticNameForSystemValue(sv, IsInput, Entries[i].Register);
+            name   = SemanticNameForSystemValue(sv, IsInput, Entries[i].Register);
             semIdx = (sv == 64u) ? Entries[i].Register : 0u;
         }
         nameOffsets[i] = headerBytes + (uint32_t)stringTable.size();
-        semIndices[i] = semIdx;
+        semIndices[i]  = semIdx;
+        sysValues[i]   = sv;
         size_t len = strlen(name) + 1;
         stringTable.insert(stringTable.end(), (const uint8_t *)name, (const uint8_t *)name + len);
     }
@@ -284,7 +299,7 @@ BuildSigChunk(const VC7_D3D11_SIG_ENTRY *Entries, uint32_t Count, bool IsInput, 
         uint8_t rwMask = IsInput ? mask : (uint8_t)(0xFu & ~mask);
         pushU32(nameOffsets[i]);
         pushU32(semIndices[i]);
-        pushU32(Entries[i].SystemValue);
+        pushU32(sysValues[i]);
         pushU32(compType);
         pushU32(Entries[i].Register);
         uint32_t packedMask = (uint32_t)mask | ((uint32_t)rwMask << 8);
@@ -1046,7 +1061,7 @@ SpirvToPreparedNir(
     nir->info.separate_shader = true;
 
     NIR_PASS(_, nir, nir_lower_variable_initializers,
-             (nir_variable_mode)(nir_var_shader_out | nir_var_function_temp));
+             (nir_variable_mode)(nir_var_shader_out | nir_var_function_temp | nir_var_shader_temp));
     NIR_PASS(_, nir, nir_lower_returns);
     NIR_PASS(_, nir, nir_inline_functions);
     nir_remove_non_entrypoints(nir);
@@ -1069,6 +1084,18 @@ SpirvToPreparedNir(
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
              nir_address_format_32bit_offset);
 
+    /* Lower system values before descriptor/base-offset folding across all stages so:
+     *   - SV_VertexID / SV_InstanceID / SV_PrimitiveID lower to load_vertex_id / load_instance_id
+     *   - SYSTEM_VALUE_FIRST_VERTEX / SYSTEM_VALUE_BASE_INSTANCE lower to load_first_vertex /
+     *     load_base_instance before LowerVc7DescriptorsInstr folds them to QUNIFORM_DRAW_ID / 0. */
+    NIR_PASS(_, nir, nir_lower_system_values);
+    if (Stage == MESA_SHADER_COMPUTE) {
+        nir_lower_compute_system_values_options csSysOpts = {};
+        csSysOpts.has_base_global_invocation_id = false;
+        csSysOpts.has_base_workgroup_id         = false;
+        NIR_PASS(_, nir, nir_lower_compute_system_values, &csSysOpts);
+    }
+
     /* Remap Vulkan descriptor bindings -> flat V3D indices */
     memset(OutMaps, 0, sizeof(*OutMaps));
     if (ImageFormats != nullptr) {
@@ -1076,16 +1103,47 @@ SpirvToPreparedNir(
     }
     nir_shader_instructions_pass(nir, LowerVc7DescriptorsInstr, nir_metadata_control_flow, OutMaps);
 
-    /* Lower compute system values (SV_DispatchThreadID / SV_GroupID) with zero base offset,
-     * since Mesa vir.c invokes nir_lower_compute_system_values(c->s, NULL) which leaves
-     * nir_intrinsic_load_base_global_invocation_id unlowered. */
-    if (Stage == MESA_SHADER_COMPUTE) {
-        NIR_PASS(_, nir, nir_lower_system_values);
-        nir_lower_compute_system_values_options csSysOpts = {};
-        csSysOpts.has_base_global_invocation_id = false;
-        csSysOpts.has_base_workgroup_id         = false;
-        NIR_PASS(_, nir, nir_lower_compute_system_values, &csSysOpts);
-    }
+    /* D3D11 buffer robustness for dynamic UBO / SSBO loads (e.g. Ubershaders):
+     * Fold constant offset expressions first so static CB loads stay untouched (0 overhead,
+     * clamped to DummyZeroGpuVa in WriteUniformStream), while dynamic runtime-indexed loads
+     * clamp the hardware address to 0 and select D3D11-compliant 0 when out of bounds. */
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    auto lowerD3d11DynamicBufLoad = [](nir_builder *b, nir_intrinsic_instr *intr, void * /*cbData*/) -> bool {
+        if (intr->intrinsic != nir_intrinsic_load_ubo &&
+            intr->intrinsic != nir_intrinsic_load_ssbo) {
+            return false;
+        }
+        if (nir_src_is_const(intr->src[1])) {
+            return false;
+        }
+        b->cursor            = nir_before_instr(&intr->instr);
+        unsigned numComps    = intr->def.num_components;
+        unsigned bitSize     = intr->def.bit_size;
+        uint32_t accessBytes = numComps * (bitSize / 8u);
+        nir_def *bufIdx      = intr->src[0].ssa;
+        nir_def *origOff     = intr->src[1].ssa;
+        nir_def *bufSize     = (intr->intrinsic == nir_intrinsic_load_ubo)
+                                   ? nir_get_ubo_size(b, 32, bufIdx)
+                                   : nir_get_ssbo_size(b, 32, bufIdx);
+        nir_def *maxOff      = nir_iadd_imm(b, origOff, (int64_t)(accessBytes > 0u ? (accessBytes - 1u) : 0u));
+        nir_def *inBounds    = nir_iand(b, nir_ult(b, origOff, bufSize), nir_ult(b, maxOff, bufSize));
+        nir_def *clampedOff  = nir_bcsel(b, inBounds, origOff, nir_imm_int(b, 0));
+
+        nir_instr *clonedInstr        = nir_instr_clone(b->shader, &intr->instr);
+        nir_intrinsic_instr *clonedOp = nir_instr_as_intrinsic(clonedInstr);
+        nir_builder_instr_insert(b, clonedInstr);
+        nir_src_rewrite(&clonedOp->src[1], clampedOff);
+
+        nir_def *zeroScalar = nir_imm_zero(b, 1, bitSize);
+        nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+        for (unsigned c = 0u; c < numComps; ++c) {
+            comps[c] = nir_bcsel(b, inBounds, nir_channel(b, &clonedOp->def, c), zeroScalar);
+        }
+        nir_def_replace(&intr->def, nir_vec(b, comps, numComps));
+        return true;
+    };
+    nir_shader_intrinsics_pass(nir, lowerD3d11DynamicBufLoad, nir_metadata_control_flow, nullptr);
 
     /* Lower shader I/O variables matching Mesa v3dv_pipeline.c:1031-1064 */
     if (Stage == MESA_SHADER_VERTEX) {
@@ -1157,6 +1215,19 @@ SpirvToPreparedNir(
     NIR_PASS(_, nir, nir_remove_dead_variables, deadModes, nullptr);
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_opt_constant_folding);
+
+    /* Populate nir->info (including system_values_read for uses_vid / uses_iid / uses_pid,
+     * outputs_written, inputs_read, and fs.uses_discard), matching Mesa v3dv_pipeline.c. */
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if (OutMaps->ImgCount > nir->info.num_images) {
+        nir->info.num_images = OutMaps->ImgCount;
+    }
+    if (Stage == MESA_SHADER_FRAGMENT) {
+        /* V3D's ntq_setup_fs_inputs still iterates nir_var_shader_in variables, and
+         * nir_lower_clip_fs (run in v3d_nir_lower_fs_late) only creates the compact
+         * VARYING_SLOT_CLIP_DIST0 variable when !shader->info.io_lowered. */
+        nir->info.io_lowered = false;
+    }
 
     (void)Compiler;
     return nir;
@@ -1417,7 +1488,31 @@ Vc7V3dCompileGraphicsSpirvEx(
         return false;
     }
 
-    /* 1. Compile Fragment Shader first so we get fs_prog_data->input_slots for upstream varying packing! */
+    /* 1. Compile Fragment Shader first so we get fs_prog_data->input_slots for upstream varying packing!
+     * V3D 7.1 has no fixed-function user clip plane hardware; extract active SV_ClipDistance planes
+     * from the last pre-rasterizer stage so v3d_nir_lower_fs_late emits clip discards. */
+    uint8_t ucpEnables = 0u;
+    {
+        const nir_shader *lastGeomNir = (hasGs && gsNir) ? gsNir : vsNir;
+        nir_foreach_shader_out_variable(var, lastGeomNir) {
+            if (var->data.location == VARYING_SLOT_CLIP_DIST0) {
+                if (var->data.compact && glsl_type_is_array(var->type)) {
+                    unsigned len = glsl_get_length(var->type);
+                    if (len > 8u) len = 8u;
+                    ucpEnables |= (uint8_t)((((1u << len) - 1u) << var->data.location_frac) & 0xFFu);
+                } else {
+                    unsigned comps = glsl_get_vector_elements(var->type);
+                    if (comps == 0u) comps = 4u;
+                    ucpEnables |= (uint8_t)((((1u << comps) - 1u) << var->data.location_frac) & 0xFFu);
+                }
+            } else if (var->data.location == VARYING_SLOT_CLIP_DIST1) {
+                unsigned comps = glsl_get_vector_elements(var->type);
+                if (comps == 0u) comps = 4u;
+                ucpEnables |= (uint8_t)((((1u << comps) - 1u) << (4u + var->data.location_frac)) & 0xFFu);
+            }
+        }
+    }
+
     struct v3d_fs_key fsKey = {};
     fsKey.base.sampler_is_32b = (Key && Key->SamplerIs32b != 0) ? Key->SamplerIs32b : 0xFFFFFFFFu;
     fsKey.cbufs               = (Key && Key->CbufMask != 0) ? Key->CbufMask : 0x1u;
@@ -1425,6 +1520,7 @@ Vc7V3dCompileGraphicsSpirvEx(
     fsKey.f32_color_rb        = Key ? Key->F32ColorRbMask : 0u;
     fsKey.norm_16             = Key ? Key->Norm16Mask : 0u;
     fsKey.snorm               = Key ? Key->SnormMask : 0u;
+    fsKey.ucp_enables         = ucpEnables;
     if (hasGs && gsNir) {
         fsKey.is_points = (gsNir->info.gs.output_primitive == MESA_PRIM_POINTS);
         fsKey.is_lines  = (gsNir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ||

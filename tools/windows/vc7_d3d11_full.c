@@ -2779,6 +2779,370 @@ static BOOL TestWave3StencilsAndTypedUavs(ID3D11Device *Dev, ID3D11DeviceContext
     return allW3;
 }
 
+static BOOL TestVertexIdClipDistAndDynSrv(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
+{
+    BOOL vidClipSrvOk  = FALSE;
+    BOOL revVpOk       = FALSE;
+    BOOL icbOobOk      = FALSE;
+    BOOL subCopyZElide = FALSE;
+
+    ID3D11Texture2D *rt = NULL, *stg = NULL, *ds = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    ID3D11DepthStencilState *dssGeq = NULL, *dssOff = NULL, *dssRoGeq = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader  *ps = NULL, *psIcb = NULL;
+    ID3D11Buffer       *cb = NULL, *cbSmall = NULL, *dynBuf = NULL;
+    ID3D11ShaderResourceView *dynSrv = NULL;
+
+    D3D11_BUFFER_DESC cbd;
+    memset(&cbd, 0, sizeof(cbd));
+    cbd.ByteWidth      = 16u;
+    cbd.Usage          = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    float smallCbInit[8] = {
+        0.10f, 0.10f, 0.10f, 0.0f,
+        0.75f, 0.75f, 0.75f, 0.0f
+    };
+
+    /* 32 KB dynamic SRV buffer (> 16 KB arena threshold -> exercises DynBoRing + VC7_DIRTY_SRV) */
+    D3D11_BUFFER_DESC dbd;
+    memset(&dbd, 0, sizeof(dbd));
+    dbd.ByteWidth      = 32768u;
+    dbd.Usage          = D3D11_USAGE_DYNAMIC;
+    dbd.BindFlags      = D3D11_BIND_SHADER_RESOURCE;
+    dbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
+    memset(&srvd, 0, sizeof(srvd));
+    srvd.Format              = DXGI_FORMAT_R32G32B32A32_UINT;
+    srvd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+    srvd.Buffer.FirstElement = 0u;
+    srvd.Buffer.NumElements  = 2048u;
+
+    D3D11_TEXTURE2D_DESC dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.Width            = 64u;
+    dsd.Height           = 64u;
+    dsd.MipLevels        = 1u;
+    dsd.ArraySize        = 1u;
+    dsd.Format           = DXGI_FORMAT_D32_FLOAT;
+    dsd.SampleDesc.Count = 1u;
+    dsd.Usage            = D3D11_USAGE_DEFAULT;
+    dsd.BindFlags        = D3D11_BIND_DEPTH_STENCIL;
+
+    D3D11_DEPTH_STENCIL_DESC dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.DepthEnable    = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc      = D3D11_COMPARISON_GREATER_EQUAL;
+
+    D3D11_DEPTH_STENCIL_DESC ddOff;
+    memset(&ddOff, 0, sizeof(ddOff));
+    ddOff.DepthEnable   = FALSE;
+    ddOff.StencilEnable = FALSE;
+
+    D3D11_DEPTH_STENCIL_DESC ddRo = dd;
+    ddRo.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+
+    cbSmall = CreateSimpleBuffer(
+        Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, smallCbInit, sizeof(smallCbInit));
+
+    if (CreateRtAndStaging(Dev, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt, &rtv, &stg) &&
+        cbSmall != NULL &&
+        SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &dsd, NULL, &ds)) &&
+        SUCCEEDED(ID3D11Device_CreateDepthStencilView(Dev, (ID3D11Resource *)ds, NULL, &dsv)) &&
+        SUCCEEDED(ID3D11Device_CreateDepthStencilState(Dev, &dd, &dssGeq)) &&
+        SUCCEEDED(ID3D11Device_CreateDepthStencilState(Dev, &ddOff, &dssOff)) &&
+        SUCCEEDED(ID3D11Device_CreateDepthStencilState(Dev, &ddRo, &dssRoGeq)) &&
+        SUCCEEDED(ID3D11Device_CreateBuffer(Dev, &cbd, NULL, &cb)) &&
+        SUCCEEDED(ID3D11Device_CreateBuffer(Dev, &dbd, NULL, &dynBuf)) &&
+        SUCCEEDED(ID3D11Device_CreateShaderResourceView(Dev, (ID3D11Resource *)dynBuf, &srvd, &dynSrv)) &&
+        SUCCEEDED(ID3D11Device_CreateVertexShader(Dev, g_VsVertexIdClipDxbc, sizeof(g_VsVertexIdClipDxbc), NULL, &vs)) &&
+        SUCCEEDED(ID3D11Device_CreatePixelShader(Dev, g_PsDynTexelDxbc, sizeof(g_PsDynTexelDxbc), NULL, &ps)) &&
+        SUCCEEDED(ID3D11Device_CreatePixelShader(Dev, g_PsIcbAndDynUboDxbc, sizeof(g_PsIcbAndDynUboDxbc), NULL, &psIcb))) {
+
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+        float clearBlue[4] = { 0.0f, 0.0f, 200.0f / 255.0f, 1.0f };
+        ID3D11DeviceContext_ClearState(Ctx);
+        ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+        ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBlue);
+        /* Null input layout & no bound VB: fullscreen triangle generated purely from SV_VertexID */
+        ID3D11DeviceContext_IASetInputLayout(Ctx, NULL);
+        ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_VSSetShader(Ctx, vs, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(Ctx, 0, 1, &cb);
+        ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(Ctx, 0, 1, &dynSrv);
+
+        D3D11_MAPPED_SUBRESOURCE m;
+        /* Draw 1: StartVertexLocation=7, clip=(+x, +y) -> top-right quadrant only, DynSrv=(200, 40, 20, 255) */
+        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            float c0[4] = { 1.0f, 1.0f, 0.5f, 1.0f };
+            memcpy(m.pData, c0, sizeof(c0));
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+        }
+        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            uint32_t u0[4] = { 200u, 40u, 20u, 255u };
+            memcpy(m.pData, u0, sizeof(u0));
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynBuf, 0);
+        }
+        ID3D11DeviceContext_Draw(Ctx, 3u, 7u);
+
+        /* Draw 2 (same render pass -> hotAp): StartVertexLocation=13, clip=(+x, -y) -> bottom-right only, DynSrv=(20, 220, 60, 255) */
+        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            float c1[4] = { 1.0f, -1.0f, 0.5f, 1.0f };
+            memcpy(m.pData, c1, sizeof(c1));
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+        }
+        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            uint32_t u1[4] = { 20u, 220u, 60u, 255u };
+            memcpy(m.pData, u1, sizeof(u1));
+            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynBuf, 0);
+        }
+        ID3D11DeviceContext_Draw(Ctx, 3u, 13u);
+
+        uint32_t pxTL = 0u, pxBL = 0u, pxTR = 0u, pxBR = 0u;
+        if (ReadPixelBgra(Ctx, rt, stg, 16, 16, &pxTL) &&
+            ReadPixelBgra(Ctx, rt, stg, 16, 48, &pxBL) &&
+            ReadPixelBgra(Ctx, rt, stg, 48, 16, &pxTR) &&
+            ReadPixelBgra(Ctx, rt, stg, 48, 48, &pxBR)) {
+            vidClipSrvOk = PixelNearBgra(pxTL, 0,   0,   200, 255, 2) &&
+                           PixelNearBgra(pxBL, 0,   0,   200, 255, 2) &&
+                           PixelNearBgra(pxTR, 200, 40,  20,  255, 2) &&
+                           PixelNearBgra(pxBR, 20,  220, 60,  255, 2);
+        }
+
+        /* Sub-test 2: Reversed viewport depth (MinDepth=1, MaxDepth=0) + stale InputLayout/VB bound with SV_VertexID */
+        static const D3D11_INPUT_ELEMENT_DESC dummyEl[2] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        };
+        float tinyVbData[8] = { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f };
+        ID3D11InputLayout *staleIl = NULL;
+        ID3D11Buffer *staleVb = CreateSimpleBuffer(
+            Dev, D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, tinyVbData, sizeof(tinyVbData));
+        if (staleVb && SUCCEEDED(ID3D11Device_CreateInputLayout(
+                Dev, dummyEl, 2u, g_VsFullColorDxbc, sizeof(g_VsFullColorDxbc), &staleIl))) {
+            UINT stStride = 28u, stOff = 0u;
+            D3D11_VIEWPORT vpRev = { 0.0f, 0.0f, 64.0f, 64.0f, 1.0f, 0.0f };
+            ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, dsv);
+            ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBlue);
+            ID3D11DeviceContext_ClearDepthStencilView(Ctx, dsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
+            ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssGeq, 0u);
+            ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vpRev);
+            ID3D11DeviceContext_IASetInputLayout(Ctx, staleIl);
+            ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &staleVb, &stStride, &stOff);
+            if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                /* clip=(0, 0) passes all pixels; z_ndc=0.25 maps to z_win = 1.0 + 0.25*(0-1) = 0.75 >= 0.0 */
+                float c2[4] = { 0.0f, 0.0f, 0.25f, 1.0f };
+                memcpy(m.pData, c2, sizeof(c2));
+                ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+            }
+            ID3D11DeviceContext_Draw(Ctx, 3u, 19u);
+            uint32_t pxRev = 0u;
+            if (ReadPixelBgra(Ctx, rt, stg, 32, 32, &pxRev)) {
+                revVpOk = PixelNearBgra(pxRev, 20, 220, 60, 255, 2);
+            }
+        }
+        if (staleIl) ID3D11InputLayout_Release(staleIl);
+        if (staleVb) ID3D11Buffer_Release(staleVb);
+
+        /* Sub-test 3: Ubershader dcl_immediateConstantBuffer (icb) + static/dynamic OOB UBO zero-clamp */
+        {
+            ID3D11Buffer *psCbs[2] = { cb, cbSmall };
+            ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, NULL);
+            ID3D11DeviceContext_OMSetDepthStencilState(Ctx, NULL, 0u);
+            ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+            ID3D11DeviceContext_IASetInputLayout(Ctx, NULL);
+            ID3D11DeviceContext_PSSetShader(Ctx, psIcb, NULL, 0);
+            ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 2, psCbs);
+            ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, clearBlue);
+
+            /* Left half (+x <= 0 -> clip.x = -x >= 0): icbIdx=1, uboIdx=0 (in-bounds) + static OOB [300]=0 -> (0.90, 0.35, 0.60, 1.0) */
+            if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                uint32_t packedIn = (0u << 4u) | 1u;
+                float cIn[4] = { -1.0f, 0.0f, 0.5f, 0.0f };
+                memcpy(&cIn[3], &packedIn, sizeof(uint32_t));
+                memcpy(m.pData, cIn, sizeof(cIn));
+                ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+            }
+            ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+
+            /* Right half (+x >= 0 -> clip.x = +x >= 0): icbIdx=2, uboIdx=450 (dynamic OOB 7200B > 32B) + static OOB [300]=0 -> (0.15, 0.85, 0.35, 1.0) */
+            if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                uint32_t packedOob = (450u << 4u) | 2u;
+                float cOob[4] = { 1.0f, 0.0f, 0.5f, 0.0f };
+                memcpy(&cOob[3], &packedOob, sizeof(uint32_t));
+                memcpy(m.pData, cOob, sizeof(cOob));
+                ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+            }
+            ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+
+            uint32_t pxIn = 0u, pxOob = 0u;
+            if (ReadPixelBgra(Ctx, rt, stg, 16, 32, &pxIn) &&
+                ReadPixelBgra(Ctx, rt, stg, 48, 32, &pxOob)) {
+                icbOobOk = PixelNearBgra(pxIn,  230, 89,  153, 255, 3) &&
+                           PixelNearBgra(pxOob, 38,  217, 89,  255, 3);
+            }
+        }
+
+        /* Sub-test 4: 640x528 EFB dead-Z & read-only-Z elision + 64x64 sub-box CopySubresourceRegion MAP_READ_WRITE */
+        {
+            ID3D11Texture2D *efbRt = NULL, *efbDs = NULL, *efbStg = NULL;
+            ID3D11RenderTargetView *efbRtv = NULL;
+            ID3D11DepthStencilView *efbDsv = NULL;
+
+            D3D11_TEXTURE2D_DESC efbDsd = dsd;
+            efbDsd.Width  = 640u;
+            efbDsd.Height = 528u;
+
+            D3D11_TEXTURE2D_DESC efbStgd;
+            memset(&efbStgd, 0, sizeof(efbStgd));
+            efbStgd.Width            = 640u;
+            efbStgd.Height           = 528u;
+            efbStgd.MipLevels        = 1u;
+            efbStgd.ArraySize        = 1u;
+            efbStgd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+            efbStgd.SampleDesc.Count = 1u;
+            efbStgd.Usage            = D3D11_USAGE_STAGING;
+            efbStgd.CPUAccessFlags   = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+
+            if (CreateRtAndStaging(Dev, 640, 528, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &efbRt, &efbRtv, NULL) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &efbDsd, NULL, &efbDs)) &&
+                SUCCEEDED(ID3D11Device_CreateDepthStencilView(Dev, (ID3D11Resource *)efbDs, NULL, &efbDsv)) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &efbStgd, NULL, &efbStg))) {
+
+                /* Pre-fill staging texture via D3D11_MAP_READ_WRITE with sentinel 0xDEADBEEF */
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)efbStg, 0, D3D11_MAP_READ_WRITE, 0, &m))) {
+                    for (UINT y = 0u; y < 528u; ++y) {
+                        uint32_t *row = (uint32_t *)((uint8_t *)m.pData + (SIZE_T)y * m.RowPitch);
+                        for (UINT x = 0u; x < 640u; ++x) {
+                            row[x] = 0xDEADBEEFu;
+                        }
+                    }
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)efbStg, 0);
+                }
+
+                D3D11_VIEWPORT vpEfb = { 0.0f, 0.0f, 640.0f, 528.0f, 0.0f, 1.0f };
+                ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vpEfb);
+                ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+
+                /* Pass A: Clear efbDs to 0.0f and write z=0.50f via real draw, then Flush to DRAM */
+                ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &efbRtv, efbDsv);
+                ID3D11DeviceContext_ClearRenderTargetView(Ctx, efbRtv, clearBlue);
+                ID3D11DeviceContext_ClearDepthStencilView(Ctx, efbDsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
+                ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssGeq, 0u);
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    float cWriteZ[4] = { 0.0f, 0.0f, 0.50f, 1.0f };
+                    memcpy(m.pData, cWriteZ, sizeof(cWriteZ));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+                }
+                ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+                ID3D11DeviceContext_Flush(Ctx);
+
+                /* Pass B: Leave efbDsv bound with explicit DepthEnable=FALSE (dead-DSV Z load+store elision!) */
+                ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssOff, 0u);
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    uint32_t uGreen[4] = { 20u, 220u, 60u, 255u };
+                    memcpy(m.pData, uGreen, sizeof(uGreen));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynBuf, 0);
+                }
+                ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+                ID3D11DeviceContext_Flush(Ctx);
+
+                /* Pass C: Read-only DepthFunc=GREATER_EQUAL (read-only Z store elision; efbDs must still hold 0.50f!):
+                 * Draw red at z=0.25f (< 0.50f -> rejected!), then orange at z=0.75f on right half (>= 0.50f -> accepted!) */
+                ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssRoGeq, 0u);
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    float cRej[4] = { 0.0f, 0.0f, 0.25f, 1.0f };
+                    memcpy(m.pData, cRej, sizeof(cRej));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+                }
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    uint32_t uRed[4] = { 240u, 20u, 20u, 255u };
+                    memcpy(m.pData, uRed, sizeof(uRed));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynBuf, 0);
+                }
+                ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    float cPass[4] = { 1.0f, 0.0f, 0.75f, 1.0f };
+                    memcpy(m.pData, cPass, sizeof(cPass));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)cb, 0);
+                }
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)dynBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    uint32_t uOrange[4] = { 230u, 140u, 30u, 255u };
+                    memcpy(m.pData, uOrange, sizeof(uOrange));
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)dynBuf, 0);
+                }
+                ID3D11DeviceContext_Draw(Ctx, 3u, 0u);
+
+                /* Two 64x64 sub-box EFB peeks into MAP_READ_WRITE staging texture */
+                D3D11_BOX boxLeft  = { 128u,  64u, 0u, 192u, 128u, 1u }; /* x=128..192 (<320): green */
+                D3D11_BOX boxRight = { 384u, 192u, 0u, 448u, 256u, 1u }; /* x=384..448 (>320): orange */
+                ID3D11DeviceContext_CopySubresourceRegion(
+                    Ctx, (ID3D11Resource *)efbStg, 0u, 128u, 64u, 0u, (ID3D11Resource *)efbRt, 0u, &boxLeft);
+                uint32_t peekL = 0u, sentinelPre = 0u;
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)efbStg, 0, D3D11_MAP_READ_WRITE, 0, &m))) {
+                    peekL       = ((const uint32_t *)((const uint8_t *)m.pData + 96u * m.RowPitch))[160];
+                    sentinelPre = ((const uint32_t *)((const uint8_t *)m.pData + 32u * m.RowPitch))[32];
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)efbStg, 0);
+                }
+
+                ID3D11DeviceContext_CopySubresourceRegion(
+                    Ctx, (ID3D11Resource *)efbStg, 0u, 384u, 192u, 0u, (ID3D11Resource *)efbRt, 0u, &boxRight);
+                uint32_t peekR = 0u, sentinelPost = 0u;
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)efbStg, 0, D3D11_MAP_READ_WRITE, 0, &m))) {
+                    peekR        = ((const uint32_t *)((const uint8_t *)m.pData + 224u * m.RowPitch))[416];
+                    sentinelPost = ((const uint32_t *)((const uint8_t *)m.pData + 32u * m.RowPitch))[32];
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)efbStg, 0);
+                }
+
+                subCopyZElide = (sentinelPre == 0xDEADBEEFu) &&
+                                (sentinelPost == 0xDEADBEEFu) &&
+                                PixelNearBgra(peekL, 20,  220, 60, 255, 2) &&
+                                PixelNearBgra(peekR, 230, 140, 30, 255, 2);
+            }
+
+            if (efbStg) ID3D11Texture2D_Release(efbStg);
+            if (efbDsv) ID3D11DepthStencilView_Release(efbDsv);
+            if (efbDs)  ID3D11Texture2D_Release(efbDs);
+            if (efbRtv) ID3D11RenderTargetView_Release(efbRtv);
+            if (efbRt)  ID3D11Texture2D_Release(efbRt);
+        }
+    }
+
+    ID3D11DeviceContext_ClearState(Ctx);
+    if (dynSrv)   ID3D11ShaderResourceView_Release(dynSrv);
+    if (dynBuf)   ID3D11Buffer_Release(dynBuf);
+    if (cbSmall)  ID3D11Buffer_Release(cbSmall);
+    if (cb)       ID3D11Buffer_Release(cb);
+    if (psIcb)    ID3D11PixelShader_Release(psIcb);
+    if (ps)       ID3D11PixelShader_Release(ps);
+    if (vs)       ID3D11VertexShader_Release(vs);
+    if (dssRoGeq) ID3D11DepthStencilState_Release(dssRoGeq);
+    if (dssOff)   ID3D11DepthStencilState_Release(dssOff);
+    if (dssGeq)   ID3D11DepthStencilState_Release(dssGeq);
+    if (dsv)      ID3D11DepthStencilView_Release(dsv);
+    if (ds)       ID3D11Texture2D_Release(ds);
+    if (stg)      ID3D11Texture2D_Release(stg);
+    if (rtv)      ID3D11RenderTargetView_Release(rtv);
+    if (rt)       ID3D11Texture2D_Release(rt);
+
+    BOOL allOk = (vidClipSrvOk && revVpOk && icbOobOk && subCopyZElide);
+    printf("  [7i] Dolphin SMG Gates (VidClipSrv=%s RevVp=%s IcbOob=%s SubCopyZElide=%s) -> %s\n",
+           vidClipSrvOk  ? "OK" : "FAIL",
+           revVpOk       ? "OK" : "FAIL",
+           icbOobOk      ? "OK" : "FAIL",
+           subCopyZElide ? "OK" : "FAIL",
+           allOk         ? "PASS" : "FAIL");
+    return allOk;
+}
+
 static int RunStressChildProcess(int ChildIdx, LPCWSTR ReadyEventName, LPCWSTR ReleaseEventName, LPCWSTR ShmName)
 {
     HANDLE hReady   = OpenEventW(EVENT_MODIFY_STATE, FALSE, ReadyEventName);
@@ -3246,11 +3610,12 @@ int RunFullD3d11Mode(int argc, wchar_t **argv)
     BOOL ok9  = TestCullingAndA8RenderTarget(dev, ctx);
     BOOL ok10 = TestWave1PipelineOptimizations(dev, ctx);
     BOOL ok11 = TestWave3StencilsAndTypedUavs(dev, ctx);
+    BOOL ok12 = TestVertexIdClipDistAndDynSrv(dev, ctx);
 
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
 
-    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11);
+    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12);
     printf("%s\n", allOk ? "ALL D3D11 TESTS PASS" : "D3D11 FULL SUITE FAILED");
     return allOk ? 0 : 1;
 }

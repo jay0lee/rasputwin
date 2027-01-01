@@ -3399,6 +3399,9 @@ static void MarkDynamicBufferDirty(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *
     if (Res->BindFlags & D3D10_DDI_BIND_INDEX_BUFFER) {
         Dev->DirtyFlags |= VC7_DIRTY_IB;
     }
+    if (Res->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) {
+        Dev->DirtyFlags |= VC7_DIRTY_SRV;
+    }
 }
 
 static BOOL IsArenaDynamicBuffer(const VC7_UMD_RESOURCE *Res)
@@ -3822,8 +3825,14 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     res->ActiveAllocBytes = 0u;
     res->ActiveGpuVa      = res->Bo.GpuVa;
     res->ActiveCpuPtr     = res->Bo.CpuPtr;
+    if (!res->IsPrimary && !res->IsShared &&
+        res->Usage == D3D10_DDI_USAGE_STAGING &&
+        res->Bo.SizeBytes <= (16ull * 1024ull * 1024ull)) {
+        res->KeepBoLocked = TRUE;
+    }
     res->MapRefCount++;
-    res->MapWasWrite  = (MapType != D3D10_DDI_MAP_READ);
+    res->MapWasWrite     = (MapType != D3D10_DDI_MAP_READ);
+    res->MapWasReadWrite = (MapType == D3D10_DDI_MAP_READWRITE);
     if (res->MapWasWrite && res->Bo.Tier == Vc7TierCachedReadback) {
         if (!res->CpuCacheDirty) {
             res->CpuCacheDirty    = TRUE;
@@ -3902,10 +3911,11 @@ extern "C" VOID APIENTRY Vc7ResourceUnmap(
         if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u) {
             res->Yuy2ScanoutDirty = TRUE;
         }
-        /* Off-DPC PASSIVE_LEVEL cache clean for Tier-3 staging upload buffers (e.g. Chrome VP9/AV1/H.264):
-         * Cleaning CPU cache lines here on the worker thread clears CpuCacheDirty before GPU DMA
-         * submission so Node0Dpc on VSync/ISR CPU 1 never stalls running per-page DC CIVAC loops. */
+        /* Off-DPC PASSIVE_LEVEL cache clean for write-only Tier-3 staging upload buffers
+         * (e.g. Chrome VP9/AV1/H.264). For MAP_READWRITE staging textures (e.g. Dolphin EFB
+         * readbacks), leave CpuCacheDirty set so clean only runs lazily if GPU DMA ever reads it. */
         if (res->MapRefCount == 1u &&
+            !res->MapWasReadWrite &&
             res->Bo.Tier == Vc7TierCachedReadback &&
             res->CpuCacheDirty &&
             res->Bo.CpuPtr != NULL) {

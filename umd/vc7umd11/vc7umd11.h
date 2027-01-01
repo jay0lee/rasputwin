@@ -93,18 +93,19 @@ extern "C" {
 #define VC7_UMD_QPU_CODE_ALIGN      16u
 #define VC7_UMD_QPU_PREFETCH_PAD    16u                        /* >= 8B V3D QPU prefetch pad */
 
-/* Dummy fallback BO offsets (4 KB WC page for unbound CB/SRV/Sampler/VB & built-in blit samplers) */
-#define VC7_UMD_DUMMY_BO_BYTES      4096u
-#define VC7_DUMMY_ZERO_OFF          0u     /* 256B zeroed UBO/SSBO/VB/IB fallback */
+/* Dummy fallback BO offsets (68 KB WC BO: 4 KB descriptors + 64 KB zeroed D3D11 max-CB fallback) */
+#define VC7_UMD_DUMMY_BO_BYTES      (68u * 1024u)
+#define VC7_DUMMY_ZERO_OFF          0u     /* 256B zeroed SSBO/VB/IB fallback */
 #define VC7_DUMMY_SAMP_POINT_OFF    256u   /* 32B point-clamp V3D71_SAMPLER_STATE */
 #define VC7_DUMMY_SAMP_LINEAR_OFF   320u   /* 32B linear-clamp V3D71_SAMPLER_STATE */
 #define VC7_DUMMY_TEX_STATE_OFF     384u   /* 32B 1x1 zeroed LINEARTILE V3D71_TEXTURE_SHADER_STATE */
 #define VC7_DUMMY_TEX_DATA_OFF      2048u  /* 1x1 zeroed texture backing page */
+#define VC7_DUMMY_UBO_ZERO_OFF      4096u  /* 64 KB zeroed UBO fallback for unbound/OOB CB reads */
 #define VC7_UMD_MAX_PENDING_CLEARS  32u
 
 #define VC7_UMD_CACHE_BUCKETS       256u
 #define VC7_UMD_VARIANT_CACHE_SIZE  64u
-#define VC7_UMD_CACHE_SCHEMA_VER    0x00010005UL
+#define VC7_UMD_CACHE_SCHEMA_VER    0x00010009UL
 
 /* Pipeline state limits */
 #define VC7_UMD_MAX_VB_SLOTS        16u
@@ -295,6 +296,7 @@ typedef struct _VC7_UMD_RESOURCE {
     struct _VC7_UMD_RESOURCE  *RenamedNext;
     UINT32                     MapRefCount;
     BOOL                       MapWasWrite;
+    BOOL                       MapWasReadWrite;
     BOOL                       MappedViaCbShadow; /* TRUE when CPU writes into cached CbShadow and Unmap flushes to WC */
     BOOL                       ShadowNeedsFlush;  /* TRUE when CbShadow has unflushed writes for ActiveCpuPtr */
     BOOL                       KeepBoLocked;      /* TRUE for persistent streaming DYNAMIC VB/IB BO ring */
@@ -652,6 +654,8 @@ typedef struct _VC7_UMD_ACTIVE_PASS {
     UINT32            PsUavLinearFirstLayer;
     UINT32            PsUavLinearLayerCount;
     BOOL              DiscardedAny;
+    BOOL              DsRead;
+    BOOL              DsWritten;
     BOOL              ScratchDrawValid;
     BOOL              StencilKnownUniform;
     BOOL              StencilDirty;

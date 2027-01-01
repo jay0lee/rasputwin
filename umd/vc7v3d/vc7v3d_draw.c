@@ -1257,6 +1257,7 @@ Vc7V3dPackSamplerState71(
 static uint32_t
 WriteUniformStream(
     VC7_GPU_ARENA *Arena,
+    VC7_PASS_BUILDER *Pass,
     const VC7_QPU_BINARY *Bin,
     const VC7_VIEWPORT *Vp,
     const VC7_RESOURCE_BINDINGS *Bindings,
@@ -1289,11 +1290,27 @@ WriteUniformStream(
     uint32_t stackUnifs[128];
     uint32_t *dstWords = (count <= 128u) ? stackUnifs : out;
 
-    /* Scratch spill area (Mesa v3dv: 4 threads * qpu_count * spill_size, qpu_count = 16 on V3D 7.1.6) */
-    uint32_t spillVa = 0;
-    if (Bin->SpillSize > 0) {
-        if (!Vc7V3dArenaAlloc(Arena, 4u * 16u * Bin->SpillSize, 256u, &spillVa)) {
-            return 0;
+    /* Scratch spill area (Mesa v3dv: 4 threads * qpu_count * spill_size, qpu_count = 16 on V3D 7.1.6).
+     * Share one spill region across all draws in the pass to avoid exhausting Arena on Ubershaders. */
+    uint32_t spillVa     = 0u;
+    uint32_t spillStride = Bin->SpillSize;
+    if (Bin->SpillSize > 0u) {
+        if (Pass != NULL) {
+            if (Pass->SpillGpuVa == 0u || Pass->SpillBytesPerThread < Bin->SpillSize) {
+                uint32_t perThread = align((Bin->SpillSize < 4096u) ? 4096u : Bin->SpillSize, 256u);
+                uint32_t newSpillVa = 0u;
+                if (!Vc7V3dArenaAlloc(Arena, 4u * 16u * perThread, 256u, &newSpillVa)) {
+                    return 0;
+                }
+                Pass->SpillGpuVa          = newSpillVa;
+                Pass->SpillBytesPerThread = perThread;
+            }
+            spillVa     = Pass->SpillGpuVa;
+            spillStride = Pass->SpillBytesPerThread;
+        } else {
+            if (!Vc7V3dArenaAlloc(Arena, 4u * 16u * Bin->SpillSize, 256u, &spillVa)) {
+                return 0;
+            }
         }
     }
 
@@ -1322,16 +1339,22 @@ WriteUniformStream(
             uint32_t uboIdx = (unit > 0) ? (unit - 1u) : 0u;
             uint32_t d3dSlot = (uboIdx < Bin->UboCount) ? Bin->UboSlotMap[uboIdx] : uboIdx;
             if (Bindings && d3dSlot < VC7_MAX_CBVS && Bindings->UboGpuVa[d3dSlot] != 0) {
-                word = Bindings->UboGpuVa[d3dSlot] + off;
+                uint32_t uboSz = Bindings->UboSize[d3dSlot];
+                if (uboSz == 0u || off < uboSz) {
+                    word = Bindings->UboGpuVa[d3dSlot] + off;
+                } else {
+                    word = (Bindings->DummyZeroGpuVa != 0u)
+                               ? Bindings->DummyZeroGpuVa
+                               : Bindings->UboGpuVa[d3dSlot];
+                }
             }
             isAddress = true;
             break;
         }
 
         case QUNIFORM_GET_UBO_SIZE: {
-            uint32_t unit = v3d_unit_data_get_unit(d);
-            uint32_t uboIdx = (unit > 0) ? (unit - 1u) : 0u;
-            uint32_t d3dSlot = (uboIdx < Bin->UboCount) ? Bin->UboSlotMap[uboIdx] : uboIdx;
+            /* Mesa nir_to_vir.c emits QUNIFORM_GET_UBO_SIZE with raw 0-based uboIdx */
+            uint32_t d3dSlot = (d < Bin->UboCount) ? Bin->UboSlotMap[d] : d;
             if (Bindings && d3dSlot < VC7_MAX_CBVS) {
                 word = Bindings->UboSize[d3dSlot];
             }
@@ -1484,7 +1507,7 @@ WriteUniformStream(
             isAddress = true;
             break;
         case QUNIFORM_SPILL_SIZE_PER_THREAD:
-            word = Bin->SpillSize;
+            word = spillStride;
             break;
         case QUNIFORM_TEXTURE_FIRST_LEVEL:
             word = 0u;
@@ -2056,8 +2079,8 @@ Vc7V3dPassEmitDraw(
             cz.viewport_z_offset_zc_to_zs = zMin;
         }
         VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, CLIPPER_Z_MIN_MAX_CLIPPING_PLANES, czmm) {
-            czmm.minimum_zw = zMin;
-            czmm.maximum_zw = zMax;
+            czmm.minimum_zw = fminf(zMin, zMax);
+            czmm.maximum_zw = fmaxf(zMin, zMax);
         }
         VC7_EMIT(Pass->BclBuf, Pass->BclPos, Pass->BclCap, VIEWPORT_OFFSET, vpo) {
             float fineX = vpCenterX;
@@ -2344,14 +2367,14 @@ emit_draw_packets:
     for (uint32_t inst = 0; inst < loopCount; inst++) {
         uint32_t curInst = Draw->StartInstance + inst;
 
-        uint32_t coordUnifVa = WriteUniformStream(Pass->Arena, &prog->Coord, &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
-        uint32_t vsUnifVa    = WriteUniformStream(Pass->Arena, &prog->Vs,    &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
-        uint32_t fsUnifVa    = WriteUniformStream(Pass->Arena, &prog->Fs,    &Draw->Viewport, &Draw->FsBindings, Draw->Blend.BlendFactor, curInst, firstVertexOrBase, NULL, 0);
+        uint32_t coordUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->Coord, &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
+        uint32_t vsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Vs,    &Draw->Viewport, &Draw->VsBindings, NULL,                   curInst, firstVertexOrBase, NULL, 0);
+        uint32_t fsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Fs,    &Draw->Viewport, &Draw->FsBindings, Draw->Blend.BlendFactor, curInst, firstVertexOrBase, NULL, 0);
         uint32_t gsBinUnifVa = 0u;
         uint32_t gsUnifVa    = 0u;
         if (prog->HasGs) {
-            gsBinUnifVa = WriteUniformStream(Pass->Arena, &prog->GsBin, &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
-            gsUnifVa    = WriteUniformStream(Pass->Arena, &prog->Gs,    &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
+            gsBinUnifVa = WriteUniformStream(Pass->Arena, Pass, &prog->GsBin, &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
+            gsUnifVa    = WriteUniformStream(Pass->Arena, Pass, &prog->Gs,    &Draw->Viewport, &Draw->GsBindings, NULL, curInst, firstVertexOrBase, NULL, 0);
         }
         if (!coordUnifVa || !vsUnifVa || !fsUnifVa || (prog->HasGs && (!gsBinUnifVa || !gsUnifVa))) {
             Pass->Overflow = true;
@@ -2524,17 +2547,44 @@ emit_draw_packets:
                 memcpy(attrPtr, Pass->LastAttrRecBytes, attrBytes);
             } else {
                 bool csLoadedAny = false;
+                bool vsLoadedAny = false;
                 bool csUsesBuiltins = prog->Coord.UsesIid || prog->Coord.UsesBiid || prog->Coord.UsesVid;
+                bool vsUsesBuiltins = prog->Vs.UsesIid || prog->Vs.UsesBiid || prog->Vs.UsesVid;
                 for (uint32_t a = 0; a < attrCount; a++) {
                     const VC7_VERTEX_ATTR *va = &Draw->Attrs[a];
                     uint32_t loc = (va->Location < VC7_MAX_VERTEX_ATTRIBS) ? va->Location : a;
-                    uint32_t csVals = prog->Coord.VattrSizes[loc];
-                    uint32_t vsVals = prog->Vs.VattrSizes[loc];
+                    uint32_t origCsVals = prog->Coord.VattrSizes[loc];
+                    uint32_t origVsVals = prog->Vs.VattrSizes[loc];
+                    uint32_t csVals = origCsVals;
+                    uint32_t vsVals = origVsVals;
                     if (csVals > 0) csLoadedAny = true;
+                    if (vsVals > 0) vsLoadedAny = true;
+                    /* GFXH-930 / GFXH-1602: both CS and VS must read >= 1 attribute, and
+                     * attribute 0 must be active when builtins (VertexID/InstanceID) are used. */
                     if (a == 0 && csUsesBuiltins && !csLoadedAny) {
                         csVals = 1; csLoadedAny = true;
                     } else if (a == attrCount - 1u && !csLoadedAny) {
                         csVals = 1; csLoadedAny = true;
+                    }
+                    if (a == 0 && vsUsesBuiltins && !vsLoadedAny) {
+                        vsVals = 1; vsLoadedAny = true;
+                    } else if (a == attrCount - 1u && !vsLoadedAny) {
+                        vsVals = 1; vsLoadedAny = true;
+                    }
+
+                    if (origCsVals == 0u && origVsVals == 0u) {
+                        VC7_PACK(attrPtr + a * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length,
+                                 GL_SHADER_STATE_ATTRIBUTE_RECORD, rec) {
+                            rec.address          = shaderRecVa;
+                            rec.type             = ATTRIBUTE_FLOAT;
+                            rec.vec_size         = 1;
+                            rec.stride           = 0u;
+                            rec.instance_divisor = 0u;
+                            rec.maximum_index    = 0xFFFFFFu;
+                            rec.number_of_values_read_by_coordinate_shader = csVals;
+                            rec.number_of_values_read_by_vertex_shader     = vsVals;
+                        }
+                        continue;
                     }
 
                     uint32_t elemAddr  = va->BufferGpuVa + va->OffsetBytes;
@@ -3279,7 +3329,7 @@ Vc7V3dBuildCsdDispatch(
     }
 
     uint32_t groups[3] = { GroupsX, GroupsY, GroupsZ };
-    uint32_t unifVa = WriteUniformStream(Arena, cs, NULL, Bindings, NULL, 0, 0, groups, sharedVa);
+    uint32_t unifVa = WriteUniformStream(Arena, NULL, cs, NULL, Bindings, NULL, 0, 0, groups, sharedVa);
     if (!unifVa) return false;
 
     uint32_t wgsPerSg = 1u;
