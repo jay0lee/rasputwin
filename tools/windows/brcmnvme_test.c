@@ -753,11 +753,20 @@ static int cmd_test_reset_epoch(HANDLE hPort, int portNum, const wchar_t *path) 
     }
 
     /* Wait briefly for all background NTFS/vhdmp I/O to settle to idle */
-    Sleep(500);
-    if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telAfterIdle, sizeof(telAfterIdle), &ret) ||
-        ret != BRCMNVME_DIAG_STATUS_OK) {
-        printf("FAIL: final idle telemetry query failed (ret=%lu)\n", (unsigned long)ret);
-        return 1;
+    for (int idleTry = 0; idleTry < 15; idleTry++) {
+        Sleep(100);
+        if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telAfterIdle, sizeof(telAfterIdle), &ret) ||
+            ret != BRCMNVME_DIAG_STATUS_OK) {
+            printf("FAIL: final idle telemetry query failed (ret=%lu)\n", (unsigned long)ret);
+            return 1;
+        }
+        if (telAfterIdle.ActiveFree == telAfterIdle.MaxSlots &&
+            telAfterIdle.ActiveInFlight == 0U &&
+            telAfterIdle.ActiveBuilding == 0U &&
+            telAfterIdle.ActiveAborted == 0U &&
+            telAfterIdle.ActiveStaged == 0U) {
+            break;
+        }
     }
 
     ULONG injected_delta      = telAfterIdle.InjectedResetCount - telBefore.InjectedResetCount;
@@ -1844,11 +1853,20 @@ static int cmd_test_async_reset(HANDLE hPort, int portNum, const wchar_t *path) 
         tot_io  += args[i].io_errors;
     }
 
-    Sleep(300);
-    if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telFinal, sizeof(telFinal), &ret) ||
-        ret != BRCMNVME_DIAG_STATUS_OK) {
-        printf("FAIL: final telemetry query failed\n");
-        return 1;
+    for (int idleTry = 0; idleTry < 15; idleTry++) {
+        Sleep(100);
+        if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telFinal, sizeof(telFinal), &ret) ||
+            ret != BRCMNVME_DIAG_STATUS_OK) {
+            printf("FAIL: final telemetry query failed\n");
+            return 1;
+        }
+        if (telFinal.ActiveFree == telFinal.MaxSlots &&
+            telFinal.ActiveInFlight == 0U &&
+            telFinal.ActiveBuilding == 0U &&
+            telFinal.ActiveAborted == 0U &&
+            telFinal.ActiveStaged == 0U) {
+            break;
+        }
     }
 
     ULONG post_natural = telFinal.BusResetCount - telAfterInject.BusResetCount;
@@ -4685,9 +4703,9 @@ static int cmd_bench_4k(HANDLE hPort, int portNum, int argc, wchar_t **argv) {
                 }
             }
         }
-        (void)FlushFileBuffers(hFile);
         QueryPerformanceCounter(&tNow);
         wr_sec = (double)(tNow.QuadPart - tStart.QuadPart) / (double)qpf.QuadPart;
+        (void)FlushFileBuffers(hFile);
     }
 
     /* Post-write spot verification on 64 pages */

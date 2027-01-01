@@ -517,6 +517,8 @@ typedef struct _BRCMNVME_SLOT {
     ULONG64             PrpListPa;
     volatile VOID      *DataVa;         // Contiguous DMA buffer (MmCached in normal mode, MmNonCached in dump mode)
     ULONG64             DataPa;
+    ULONG64             DirectWritePrp1;// Non-zero when <=8 KB write uses direct-PRP DC CVAC on caller DataBuf
+    ULONG64             DirectWritePrp2;// Second 4 KB physical page PA for 2-page direct-PRP write
     ULONG               DataAllocBytes;
     BOOLEAN             DataAllocated;  // TRUE if allocated via StorPortAllocateContiguousMemorySpecifyCacheNode
     BOOLEAN             UncachedSlot;   // TRUE if DataVa is MmNonCached (DumpMode or dump self-test)
@@ -551,6 +553,7 @@ typedef struct _BRCMNVME_EXT {
     BOOLEAN             HmbEnabled;
     ULONG               PerfFlagsActive;
     ULONG               DcacheLineBytes;
+    volatile LONG       DirectWriteActive;
 
     //
     // NVMe Host Memory Buffer (HMB, FID 0x0D) state (normal mode only, up to 64 MB)
@@ -943,6 +946,86 @@ BrcmNvmeInvalidateCacheRange(
     if (DevExt != NULL && Bytes > 0) {
         (VOID)InterlockedExchangeAdd64(&DevExt->CacheInvalBytes, (LONG64)Bytes);
     }
+}
+
+//
+// Direct-PRP Zero-Copy Write Helper (#22):
+//   On _CCA=0 ARM64, DC CVAC is non-destructive (cleans dirty lines to PoC without
+//   invalidating). For <= 4 KB non-page-straddling DWORD-aligned writes (and 8 KB
+//   page-aligned writes), cleaning DataBuf in place and programming SQE PRP1/PRP2
+//   directly avoids a 4-8 KB RtlCopyMemory and eliminates dirtying 64-128 cache
+//   lines in slot->DataVa on the submitting thread.
+//   Safety: ResetDpc holds SRB_STATUS_BUS_RESET completion until CSTS.RDY == 0.
+//
+static FORCEINLINE BOOLEAN
+BrcmNvmeTryBuildDirectWritePrp(
+    _Inout_ PBRCMNVME_EXT DevExt,
+    _In_opt_ PVOID Srb,
+    _In_reads_bytes_(XferBytes) const VOID *DataBuf,
+    _In_ ULONG XferBytes,
+    _Out_ PULONG64 OutPrp1,
+    _Out_ PULONG64 OutPrp2
+    )
+{
+    *OutPrp1 = 0ULL;
+    *OutPrp2 = 0ULL;
+
+    if (DevExt == NULL || DevExt->DumpMode || !DevExt->CachedBounceEnabled ||
+        DataBuf == NULL || XferBytes == 0U || (((ULONG_PTR)DataBuf) & 3U) != 0U) {
+        return FALSE;
+    }
+
+    ULONG line = (DevExt->DcacheLineBytes >= 16U) ? DevExt->DcacheLineBytes : 64U;
+    ULONG pageOff = (ULONG)(((ULONG_PTR)DataBuf) & (ULONG_PTR)BRCMNVME_PAGE_MASK);
+
+    if ((ULONG64)pageOff + (ULONG64)XferBytes <= (ULONG64)BRCMNVME_PAGE_SIZE) {
+        ULONG physLen = 0U;
+        STOR_PHYSICAL_ADDRESS pa0 = StorPortGetPhysicalAddress(DevExt, NULL, (PVOID)DataBuf, &physLen);
+        if (pa0.QuadPart == 0 && Srb != NULL) {
+            pa0 = StorPortGetPhysicalAddress(DevExt, (PSCSI_REQUEST_BLOCK)Srb, (PVOID)DataBuf, &physLen);
+        }
+        ULONG64 p0 = (ULONG64)pa0.QuadPart;
+        if (p0 == 0ULL || (p0 & 3ULL) != 0ULL || p0 >= 0x1000000000ULL) {
+            return FALSE;
+        }
+        BrcmNvmeCleanCacheLines(DataBuf, XferBytes, line);
+        *OutPrp1 = p0;
+        if (__iso_volatile_load32((const volatile __int32 *)&DevExt->DirectWriteActive) == 0) {
+            (VOID)InterlockedExchange(&DevExt->DirectWriteActive, 1);
+        }
+        return TRUE;
+    }
+
+    if (pageOff == 0U && XferBytes <= (2U * BRCMNVME_PAGE_SIZE)) {
+        ULONG physLen0 = 0U;
+        ULONG physLen1 = 0U;
+        PVOID page1Va = (PVOID)((const UCHAR *)DataBuf + BRCMNVME_PAGE_SIZE);
+        STOR_PHYSICAL_ADDRESS pa0 = StorPortGetPhysicalAddress(DevExt, NULL, (PVOID)DataBuf, &physLen0);
+        if (pa0.QuadPart == 0 && Srb != NULL) {
+            pa0 = StorPortGetPhysicalAddress(DevExt, (PSCSI_REQUEST_BLOCK)Srb, (PVOID)DataBuf, &physLen0);
+        }
+        STOR_PHYSICAL_ADDRESS pa1 = StorPortGetPhysicalAddress(DevExt, NULL, page1Va, &physLen1);
+        if (pa1.QuadPart == 0 && Srb != NULL) {
+            pa1 = StorPortGetPhysicalAddress(DevExt, (PSCSI_REQUEST_BLOCK)Srb, page1Va, &physLen1);
+        }
+        ULONG64 p0 = (ULONG64)pa0.QuadPart;
+        ULONG64 p1 = (ULONG64)pa1.QuadPart;
+        if (p0 == 0ULL || p1 == 0ULL ||
+            (p0 & (ULONG64)BRCMNVME_PAGE_MASK) != 0ULL ||
+            (p1 & (ULONG64)BRCMNVME_PAGE_MASK) != 0ULL ||
+            p0 >= 0x1000000000ULL || p1 >= 0x1000000000ULL) {
+            return FALSE;
+        }
+        BrcmNvmeCleanCacheLines(DataBuf, XferBytes, line);
+        *OutPrp1 = p0;
+        *OutPrp2 = p1;
+        if (__iso_volatile_load32((const volatile __int32 *)&DevExt->DirectWriteActive) == 0) {
+            (VOID)InterlockedExchange(&DevExt->DirectWriteActive, 1);
+        }
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 // ============================================================================
@@ -2417,6 +2500,8 @@ BrcmNvmeGracefulShutdown(
                         slot->LastNvmeStatus = 0xFFFFU;
                         slot->Srb            = NULL;
                         slot->CachedBuffer   = NULL;
+                        slot->DirectWritePrp1 = 0ULL;
+                        slot->DirectWritePrp2 = 0ULL;
                         slot->TransferBytes  = 0;
                         slot->CopyOffset     = 0;
                         slot->Direction      = BrcmNvmeDirNone;
@@ -2451,9 +2536,11 @@ BrcmNvmeGracefulShutdown(
             }
         } else if (st == BrcmSlotStaged) {
             if (InterlockedCompareExchange(&slot->State, BrcmSlotCompleting, BrcmSlotStaged) == BrcmSlotStaged) {
-                slot->Srb           = NULL;
-                slot->CachedBuffer  = NULL;
-                slot->Direction     = BrcmNvmeDirNone;
+                slot->Srb             = NULL;
+                slot->CachedBuffer    = NULL;
+                slot->DirectWritePrp1 = 0ULL;
+                slot->DirectWritePrp2 = 0ULL;
+                slot->Direction       = BrcmNvmeDirNone;
                 slot->TransferBytes = 0;
                 slot->CopyOffset    = 0;
                 slot->IsFua         = FALSE;
@@ -2534,10 +2621,12 @@ BrcmNvmeAbortCopyingSlot(
     if (InterlockedCompareExchange(&Slot->State, BrcmSlotCompleting, BrcmSlotAbortedCopying) == BrcmSlotAbortedCopying) {
         PVOID pendingSrb = Slot->Srb;
         BOOLEAN internalPolled = Slot->InternalPolled;
-        Slot->LastNvmeStatus = 0xFFFFU;
-        Slot->Srb            = NULL;
-        Slot->CachedBuffer   = NULL;
-        Slot->TransferBytes  = 0;
+        Slot->LastNvmeStatus  = 0xFFFFU;
+        Slot->Srb             = NULL;
+        Slot->CachedBuffer    = NULL;
+        Slot->DirectWritePrp1 = 0ULL;
+        Slot->DirectWritePrp2 = 0ULL;
+        Slot->TransferBytes   = 0;
         Slot->CopyOffset     = 0;
         Slot->Direction      = BrcmNvmeDirNone;
         Slot->IsFua          = FALSE;
@@ -2564,12 +2653,15 @@ BrcmNvmeDrainIoCompletionsBounded(
     BOOLEAN yielded = FALSE;
     BOOLEAN anyRinged = FALSE;
     BOOLEAN abortReset = FALSE;
-    LONG64 batchReads    = 0;
-    LONG64 batchWrites   = 0;
-    LONG64 batchFua      = 0;
-    LONG64 batchFlushes  = 0;
-    LONG64 batchUnmaps   = 0;
-    LONG   batchIoErrors = 0;
+    LONG64 batchReads      = 0;
+    LONG64 batchWrites     = 0;
+    LONG64 batchFua        = 0;
+    LONG64 batchFlushes    = 0;
+    LONG64 batchUnmaps     = 0;
+    LONG64 batchCleanBytes = 0;
+    LONG64 batchInvalBytes = 0;
+    LONG   batchIoErrors   = 0;
+    ULONG  dcacheLine      = (DevExt->DcacheLineBytes >= 16U) ? DevExt->DcacheLineBytes : 64U;
     ULONG startEpoch = (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0);
     ULONG64 completeGuardTicks = (BudgetTicks > 0ULL && DevExt->QpcFreqHz > 0ULL)
         ? ((DevExt->QpcFreqHz * (ULONG64)BRCMNVME_DPC_COMPLETE_GUARD_US) / 1000000ULL)
@@ -2676,7 +2768,7 @@ BrcmNvmeDrainIoCompletionsBounded(
 
                                 // Mandatory Post-DMA invalidate: discard any Cortex-A76
                                 // speculative prefetches pulled into L1/L2 during DMA.
-                                BrcmNvmeInvalidateCacheRange(DevExt, srcChunk, chunk);
+                                BrcmNvmeInvalidateCacheLines(srcChunk, chunk, dcacheLine);
                                 RtlCopyMemory(dstChunk, srcChunk, chunk);
 
                                 slot->CopyOffset += chunk;
@@ -2713,7 +2805,7 @@ BrcmNvmeDrainIoCompletionsBounded(
                                 break;
                             }
                         } else {
-                            BrcmNvmeInvalidateCacheRange(DevExt, (const VOID *)slot->DataVa, slot->TransferBytes);
+                            BrcmNvmeInvalidateCacheLines((const VOID *)slot->DataVa, slot->TransferBytes, dcacheLine);
                             RtlCopyMemory(slot->CachedBuffer, (const VOID *)slot->DataVa, slot->TransferBytes);
                             slot->CopyOffset = slot->TransferBytes;
                         }
@@ -2750,6 +2842,8 @@ BrcmNvmeDrainIoCompletionsBounded(
                  InterlockedCompareExchange(&slot->State, BrcmSlotCompleting, BrcmSlotInFlight) == BrcmSlotInFlight)) {
                 PVOID srb = slot->Srb;
                 UCHAR dir = slot->Direction;
+                ULONG doneBytes = slot->TransferBytes;
+                BOOLEAN uncachedSlot = slot->UncachedSlot;
                 BOOLEAN isFua = slot->IsFua;
                 BOOLEAN internalPolled = slot->InternalPolled;
                 slot->LastNvmeStatus = nvmeStatus;
@@ -2757,10 +2851,16 @@ BrcmNvmeDrainIoCompletionsBounded(
                 if (nvmeStatus == 0) {
                     if (dir == BrcmNvmeDirRead) {
                         batchReads++;
+                        if (DevExt->CachedBounceEnabled && !uncachedSlot && doneBytes > 0U) {
+                            batchInvalBytes += (LONG64)doneBytes * 2LL;
+                        }
                     } else if (dir == BrcmNvmeDirWrite) {
                         batchWrites++;
                         if (isFua) {
                             batchFua++;
+                        }
+                        if (DevExt->CachedBounceEnabled && !uncachedSlot && doneBytes > 0U) {
+                            batchCleanBytes += (LONG64)doneBytes;
                         }
                     } else if (dir == BrcmNvmeDirFlush) {
                         batchFlushes++;
@@ -2786,9 +2886,11 @@ BrcmNvmeDrainIoCompletionsBounded(
                     }
                 }
 
-                slot->Srb           = NULL;
-                slot->CachedBuffer  = NULL;
-                slot->TransferBytes = 0;
+                slot->Srb             = NULL;
+                slot->CachedBuffer    = NULL;
+                slot->DirectWritePrp1 = 0ULL;
+                slot->DirectWritePrp2 = 0ULL;
+                slot->TransferBytes   = 0;
                 slot->CopyOffset    = 0;
                 slot->Direction     = BrcmNvmeDirNone;
                 slot->IsFua         = FALSE;
@@ -2824,6 +2926,12 @@ BrcmNvmeDrainIoCompletionsBounded(
     }
     if (batchIoErrors > 0) {
         (VOID)InterlockedExchangeAdd(&DevExt->NvmeIoErrors, batchIoErrors);
+    }
+    if (batchCleanBytes > 0) {
+        (VOID)InterlockedExchangeAdd64(&DevExt->CacheCleanBytes, batchCleanBytes);
+    }
+    if (batchInvalBytes > 0) {
+        (VOID)InterlockedExchangeAdd64(&DevExt->CacheInvalBytes, batchInvalBytes);
     }
 
     if (!abortReset && DevExt->Initialized &&
@@ -3230,14 +3338,16 @@ BrcmNvmeAcquireSlotForQueue(
             }
             slot->AssignedCid    = (USHORT)(((USHORT)slot->Generation << 8) | idx);
             slot->SubmitEpoch    = (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0);
-            slot->Srb            = NULL;
-            slot->CachedBuffer   = NULL;
-            slot->TransferBytes  = 0;
-            slot->CopyOffset     = 0;
-            slot->Direction      = BrcmNvmeDirNone;
-            slot->IsFua          = FALSE;
-            slot->InternalPolled = FALSE;
-            slot->LastNvmeStatus = 0;
+            slot->Srb             = NULL;
+            slot->CachedBuffer    = NULL;
+            slot->DirectWritePrp1 = 0ULL;
+            slot->DirectWritePrp2 = 0ULL;
+            slot->TransferBytes   = 0;
+            slot->CopyOffset      = 0;
+            slot->Direction       = BrcmNvmeDirNone;
+            slot->IsFua           = FALSE;
+            slot->InternalPolled  = FALSE;
+            slot->LastNvmeStatus  = 0;
             return (LONG)idx;
         }
     }
@@ -3256,11 +3366,13 @@ BrcmNvmeAcquireSlotForQueue(
                 if (slot->Generation == 0) {
                     slot->Generation = 1;
                 }
-                slot->AssignedCid    = (USHORT)(((USHORT)slot->Generation << 8) | idx);
-                slot->SubmitEpoch    = (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0);
-                slot->Srb            = NULL;
-                slot->CachedBuffer   = NULL;
-                slot->TransferBytes  = 0;
+                slot->AssignedCid     = (USHORT)(((USHORT)slot->Generation << 8) | idx);
+                slot->SubmitEpoch     = (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0);
+                slot->Srb             = NULL;
+                slot->CachedBuffer    = NULL;
+                slot->DirectWritePrp1 = 0ULL;
+                slot->DirectWritePrp2 = 0ULL;
+                slot->TransferBytes   = 0;
                 slot->CopyOffset     = 0;
                 slot->Direction      = BrcmNvmeDirNone;
                 slot->IsFua          = FALSE;
@@ -3334,9 +3446,11 @@ BrcmNvmeClaimOrReleaseStagedSlot(
 
     if (slot->SubmitEpoch == preEpoch && slot->AssignedCid == preCid) {
         if (InterlockedCompareExchange(&slot->State, BrcmSlotCompleting, BrcmSlotStaged) == BrcmSlotStaged) {
-            slot->Srb            = NULL;
-            slot->CachedBuffer   = NULL;
-            slot->TransferBytes  = 0;
+            slot->Srb             = NULL;
+            slot->CachedBuffer    = NULL;
+            slot->DirectWritePrp1 = 0ULL;
+            slot->DirectWritePrp2 = 0ULL;
+            slot->TransferBytes   = 0;
             slot->CopyOffset     = 0;
             slot->Direction      = BrcmNvmeDirNone;
             slot->IsFua          = FALSE;
@@ -3401,18 +3515,22 @@ BrcmNvmeCommitAndEnqueueSlot(
     ULONG epoch = (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0);
     if (!DevExt->Initialized || DevExt->ShuttingDown ||
         InterlockedCompareExchange(&DevExt->ResetState, 0, 0) != (LONG)BrcmResetIdle) {
-        slot->Srb           = NULL;
-        slot->CachedBuffer  = NULL;
-        slot->TransferBytes = 0;
-        slot->CopyOffset    = 0;
-        slot->Direction     = BrcmNvmeDirNone;
-        slot->IsFua         = FALSE;
+        slot->Srb             = NULL;
+        slot->CachedBuffer    = NULL;
+        slot->DirectWritePrp1 = 0ULL;
+        slot->DirectWritePrp2 = 0ULL;
+        slot->TransferBytes   = 0;
+        slot->CopyOffset      = 0;
+        slot->Direction       = BrcmNvmeDirNone;
+        slot->IsFua           = FALSE;
         BrcmNvmeFreeSlot(DevExt, SlotIdx);
         if (!DevExt->DumpMode) {
             BrcmNvmeReleaseSqLock(ioq);
         }
         InterlockedIncrement(&DevExt->BusyCount);
-        StorPortBusy(DevExt, 2);
+        if (!DevExt->AdapterPaused) {
+            StorPortBusy(DevExt, 2);
+        }
         SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
         StorPortNotification(RequestComplete, DevExt, Srb);
         return FALSE;
@@ -3421,18 +3539,22 @@ BrcmNvmeCommitAndEnqueueSlot(
     slot->SubmitEpoch = epoch;
     if (InterlockedCompareExchange(&slot->State, BrcmSlotInFlight, BrcmSlotBuilding) != BrcmSlotBuilding) {
         // Reset transitioned Building -> AbortedBuilding while preparing the slot
-        slot->Srb           = NULL;
-        slot->CachedBuffer  = NULL;
-        slot->TransferBytes = 0;
-        slot->CopyOffset    = 0;
-        slot->Direction     = BrcmNvmeDirNone;
-        slot->IsFua         = FALSE;
+        slot->Srb             = NULL;
+        slot->CachedBuffer    = NULL;
+        slot->DirectWritePrp1 = 0ULL;
+        slot->DirectWritePrp2 = 0ULL;
+        slot->TransferBytes   = 0;
+        slot->CopyOffset      = 0;
+        slot->Direction       = BrcmNvmeDirNone;
+        slot->IsFua           = FALSE;
         BrcmNvmeFreeSlot(DevExt, SlotIdx);
         if (!DevExt->DumpMode) {
             BrcmNvmeReleaseSqLock(ioq);
         }
         InterlockedIncrement(&DevExt->BusyCount);
-        StorPortBusy(DevExt, 2);
+        if (!DevExt->AdapterPaused) {
+            StorPortBusy(DevExt, 2);
+        }
         SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
         StorPortNotification(RequestComplete, DevExt, Srb);
         return FALSE;
@@ -3442,18 +3564,22 @@ BrcmNvmeCommitAndEnqueueSlot(
     if (!DevExt->Initialized || DevExt->ShuttingDown ||
         (ULONG)InterlockedCompareExchange(&DevExt->ResetEpoch, 0, 0) != epoch) {
         if (InterlockedCompareExchange(&slot->State, BrcmSlotCompleting, BrcmSlotInFlight) == BrcmSlotInFlight) {
-            slot->Srb           = NULL;
-            slot->CachedBuffer  = NULL;
-            slot->TransferBytes = 0;
-            slot->CopyOffset    = 0;
-            slot->Direction     = BrcmNvmeDirNone;
-            slot->IsFua         = FALSE;
+            slot->Srb             = NULL;
+            slot->CachedBuffer    = NULL;
+            slot->DirectWritePrp1 = 0ULL;
+            slot->DirectWritePrp2 = 0ULL;
+            slot->TransferBytes   = 0;
+            slot->CopyOffset      = 0;
+            slot->Direction       = BrcmNvmeDirNone;
+            slot->IsFua           = FALSE;
             BrcmNvmeFreeSlot(DevExt, SlotIdx);
             if (!DevExt->DumpMode) {
                 BrcmNvmeReleaseSqLock(ioq);
             }
             InterlockedIncrement(&DevExt->BusyCount);
-            StorPortBusy(DevExt, 2);
+            if (!DevExt->AdapterPaused) {
+                StorPortBusy(DevExt, 2);
+            }
             SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
             StorPortNotification(RequestComplete, DevExt, Srb);
             return FALSE;
@@ -3674,17 +3800,24 @@ BrcmNvmeSubmitReadWriteAsync(
     slot->IsFua         = (IsWrite && effectiveFua);
 
     if (!alreadyStaged) {
+        ULONG dline = (DevExt->DcacheLineBytes >= 16U) ? DevExt->DcacheLineBytes : 64U;
+        slot->DirectWritePrp1 = 0ULL;
+        slot->DirectWritePrp2 = 0ULL;
         if (IsWrite) {
             if (DevExt->CachedBounceEnabled && !slot->UncachedSlot) {
-                RtlCopyMemory((PVOID)slot->DataVa, dataBuf, xferBytes);
-                BrcmNvmeCleanCacheRange(DevExt, (const VOID *)slot->DataVa, xferBytes);
+                if (!BrcmNvmeTryBuildDirectWritePrp(
+                        DevExt, Srb, dataBuf, xferBytes,
+                        &slot->DirectWritePrp1, &slot->DirectWritePrp2)) {
+                    RtlCopyMemory((PVOID)slot->DataVa, dataBuf, xferBytes);
+                    BrcmNvmeCleanCacheLines((const VOID *)slot->DataVa, xferBytes, dline);
+                }
             } else {
                 BrcmNvmeCopyToUncached(slot->DataVa, dataBuf, xferBytes);
             }
         } else if (DevExt->CachedBounceEnabled && !slot->UncachedSlot) {
             // Mandatory Pre-DMA invalidate: discard any dirty L1/L2 lines left from
             // prior slot use so late cache eviction can never overwrite incoming DMA.
-            BrcmNvmeInvalidateCacheRange(DevExt, (const VOID *)slot->DataVa, xferBytes);
+            BrcmNvmeInvalidateCacheLines((const VOID *)slot->DataVa, xferBytes, dline);
         }
     }
 
@@ -3694,11 +3827,16 @@ BrcmNvmeSubmitReadWriteAsync(
     sqe.Opcode    = IsWrite ? NVME_OPC_WRITE : NVME_OPC_READ;
     sqe.CommandId = slot->AssignedCid;
     sqe.Nsid      = DevExt->ActiveNsid;
-    sqe.Prp1      = slot->DataPa;
-    if (numPages == 2U) {
-        sqe.Prp2 = slot->DataPa + BRCMNVME_PAGE_SIZE;
-    } else if (numPages > 2U) {
-        sqe.Prp2 = slot->PrpListPa;
+    if (IsWrite && slot->DirectWritePrp1 != 0ULL) {
+        sqe.Prp1 = slot->DirectWritePrp1;
+        sqe.Prp2 = slot->DirectWritePrp2;
+    } else {
+        sqe.Prp1 = slot->DataPa;
+        if (numPages == 2U) {
+            sqe.Prp2 = slot->DataPa + BRCMNVME_PAGE_SIZE;
+        } else if (numPages > 2U) {
+            sqe.Prp2 = slot->PrpListPa;
+        }
     }
     sqe.Cdw10     = (ULONG)(StartLba & 0xFFFFFFFFULL);
     sqe.Cdw11     = (ULONG)(StartLba >> 32);
@@ -4256,6 +4394,14 @@ BrcmNvmeComposeTelemetryFlags(
     if (DevExt->ActiveIoQueues > 1U) { flags |= BRCMNVME_TEL_FLAG_MULTI_QUEUE; }
     if (DevExt->PerfOptsEnabled)     { flags |= BRCMNVME_TEL_FLAG_PERF_OPTS; }
     if (DevExt->HmbEnabled)          { flags |= BRCMNVME_TEL_FLAG_HMB_ENABLED; }
+    if (InterlockedCompareExchange((volatile LONG *)&DevExt->DirectWriteActive, 0, 0) != 0) {
+        flags |= BRCMNVME_TEL_FLAG_DIRECT_WRITE_PRP;
+    }
+#ifdef STOR_PERF_DPC_REDIRECTION_CURRENT_CPU
+    if ((DevExt->PerfFlagsActive & STOR_PERF_DPC_REDIRECTION_CURRENT_CPU) != 0U) {
+        flags |= BRCMNVME_TEL_FLAG_DPC_REDIR_CUR_CPU;
+    }
+#endif
     return flags;
 }
 
@@ -4873,7 +5019,7 @@ BrcmNvmeHandleIoControl(
 
         tel->Version       = BRCMNVME_TELEMETRY_VERSION_1;
         tel->Size          = sizeof(BRCMNVME_TELEMETRY_V1);
-        tel->DriverVersion = BRCMNVME_DRIVER_VERSION_1_6_1_0;
+        tel->DriverVersion = BRCMNVME_DRIVER_VERSION_1_6_2_0;
         tel->Flags         = BrcmNvmeComposeTelemetryFlags(DevExt);
 
         tel->MaxIsrUs     = (ULONG)InterlockedCompareExchange(&DevExt->MaxIsrUs, 0, 0);
@@ -4903,7 +5049,9 @@ BrcmNvmeHandleIoControl(
             else if (st == BrcmSlotBuilding)        { cntBuilding++; }
             else if (st == BrcmSlotAbortedBuilding) { cntAborted++; }
             else if (st == BrcmSlotStaged)          { cntStaged++; }
-            else if (st == BrcmSlotInFlight)        { inFlight++; }
+            else if (st == BrcmSlotInFlight ||
+                     st == BrcmSlotCopying ||
+                     st == BrcmSlotCompleting)      { inFlight++; }
         }
         tel->ActiveInFlight = inFlight;
         tel->ActiveFree     = cntFree;
@@ -5294,18 +5442,25 @@ BrcmNvmeHwBuildIo(
                         PBRCMNVME_SLOT slot = &devExt->Slots[slotIdx];
                         ULONG  epoch = slot->SubmitEpoch;
                         USHORT cid   = slot->AssignedCid;
-                        slot->Direction     = isWrite ? BrcmNvmeDirWrite : BrcmNvmeDirRead;
-                        slot->TransferBytes = xferBytes;
+                        ULONG  dline = (devExt->DcacheLineBytes >= 16U) ? devExt->DcacheLineBytes : 64U;
+                        slot->Direction       = isWrite ? BrcmNvmeDirWrite : BrcmNvmeDirRead;
+                        slot->TransferBytes   = xferBytes;
+                        slot->DirectWritePrp1 = 0ULL;
+                        slot->DirectWritePrp2 = 0ULL;
                         if (isWrite) {
                             if (devExt->CachedBounceEnabled) {
-                                RtlCopyMemory((PVOID)slot->DataVa, dataBuf, xferBytes);
-                                BrcmNvmeCleanCacheRange(devExt, (const VOID *)slot->DataVa, xferBytes);
+                                if (!BrcmNvmeTryBuildDirectWritePrp(
+                                        devExt, srb, dataBuf, xferBytes,
+                                        &slot->DirectWritePrp1, &slot->DirectWritePrp2)) {
+                                    RtlCopyMemory((PVOID)slot->DataVa, dataBuf, xferBytes);
+                                    BrcmNvmeCleanCacheLines((const VOID *)slot->DataVa, xferBytes, dline);
+                                }
                             } else {
                                 BrcmNvmeCopyToUncached(slot->DataVa, dataBuf, xferBytes);
                             }
                         } else if (devExt->CachedBounceEnabled) {
                             // Pre-DMA cache invalidate off the StartIoLock/CompletionDpc critical path
-                            BrcmNvmeInvalidateCacheRange(devExt, (const VOID *)slot->DataVa, xferBytes);
+                            BrcmNvmeInvalidateCacheLines((const VOID *)slot->DataVa, xferBytes, dline);
                         }
 
                         if ((ULONG)InterlockedCompareExchange(&devExt->ResetEpoch, 0, 0) == epoch &&
@@ -5316,8 +5471,10 @@ BrcmNvmeHwBuildIo(
                             srbExt->PreallocatedEpoch = epoch;
                         } else {
                             // Reset fired while copying (State transitioned 1 -> 2 or epoch advanced)
-                            slot->Direction     = BrcmNvmeDirNone;
-                            slot->TransferBytes = 0;
+                            slot->Direction       = BrcmNvmeDirNone;
+                            slot->TransferBytes   = 0;
+                            slot->DirectWritePrp1 = 0ULL;
+                            slot->DirectWritePrp2 = 0ULL;
                             BrcmNvmeFreeSlot(devExt, (USHORT)slotIdx);
                             InterlockedIncrement(&devExt->StalePreallocDropped);
                         }
@@ -5362,7 +5519,6 @@ BrcmNvmeHandlePowerUp(
         StorPortAcquireSpinLock(DevExt, InterruptLock, NULL, &lockHandle);
 
         BrcmNvmeWriteReg32Posted(DevExt, NVME_REG_INTMS, 0xFFFFFFFFU);
-        DevExt->Initialized = FALSE;
         InterlockedExchange(&DevExt->DpcPending, 0);
         (VOID)InterlockedIncrement(&DevExt->ResetEpoch);
 
@@ -5375,6 +5531,7 @@ BrcmNvmeHandlePowerUp(
         DevExt->ResetAdminCmdPending  = FALSE;
         DevExt->ResetAdminExpectedCid = 0;
         InterlockedExchange(&DevExt->ResetState, (LONG)BrcmResetWaitDisable);
+        DevExt->Initialized = FALSE;
 
         StorPortReleaseSpinLock(DevExt, &lockHandle);
 
@@ -5791,24 +5948,26 @@ BrcmNvmeHwStartIo(
         return TRUE;
     }
 
-    if (InterlockedCompareExchange(&devExt->ResetState, 0, 0) != (LONG)BrcmResetIdle) {
-        //
-        // Non-blocking async reset is actively bringing the controller back online:
-        // return SRB_STATUS_BUSY (never SRB_STATUS_NO_DEVICE!) so any SRB dispatched
-        // before StorPortPause freezes the queue is transparently re-queued until
-        // StorPortResume.
-        //
+    if (!devExt->Initialized ||
+        devExt->ShuttingDown ||
+        InterlockedCompareExchange(&devExt->ResetState, 0, 0) != (LONG)BrcmResetIdle) {
         (VOID)BrcmNvmeClaimOrReleaseStagedSlot(devExt, srb, FALSE, NULL);
-        InterlockedIncrement(&devExt->BusyCount);
-        StorPortBusy(devExt, 2);
-        SrbSetSrbStatus(srb, SRB_STATUS_BUSY);
-        StorPortNotification(RequestComplete, devExt, srb);
-        return TRUE;
-    }
-
-    if (!devExt->Initialized || devExt->ShuttingDown) {
-        (VOID)BrcmNvmeClaimOrReleaseStagedSlot(devExt, srb, FALSE, NULL);
-        SrbSetSrbStatus(srb, SRB_STATUS_NO_DEVICE);
+        if (!devExt->ShuttingDown &&
+            InterlockedCompareExchange(&devExt->ResetState, 0, 0) != (LONG)BrcmResetIdle) {
+            //
+            // Non-blocking async reset is actively bringing the controller back online:
+            // return SRB_STATUS_BUSY (never SRB_STATUS_NO_DEVICE!) so any SRB dispatched
+            // across STOR_PERF_CONCURRENT_CHANNELS before StorPortPause freezes the queue
+            // is transparently re-queued until StorPortResume.
+            //
+            InterlockedIncrement(&devExt->BusyCount);
+            if (!devExt->AdapterPaused) {
+                StorPortBusy(devExt, 2);
+            }
+            SrbSetSrbStatus(srb, SRB_STATUS_BUSY);
+        } else {
+            SrbSetSrbStatus(srb, SRB_STATUS_NO_DEVICE);
+        }
         StorPortNotification(RequestComplete, devExt, srb);
         return TRUE;
     }
@@ -6030,6 +6189,9 @@ BrcmNvmeConfigurePerfOpts(
     ULONG desired = STOR_PERF_DPC_REDIRECTION |
                     STOR_PERF_OPTIMIZE_FOR_COMPLETION_DURING_STARTIO |
                     STOR_PERF_NO_SGL;
+#ifdef STOR_PERF_DPC_REDIRECTION_CURRENT_CPU
+    desired |= STOR_PERF_DPC_REDIRECTION_CURRENT_CPU;
+#endif
     if (DevExt->ActiveIoQueues > 1U) {
         desired |= STOR_PERF_CONCURRENT_CHANNELS;
     }
@@ -6304,6 +6466,16 @@ BrcmNvmeResetDpc(
     InterlockedExchange(&devExt->ResetDpcQueued, 0);
 
     //
+    // Hold SRB_STATUS_BUS_RESET completion until CSTS.RDY == 0 transitions
+    // ResetState out of BrcmResetWaitDisable so NVMe DMA is 100% quiesced
+    // before any DirectWritePrp1/2 caller MDL pages are unlocked.
+    //
+    if (InterlockedCompareExchange(&devExt->ResetState, 0, 0) == (LONG)BrcmResetWaitDisable) {
+        BrcmNvmeArmResetTimer(devExt, BRCMNVME_RESET_TICK_US);
+        return;
+    }
+
+    //
     // Complete bus-reset aborted SRBs in cooperative 4-SRB DISPATCH_LEVEL slices
     // (~3 us/slice) rather than inside BrcmNvmeResetLocked at DIRQL, keeping both
     // HwResetBus (< 10 us at DIRQL) and sibling vc7km DPCs (< 50 us) glitch-free.
@@ -6385,22 +6557,19 @@ BrcmNvmeResetTimerCallback(
         } else {
             //
             // Zero-Poll Queue Clear Optimization (NVME-WP3 §6):
-            // Only ACQ (256 B) and ActiveIoQueues IOCQs (4 x 2048 B) phase tags need zeroing,
-            // whereas ASQ/IOSQ entries are written in full 64B blocks before ringing SQ Tail.
+            // Clear only ACQ CommandId|StatusPhase DWORDs (64 B) before CC.EN=1 here,
+            // and clear IOCQ CommandId|StatusPhase DWORDs in BrcmResetWaitEnable before
+            // CREATE_CQ so every DISPATCH_LEVEL timer tick stays ~1.5-2.5 us (< 35 us).
             //
-            BrcmNvmeZeroUncached(
-                (volatile VOID *)devExt->AdminCqVa,
-                (SIZE_T)BRCMNVME_ADMIN_QUEUE_DEPTH * sizeof(BRCMNVME_CQE));
+            if (devExt->AdminCqVa != NULL) {
+                for (USHORT e = 0; e < BRCMNVME_ADMIN_QUEUE_DEPTH; e++) {
+                    __iso_volatile_store32((volatile __int32 *)&devExt->AdminCqVa[e].CommandId, 0);
+                }
+            }
+            BRCMNVME_DSB_SY();
             USHORT numQ = (devExt->ActiveIoQueues > 0U && devExt->ActiveIoQueues <= BRCMNVME_MAX_IO_QUEUES)
                 ? devExt->ActiveIoQueues
                 : 1U;
-            for (USHORT q = 0; q < numQ; q++) {
-                if (devExt->IoQueues[q].CqVa != NULL) {
-                    BrcmNvmeZeroUncached(
-                        (volatile VOID *)devExt->IoQueues[q].CqVa,
-                        (SIZE_T)devExt->IoQueueDepth * sizeof(BRCMNVME_CQE));
-                }
-            }
 
             if ((ULONG)InterlockedCompareExchange(&devExt->ResetEpoch, 0, 0) == epoch) {
                 devExt->AdminSqTail          = 0;
@@ -6434,6 +6603,11 @@ BrcmNvmeResetTimerCallback(
                     (LONG)BrcmResetWaitEnable,
                     (LONG)BrcmResetWaitDisable);
             }
+            if (__iso_volatile_load16((const volatile __int16 *)&devExt->ResetAbortCount) != 0U) {
+                if (InterlockedCompareExchange(&devExt->ResetDpcQueued, 1, 0) == 0) {
+                    StorPortIssueDpc(devExt, &devExt->ResetDpc, NULL, NULL);
+                }
+            }
             BrcmNvmeArmResetTimer(devExt, BRCMNVME_RESET_TICK_US);
         }
     } else if (state == (LONG)BrcmResetWaitEnable) {
@@ -6444,6 +6618,18 @@ BrcmNvmeResetTimerCallback(
             BrcmNvmeArmResetTimer(devExt, BRCMNVME_RESET_TICK_US);
         } else {
             if ((ULONG)InterlockedCompareExchange(&devExt->ResetEpoch, 0, 0) == epoch) {
+                USHORT numQ = (devExt->ActiveIoQueues > 0U && devExt->ActiveIoQueues <= BRCMNVME_MAX_IO_QUEUES)
+                    ? devExt->ActiveIoQueues
+                    : 1U;
+                for (USHORT q = 0; q < numQ; q++) {
+                    volatile BRCMNVME_CQE *cq = devExt->IoQueues[q].CqVa;
+                    if (cq != NULL) {
+                        for (USHORT e = 0; e < devExt->IoQueueDepth; e++) {
+                            __iso_volatile_store32((volatile __int32 *)&cq[e].CommandId, 0);
+                        }
+                    }
+                }
+                BRCMNVME_DSB_SY();
                 devExt->ResetAdminStep       = 0;
                 devExt->ResetAdminCmdPending = FALSE;
                 if (InterlockedCompareExchange(
@@ -6501,25 +6687,32 @@ BrcmNvmeResetTimerCallback(
                 if (devExt->ResetAdminCmdPending) {
                     BrcmNvmeArmResetTimer(devExt, BRCMNVME_RESET_TICK_US);
                 } else if (devExt->ResetAdminStep >= 3U) {
-                    BOOLEAN completedOk = FALSE;
-                    STOR_LOCK_HANDLE lockHandle = { 0 };
-                    StorPortAcquireSpinLock(devExt, InterruptLock, NULL, &lockHandle);
-                    if ((ULONG)InterlockedCompareExchange(&devExt->ResetEpoch, 0, 0) == epoch &&
-                        !devExt->ShuttingDown) {
-                        devExt->Initialized = TRUE;
-                        InterlockedExchange(&devExt->ControllerShutdownComplete, 0);
-                        InterlockedExchange(&devExt->ResetState, (LONG)BrcmResetIdle);
-                        BrcmNvmeWriteReg32Posted(devExt, NVME_REG_INTMC, 0x00000001U);
-                        completedOk = TRUE;
-                    }
-                    StorPortReleaseSpinLock(devExt, &lockHandle);
-
-                    if (completedOk) {
-                        if (devExt->AdapterPaused) {
-                            devExt->AdapterPaused = FALSE;
-                            StorPortResume(devExt);
+                    if (__iso_volatile_load16((const volatile __int16 *)&devExt->ResetAbortCount) != 0U) {
+                        if (InterlockedCompareExchange(&devExt->ResetDpcQueued, 1, 0) == 0) {
+                            StorPortIssueDpc(devExt, &devExt->ResetDpc, NULL, NULL);
                         }
-                        StorPortNotification(RequestTimerCall, devExt, BrcmNvmeWatchdogTimer, BRCMNVME_WATCHDOG_US);
+                        BrcmNvmeArmResetTimer(devExt, BRCMNVME_RESET_TICK_US);
+                    } else {
+                        BOOLEAN completedOk = FALSE;
+                        STOR_LOCK_HANDLE lockHandle = { 0 };
+                        StorPortAcquireSpinLock(devExt, InterruptLock, NULL, &lockHandle);
+                        if ((ULONG)InterlockedCompareExchange(&devExt->ResetEpoch, 0, 0) == epoch &&
+                            !devExt->ShuttingDown) {
+                            devExt->Initialized = TRUE;
+                            InterlockedExchange(&devExt->ControllerShutdownComplete, 0);
+                            InterlockedExchange(&devExt->ResetState, (LONG)BrcmResetIdle);
+                            BrcmNvmeWriteReg32Posted(devExt, NVME_REG_INTMC, 0x00000001U);
+                            completedOk = TRUE;
+                        }
+                        StorPortReleaseSpinLock(devExt, &lockHandle);
+
+                        if (completedOk) {
+                            if (devExt->AdapterPaused) {
+                                devExt->AdapterPaused = FALSE;
+                                StorPortResume(devExt);
+                            }
+                            StorPortNotification(RequestTimerCall, devExt, BrcmNvmeWatchdogTimer, BRCMNVME_WATCHDOG_US);
+                        }
                     }
                 }
             }
@@ -6542,6 +6735,11 @@ BrcmNvmeResetTimerCallback(
         // Hard Invariant (NVME-WP3 §7.2): EVERY StorPortPause MUST have a guaranteed
         // StorPortResume on both completion and timeout/failure paths!
         //
+        if (resumeNow && __iso_volatile_load16((const volatile __int16 *)&devExt->ResetAbortCount) != 0U) {
+            if (InterlockedCompareExchange(&devExt->ResetDpcQueued, 1, 0) == 0) {
+                StorPortIssueDpc(devExt, &devExt->ResetDpc, NULL, NULL);
+            }
+        }
         if (resumeNow && devExt->AdapterPaused) {
             devExt->AdapterPaused = FALSE;
             StorPortResume(devExt);
@@ -6574,15 +6772,30 @@ BrcmNvmeResetLocked(
         InterlockedIncrement(&DevExt->InjectedResetCount);
     }
 
+    BOOLEAN useSyncReset = (DevExt->DumpMode || DevExt->ResetTimerHandle == NULL || !DevExt->IdentifyValid);
+
     BrcmNvmeWriteReg32Posted(DevExt, NVME_REG_INTMS, 0xFFFFFFFFU);
-    DevExt->Initialized        = FALSE;
-    DevExt->AdminSmartPending  = FALSE;
-    DevExt->SmartTickCounter   = 0;
+    DevExt->AdminSmartPending = FALSE;
+    DevExt->SmartTickCounter  = 0;
     InterlockedExchange(&DevExt->DpcPending, 0);
     ULONG newEpoch = (ULONG)InterlockedIncrement(&DevExt->ResetEpoch);
-    BRCMNVME_DMB_OSH();
 
-    BOOLEAN useSyncReset = (DevExt->DumpMode || DevExt->ResetTimerHandle == NULL || !DevExt->IdentifyValid);
+    //
+    // Publish ResetState = BrcmResetWaitDisable BEFORE clearing Initialized so a
+    // concurrent STOR_PERF_CONCURRENT_CHANNELS HwStartIo thread can never observe
+    // (!Initialized && ResetState == BrcmResetIdle) and return SRB_STATUS_NO_DEVICE.
+    //
+    if (!useSyncReset) {
+        DevExt->ShuttingDown          = FALSE;
+        DevExt->ResetStartTicks       = t0;
+        DevExt->ResetAdminStep        = 0;
+        DevExt->ResetAdminCmdPending  = FALSE;
+        DevExt->ResetAdminExpectedCid = 0;
+        InterlockedExchange(&DevExt->ControllerShutdownComplete, 0);
+        InterlockedExchange(&DevExt->ResetState, (LONG)BrcmResetWaitDisable);
+    }
+    DevExt->Initialized = FALSE;
+    BRCMNVME_DMB_OSH();
 
     //
     // Atomically reclaim all active slots under InterruptLock via 4-DWORD SlotBusyMask:
@@ -6615,10 +6828,12 @@ BrcmNvmeResetLocked(
                         if (prevSt == BrcmSlotInFlight) {
                             PVOID pendingSrb = slot->Srb;
                             BOOLEAN internalPolled = slot->InternalPolled;
-                            slot->LastNvmeStatus = 0xFFFFU;
-                            slot->Srb            = NULL;
-                            slot->CachedBuffer   = NULL;
-                            slot->TransferBytes  = 0;
+                            slot->LastNvmeStatus  = 0xFFFFU;
+                            slot->Srb             = NULL;
+                            slot->CachedBuffer    = NULL;
+                            slot->DirectWritePrp1 = 0ULL;
+                            slot->DirectWritePrp2 = 0ULL;
+                            slot->TransferBytes   = 0;
                             slot->CopyOffset     = 0;
                             slot->Direction      = BrcmNvmeDirNone;
                             slot->IsFua          = FALSE;
@@ -6659,12 +6874,14 @@ BrcmNvmeResetLocked(
             } else if (st == BrcmSlotStaged) {
                 if (slot->SubmitEpoch != newEpoch) {
                     if (InterlockedCompareExchange(&slot->State, BrcmSlotCompleting, BrcmSlotStaged) == BrcmSlotStaged) {
-                        slot->Srb           = NULL;
-                        slot->CachedBuffer  = NULL;
-                        slot->Direction     = BrcmNvmeDirNone;
-                        slot->TransferBytes = 0;
-                        slot->CopyOffset    = 0;
-                        slot->IsFua         = FALSE;
+                        slot->Srb             = NULL;
+                        slot->CachedBuffer    = NULL;
+                        slot->DirectWritePrp1 = 0ULL;
+                        slot->DirectWritePrp2 = 0ULL;
+                        slot->Direction       = BrcmNvmeDirNone;
+                        slot->TransferBytes   = 0;
+                        slot->CopyOffset      = 0;
+                        slot->IsFua           = FALSE;
                         BrcmNvmeFreeSlot(DevExt, i);
                     }
                 }
@@ -6680,9 +6897,6 @@ BrcmNvmeResetLocked(
         return ok;
     }
 
-    DevExt->ShuttingDown = FALSE;
-    InterlockedExchange(&DevExt->ControllerShutdownComplete, 0);
-
     if (!DeferDpcToCaller && !DevExt->AdapterPaused) {
         if (StorPortPause(DevExt, 10)) {
             DevExt->AdapterPaused = TRUE;
@@ -6692,12 +6906,6 @@ BrcmNvmeResetLocked(
     ULONG ccDisable = NVME_CC_IOCQES_16B | NVME_CC_IOSQES_64B |
                       NVME_CC_AMS_RR | NVME_CC_MPS_4K | NVME_CC_CSS_NVM;
     BrcmNvmeWriteReg32Posted(DevExt, NVME_REG_CC, ccDisable);
-
-    DevExt->ResetStartTicks       = t0;
-    DevExt->ResetAdminStep        = 0;
-    DevExt->ResetAdminCmdPending  = FALSE;
-    DevExt->ResetAdminExpectedCid = 0;
-    InterlockedExchange(&DevExt->ResetState, (LONG)BrcmResetWaitDisable);
 
     if (!DeferDpcToCaller) {
         if (InterlockedCompareExchange(&DevExt->ResetDpcQueued, 1, 0) == 0) {
