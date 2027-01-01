@@ -8,11 +8,13 @@ param(
     [string]$RepoRoot = "",
     [string]$DepsRoot = "",
     [switch]$Analyze,
+    [switch]$StrictAnalyze,
     [switch]$BuildTests,
     [switch]$SyncBundle,
     [switch]$CreateZip
 )
 $ErrorActionPreference = "Stop"
+$runAnalyze = [bool]($Analyze -or $StrictAnalyze)
 
 if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -38,26 +40,26 @@ $standardKmdfDrivers = @(
 
 Write-Host "=== [1/7] Building 14 Standard KMDF Drivers ===" -ForegroundColor Cyan
 foreach ($drv in $standardKmdfDrivers) {
-    & $kmdfBuilder -DriverName $drv -RepoRoot $RepoRoot -Analyze:$Analyze
+    & $kmdfBuilder -DriverName $drv -RepoRoot $RepoRoot -Analyze:$runAnalyze
 }
 
 Write-Host "=== [2/7] Building RP1 Gigabit Ethernet (rp1eth) ===" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "build_rp1eth.ps1") -Analyze:$Analyze
+& (Join-Path $PSScriptRoot "build_rp1eth.ps1") -RepoRoot $RepoRoot -Analyze:$runAnalyze
 
 Write-Host "=== [3/7] Building BCM2712 GPIO & CYW43455 SDIO/WiFiCx Stack ===" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "build_brcm_wifi.ps1") -Analyze:$Analyze
+& (Join-Path $PSScriptRoot "build_brcm_wifi.ps1") -RepoRoot $RepoRoot -Analyze:$runAnalyze
 
 Write-Host "=== [4/7] Building Pure StorPort NVMe Miniport (brcmnvme) ===" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "build_brcmnvme.ps1") -RepoRoot $RepoRoot -Analyze:$Analyze
+& (Join-Path $PSScriptRoot "build_brcmnvme.ps1") -RepoRoot $RepoRoot -Analyze:$runAnalyze
 
 Write-Host "=== [5/7] Building Dual-HDMI WaveRT Audio (vc7aud + rasputwin_system) ===" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "build_vc7aud.ps1") -RepoRoot $RepoRoot -Analyze:$Analyze
+& (Join-Path $PSScriptRoot "build_vc7aud.ps1") -RepoRoot $RepoRoot -Analyze:$runAnalyze
 
 Write-Host "=== [6/7] Building VideoCore VII V3D 7.1 Core, D3D11 UMD, Hardware HEVC MFT & WDDM 2.7 KMD ===" -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot "build_vc7v3d.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
-& (Join-Path $PSScriptRoot "build_vc7umd11.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
-& (Join-Path $PSScriptRoot "build_vc7hevcmft.ps1") -RepoRoot $RepoRoot
-& (Join-Path $PSScriptRoot "build_vc7_gpu.ps1") -DriverName "vc7km" -RepoRoot $RepoRoot -Analyze:$Analyze
+& (Join-Path $PSScriptRoot "build_vc7umd11.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot -Analyze:$runAnalyze -StrictAnalyze:$StrictAnalyze
+& (Join-Path $PSScriptRoot "build_vc7hevcmft.ps1") -RepoRoot $RepoRoot -Analyze:$runAnalyze -StrictAnalyze:$StrictAnalyze
+& (Join-Path $PSScriptRoot "build_vc7_gpu.ps1") -DriverName "vc7km" -RepoRoot $RepoRoot -Analyze:$runAnalyze
 
 Write-Host "=== [7/7] Building UEFI Boot Shims & Userland Utilities ===" -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot "build_usb_boot.ps1") -RepoRoot $RepoRoot

@@ -25,7 +25,8 @@
 param(
     [string]$RepoRoot  = "",
     [string]$BundleDir = "",
-    [string]$ZipPath   = ""
+    [string]$ZipPath   = "",
+    [switch]$VerifyTests
 )
 $ErrorActionPreference = "Stop"
 
@@ -48,6 +49,8 @@ foreach ($s in $psScripts) {
 }
 Write-Host "  [PASS] $($psScripts.Count) PowerShell scripts parsed with 0 syntax errors." -ForegroundColor Green
 
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tcVerify  = Resolve-RasPutWinToolchain
 $isArm64Host = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
 $toolsOut = Join-Path $RepoRoot "tools\windows\out\arm64"
 
@@ -98,7 +101,101 @@ if ($isArm64Host) {
         throw "vc7_m3_video_test.exe --ci-offline failed (exit=$m3Rc)"
     }
 } else {
-    Write-Warning "Host is not ARM64 ($env:PROCESSOR_ARCHITECTURE); skipping native ARM64 EXE execution."
+    Write-Host "=== [2/5] Running Host-Native C++17 Portable Core Unit Tests on Cross-Build Host ($env:PROCESSOR_ARCHITECTURE) ===" -ForegroundColor Cyan
+    $clHostX64   = Join-Path $tcVerify.MsvcRoot "bin\Hostx64\x64\cl.exe"
+    $linkHostX64 = Join-Path $tcVerify.MsvcRoot "bin\Hostx64\x64\link.exe"
+    $cfgRoot     = Join-Path $RepoRoot "tools\windows\rasputwin_config"
+    $unitSrcs    = @(
+        (Join-Path $cfgRoot "core\cfg_eeprom_codec.cpp"),
+        (Join-Path $cfgRoot "core\cfg_configtxt.cpp"),
+        (Join-Path $cfgRoot "tests\test_portable_core.cpp")
+    )
+    if (Test-Path $clHostX64) {
+        $hostTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("rpw_host_unit_" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $hostTmp | Out-Null
+        try {
+            $hostObjs = @()
+            foreach ($us in $unitSrcs) {
+                $ho = Join-Path $hostTmp (([System.IO.Path]::GetFileNameWithoutExtension($us)) + ".obj")
+                $hostObjs += $ho
+                & $clHostX64 /nologo /c /std:c++17 /utf-8 /EHsc /MT /O2 /W4 /WX `
+                    "/I$($tcVerify.MsvcRoot)\include" `
+                    "/I$($tcVerify.KitInc)\ucrt" `
+                    "/I$($tcVerify.KitInc)\um" `
+                    "/I$($tcVerify.KitInc)\shared" `
+                    "/Fo$ho" $us
+                if ($LASTEXITCODE -ne 0) { throw "Hostx64 cl.exe failed on $us ($LASTEXITCODE)" }
+            }
+            $hostUnitExe = Join-Path $hostTmp "test_portable_core_host.exe"
+            & $linkHostX64 /nologo /MACHINE:X64 /SUBSYSTEM:CONSOLE `
+                "/LIBPATH:$($tcVerify.MsvcRoot)\lib\x64" `
+                "/LIBPATH:$($tcVerify.KitLib)\ucrt\x64" `
+                "/LIBPATH:$($tcVerify.KitLib)\um\x64" `
+                "/OUT:$hostUnitExe" @hostObjs kernel32.lib
+            if ($LASTEXITCODE -ne 0) { throw "Hostx64 link.exe failed on test_portable_core_host.exe ($LASTEXITCODE)" }
+
+            if ($tcVerify.ClangxxExe -and (Test-Path $tcVerify.ClangxxExe)) {
+                foreach ($us in $unitSrcs) {
+                    & $tcVerify.ClangxxExe --target=x86_64-pc-windows-msvc -std=c++17 -Wall -Wextra -Werror -fsyntax-only `
+                        -isystem "$($tcVerify.MsvcRoot)\include" `
+                        -isystem "$($tcVerify.KitInc)\ucrt" `
+                        -isystem "$($tcVerify.KitInc)\um" `
+                        -isystem "$($tcVerify.KitInc)\shared" `
+                        $us
+                    if ($LASTEXITCODE -ne 0) { throw "clang++ -Wall -Wextra -Werror check failed on $us ($LASTEXITCODE)" }
+                }
+                Write-Host "  [PASS] clang++ -std=c++17 -Wall -Wextra -Werror clean on portable core sources." -ForegroundColor Green
+            }
+
+            Push-Location $RepoRoot
+            try {
+                & $hostUnitExe
+                if ($LASTEXITCODE -ne 0) { throw "test_portable_core_host.exe failed ($LASTEXITCODE)" }
+            } finally {
+                Pop-Location
+            }
+        } finally {
+            Remove-Item -LiteralPath $hostTmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Warning "Hostx64 cl.exe not found; skipping host-native portable core execution."
+    }
+    Write-Host "=== [3-4/5] Cross-Build Host ($env:PROCESSOR_ARCHITECTURE): Deferring ARM64 UMD/MFT EXE Execution to Pi 5 Smoke Gate ===" -ForegroundColor DarkCyan
+}
+
+if ($VerifyTests -or (Test-Path -LiteralPath (Join-Path $toolsOut "brcmnvme_test.exe"))) {
+    Write-Host "=== [4b/5] Auditing Compiled ARM64 Test & Verification Binaries ($toolsOut) ===" -ForegroundColor Cyan
+    $requiredTestExes = @(
+        "test_portable_core.exe",
+        "vc7_d3d11_test.exe",
+        "vc7_m2_test.exe",
+        "vc7_m3_video_test.exe",
+        "vc7_m1_test.exe",
+        "test_vc7_audio.exe",
+        "brcmnvme_test.exe",
+        "test_rasputwin_drivers.exe",
+        "test_ftpm_deep.exe",
+        "test_ftpm_windows_ops.exe"
+    )
+    if (Test-Path (Join-Path $tcVerify.KitInc "cppwinrt\winrt\Windows.Foundation.h")) {
+        $requiredTestExes += "test_rasputwin_hil.exe"
+    }
+    foreach ($te in $requiredTestExes) {
+        $tp = Join-Path $toolsOut $te
+        if (-not (Test-Path -LiteralPath $tp)) {
+            throw "Missing required compiled ARM64 test executable: $tp"
+        }
+        $tBytes = [System.IO.File]::ReadAllBytes($tp)
+        if ($tBytes.Length -lt 0x100 -or $tBytes[0] -ne 0x4D -or $tBytes[1] -ne 0x5A) {
+            throw "Invalid DOS MZ header in test executable $tp"
+        }
+        $tPeOff = [BitConverter]::ToUInt32($tBytes, 0x3C)
+        $tMach  = [BitConverter]::ToUInt16($tBytes, $tPeOff + 4)
+        if ($tMach -ne 0xAA64) {
+            throw "Non-ARM64 test executable: $tp (Machine=0x$($tMach.ToString('X4')), expected 0xAA64)"
+        }
+    }
+    Write-Host "  [PASS] Verified $($requiredTestExes.Count) ARM64 test executables (PE Machine == 0xAA64)." -ForegroundColor Green
 }
 
 Write-Host "=== [5/5] Auditing ga_bundle, vc7km UMD/MFT Package, PE 0xAA64 Headers, Authenticode & Zip ===" -ForegroundColor Cyan
@@ -126,7 +223,6 @@ foreach ($vc7Req in @("vc7km.inf", "vc7km.cat", "vc7km.sys", "vc7umd11.dll", "vc
     }
 }
 $vc7SrcInf = Join-Path $RepoRoot "drivers\vc7km\vc7km.inf"
-. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
 $vc7ExpectedVer = (Get-RasPutWinInfMetadata -InfPath $vc7SrcInf).Version
 $vc7BundleVer   = (Get-RasPutWinInfMetadata -InfPath (Join-Path $vc7PkgDir "vc7km.inf")).Version
 if ($vc7BundleVer -ne $vc7ExpectedVer) {
@@ -169,7 +265,6 @@ if (-not (Test-Path $caCerPath)) { throw "Missing bundled CA certificate: $caCer
 $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caCerPath)
 $caThumb = $caCert.Thumbprint
 
-$tcVerify  = Resolve-RasPutWinToolchain
 $peExts    = @(".sys", ".dll", ".exe", ".efi")
 $verExts   = @(".sys", ".dll", ".exe")
 $signExts  = @(".sys", ".dll", ".exe", ".cat", ".efi")

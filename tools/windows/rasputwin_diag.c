@@ -31,7 +31,199 @@ typedef LONG NTSTATUS;
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 #endif
 
-#define RASPUTWIN_DIAG_VERSION "1.0.1"
+#define RASPUTWIN_DIAG_VERSION "1.0.4"
+
+typedef struct _RASPUTWIN_DIAG_JSON_SNAPSHOT {
+    BOOL      SocOk;
+    ULONG     FwRev;
+    ULONG     BoardRev;
+    ULONGLONG BoardSerial;
+    ULONG     ArmMhz;
+    ULONG     ArmMaxMhz;
+    ULONG     CoreMhz;
+    double    SocTempC;
+    ULONG     ThrottledFlags;
+
+    BOOL      Rp1CorePresent;
+    BOOL      Rp1CoreOk;
+    ULONG     Rp1ChipId;
+    ULONG     Rp1Platform;
+    ULONGLONG Rp1EnabledIrqMask;
+    ULONGLONG Rp1PendingIrqMask;
+    ULONG     Rp1ResetDone;
+
+    BOOL      Rp1ClkPresent;
+    BOOL      Rp1ClkOk;
+    ULONG     Rp1XoscHz;
+    ULONG     Rp1PllSysHz;
+    ULONG     Rp1ClkSysHz;
+    ULONG     Rp1Fc0ClkSysKhz;
+    ULONG     Rp1ClkEthHz;
+    ULONG     Rp1Fc0ClkEthKhz;
+    ULONG     Rp1ClkDmaHz;
+    ULONG     Rp1ClkUartHz;
+
+    BOOL      Rp1GpioPresent;
+    BOOL      Rp1GpioOk;
+    ULONG     Rp1GpioTotalPins;
+    ULONGLONG Rp1RioInMask;
+    ULONGLONG Rp1RioOutMask;
+    ULONGLONG Rp1RioOeMask;
+    ULONG     Rp1Gpio32Fsel;
+    ULONG     Rp1Gpio45Fsel;
+
+    BOOL      FanOk;
+    double    FanAvsTempC;
+    ULONG     FanState;
+    ULONG     FanDutyPct;
+    ULONG     FanTach;
+    ULONGLONG FanPolls;
+
+    BOOL      GpuOk;
+    BOOL      GpuFullWddm;
+    ULONG     GpuBuildHex;
+    ULONG     HvsVersion;
+    BOOL      IsSteppingD0;
+    ULONG     V3dMhz;
+    ULONG     HsmMhz;
+    ULONGLONG LocalVramMb;
+    ULONGLONG SysApertureMb;
+    BOOL      UmdPresent;
+    BOOL      HevcMftPresent;
+    ULONG     ActiveNodes;
+    ULONG     FeatureFlags;
+    BOOL      Hdmi0Connected;
+    ULONG     Hdmi0W;
+    ULONG     Hdmi0H;
+    ULONG     Hdmi0Hz;
+    BOOL      Hdmi1Connected;
+    ULONG     Hdmi1W;
+    ULONG     Hdmi1H;
+    ULONG     Hdmi1Hz;
+    ULONGLONG ClJobs;
+    ULONGLONG CsdJobs;
+    ULONGLONG TfuJobs;
+    ULONG     PrimaryFlips;
+    ULONG     MpoFlips;
+    ULONG     MpoScalerBadMask;
+    ULONGLONG MmuFaults;
+    ULONG     Node0Tdrs;
+    BOOL      Node1Ready;
+    ULONG     Node1Mhz;
+    ULONGLONG Node1Frames;
+    ULONGLONG Node1Phase1Errors;
+    ULONG     Node1Tdrs;
+    ULONG     GpuMaxIsrUs;
+    ULONG     GpuMaxDpcUs;
+
+    BOOL      AudioOk;
+    BOOL      AudioHdmi0Ok;
+    BOOL      AudioHdmi1Ok;
+    ULONG     AudioActiveSinks;
+
+    BOOL      NvmePresent;
+    BOOL      NvmeOk;
+    ULONG     NvmeIoErrors;
+    ULONG     NvmeSmartCritWarn;
+    ULONG     NvmeTempC;
+    ULONG     NvmeMaxIsrUs;
+    ULONG     NvmeMaxDpcUs;
+
+    BOOL      Rp1HeaderOk;
+    BOOL      RhpxOk;
+    ULONG     I2cMask;
+    ULONG     SpiMask;
+    ULONG     UartCount;
+    BOOL      DbgUartOk;
+
+    BOOL      Rp1EthPresent;
+    BOOL      Rp1EthOk;
+    ULONG     Rp1EthModuleId;
+    ULONG     Rp1EthPhyId;
+    BOOL      Rp1EthLinkUp;
+    ULONG     Rp1EthSpeedMbps;
+    BOOL      Rp1EthFullDuplex;
+    UCHAR     Rp1EthMac[6];
+    ULONGLONG Rp1EthTxPackets;
+    ULONGLONG Rp1EthRxPackets;
+    ULONGLONG Rp1EthIrqCount;
+    ULONG     Rp1EthHwResets;
+    ULONG     Rp1EthRxRingFullHits;
+
+    BOOL      BcmGpioPresent;
+    BOOL      BcmGpioOk;
+    BOOL      BcmGpioSteppingD0;
+    ULONG     BcmGpioBank0Data;
+    ULONG     BcmGpioBank0IoDir;
+    ULONG     BcmGpioWlOn;
+    ULONG     BcmGpioBtOn;
+
+    BOOL      BthPresent;
+    BOOL      BthOk;
+    BOOL      BthFirmwareLoaded;
+    ULONG     BthBaud;
+    ULONG     BthHcdCmds;
+    UCHAR     BthBdAddr[6];
+    ULONGLONG BthTxPackets;
+    ULONGLONG BthRxEvents;
+    ULONGLONG BthRxAclPackets;
+    ULONGLONG BthRxFrameErrors;
+
+    BOOL      WifiSdioPresent;
+    BOOL      WifiSdioOk;
+    ULONG     WifiSdioChipId;
+    ULONG     WifiSdioChipRev;
+    BOOL      WifiSdioFwLoaded;
+    ULONG     WifiSdioFwBytes;
+    ULONG     WifiSdioNvramBytes;
+    BOOL      WifiSdioF2Ready;
+    UCHAR     WifiSdioMac[6];
+
+    BOOL      WifiWlanPresent;
+    BOOL      WifiWlanOk;
+    BOOL      WifiWlanRadioUp;
+    BOOL      WifiWlanClmLoaded;
+    ULONG     WifiWlanSdpcmVer;
+    BOOL      WifiWlanConnected;
+    ULONG     WifiWlanChannel;
+    LONG      WifiWlanRssi;
+    ULONG     WifiWlanScans;
+    ULONG     WifiWlanLastScanBss;
+    ULONGLONG WifiWlanTxPackets;
+    ULONGLONG WifiWlanRxPackets;
+    UCHAR     WifiWlanMac[6];
+    CHAR      WifiWlanFwVer[96];
+
+    BOOL      RngPresent;
+    BOOL      RngOk;
+    ULONG     RngCtrl;
+    ULONG     RngFifoCount;
+    ULONG     RngWarmupResets;
+    ULONGLONG RngBytesGenerated;
+
+    BOOL      PmPresent;
+    BOOL      PmOk;
+    ULONG     PmRsts;
+    ULONG     PmRstc;
+    ULONG     PmBootPartition;
+    BOOL      PmWasWdogReset;
+    BOOL      PmWdogRunning;
+    ULONG     PmConfiguredTimeoutMs;
+
+    BOOL      Rp1AdcPresent;
+    BOOL      Rp1AdcOk;
+    BOOL      Rp1AdcClockEnabled;
+    ULONG     Rp1AdcErrors;
+    double    Rp1AdcTempC;
+    USHORT    Rp1AdcMv[4];
+
+    BOOL      FtpmOk;
+    BOOL      FtpmPnpOk;
+    BOOL      FtpmTbsOk;
+    UINT32    FtpmVersion;
+} RASPUTWIN_DIAG_JSON_SNAPSHOT;
+
+static RASPUTWIN_DIAG_JSON_SNAPSHOT g_Snap;
 
 /* TBS TPM Device Info (tbs.dll!Tbsi_GetDeviceInfo) */
 typedef struct _RASPUTWIN_TPM_DEVICE_INFO {
@@ -113,6 +305,12 @@ static int CheckRp1PwmThermalFan(void)
            pwm.AvsRaw, pwm.MboxSubmitCalls);
     printf("       Fan Control Loop : State=%lu, Duty=%lu%% (Range=%lu), Tach=%lu, Polls=%llu\n\n",
            pwm.CurrentState, pwm.CurrentDutyPercent, pwm.FanRange, pwm.LastTachRaw, pwm.PollCount);
+    g_Snap.FanOk       = TRUE;
+    g_Snap.FanAvsTempC = (double)pwm.LiveTempMilliC / 1000.0;
+    g_Snap.FanState    = pwm.CurrentState;
+    g_Snap.FanDutyPct  = pwm.CurrentDutyPercent;
+    g_Snap.FanTach     = pwm.LastTachRaw;
+    g_Snap.FanPolls    = pwm.PollCount;
     return 0;
 }
 
@@ -203,6 +401,19 @@ static int CheckVc7Gpu(void)
     qUmd.PrivateDriverDataSize = sizeof(umdFile);
     BOOL haveUmdName = haveUmdInfo && NT_SUCCESS(D3DKMTQueryAdapterInfo(&qUmd)) && (umdFile.UmdFileName[0] != L'\0');
     BOOL umdExists   = haveUmdName && (GetFileAttributesW(umdFile.UmdFileName) != INVALID_FILE_ATTRIBUTES);
+    BOOL mftExists   = FALSE;
+    if (haveUmdName) {
+        WCHAR mftPath[MAX_PATH];
+        ZeroMemory(mftPath, sizeof(mftPath));
+        wcsncpy_s(mftPath, _countof(mftPath), umdFile.UmdFileName, _TRUNCATE);
+        WCHAR *slash = wcsrchr(mftPath, L'\\');
+        if (slash != NULL) {
+            *(slash + 1) = L'\0';
+            if (wcscat_s(mftPath, _countof(mftPath), L"vc7hevcmft.dll") == 0) {
+                mftExists = (GetFileAttributesW(mftPath) != INVALID_FILE_ATTRIBUTES);
+            }
+        }
+    }
 
     if (!NT_SUCCESS(escSt)) {
         ZeroMemory(&escPkt, sizeof(escPkt));
@@ -217,6 +428,40 @@ static int CheckVc7Gpu(void)
         esc.pPrivateDriverData    = &escPkt;
         esc.PrivateDriverDataSize = sizeof(escPkt);
         escSt = D3DKMTEscape(&esc);
+    }
+
+    VC7_MPO_ESCAPE_PACKET mpoPkt;
+    NTSTATUS mpoSt = (NTSTATUS)0xC0000001L;
+    ZeroMemory(&mpoPkt, sizeof(mpoPkt));
+    if (NT_SUCCESS(escSt)) {
+        D3DKMT_ESCAPE mpoEsc;
+        ZeroMemory(&mpoEsc, sizeof(mpoEsc));
+        mpoPkt.Base.Magic            = VC7_ESCAPE_MAGIC;
+        mpoPkt.Base.Version          = VC7_ESCAPE_VERSION;
+        mpoPkt.Base.Op               = Vc7EscapeMpoDiag;
+        mpoPkt.SubOp                 = Vc7MpoEscQueryTelemetry;
+        mpoEsc.hAdapter              = hVc7;
+        mpoEsc.Type                  = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        mpoEsc.pPrivateDriverData    = &mpoPkt;
+        mpoEsc.PrivateDriverDataSize = sizeof(mpoPkt);
+        mpoSt = D3DKMTEscape(&mpoEsc);
+    }
+
+    VC7_NODE1_ESCAPE_PACKET *n1Pkt = (VC7_NODE1_ESCAPE_PACKET *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VC7_NODE1_ESCAPE_PACKET));
+    NTSTATUS n1St = (NTSTATUS)0xC0000001L;
+    if (n1Pkt != NULL && NT_SUCCESS(escSt)) {
+        D3DKMT_ESCAPE n1Esc;
+        ZeroMemory(&n1Esc, sizeof(n1Esc));
+        n1Pkt->Base.Magic           = VC7_ESCAPE_MAGIC;
+        n1Pkt->Base.Version         = VC7_ESCAPE_VERSION;
+        n1Pkt->Base.Op              = Vc7EscapeNode1Diag;
+        n1Pkt->SubOp                = Vc7Node1EscQueryTelemetry;
+        n1Esc.hAdapter              = hVc7;
+        n1Esc.Type                  = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        n1Esc.pPrivateDriverData    = n1Pkt;
+        n1Esc.PrivateDriverDataSize = sizeof(*n1Pkt);
+        n1St = D3DKMTEscape(&n1Esc);
     }
 
     D3DKMT_CLOSEADAPTER ca;
@@ -234,6 +479,8 @@ static int CheckVc7Gpu(void)
 
     ULONG bld = haveUmdInfo ? umdInfo.DriverBuildNumber : 0UL;
     ULONG hvsVer = haveUmdInfo ? umdInfo.HvsVersion : (NT_SUCCESS(escSt) ? escPkt.Base.HvsVersion : 0UL);
+    ULONG activeNodes = (haveUmdInfo && umdInfo.AbiMinorVersion >= 2UL) ? umdInfo.ActiveNodeCount : 1UL;
+    ULONG featFlags   = (haveUmdInfo && umdInfo.AbiMinorVersion >= 2UL) ? umdInfo.FeatureFlags : 0UL;
     const char *stepStr = (NT_SUCCESS(escSt) && escPkt.Base.IsSteppingD0 != 0UL) ? "D0" : "C0/C1";
 
     printf("[%s] vc7km.sys%s (ACPI\\BRCM2720 - VideoCore VII %s):\n",
@@ -246,11 +493,13 @@ static int CheckVc7Gpu(void)
                (bld >> 24) & 0xFFUL, (bld >> 16) & 0xFFUL, (bld >> 8) & 0xFFUL, bld & 0xFFUL,
                hvsVer, stepStr, umdInfo.V3dClockHz / 1000000UL,
                NT_SUCCESS(escSt) ? (escPkt.HsmClockHz / 1000000UL) : 0UL);
-        printf("       GPU Memory / UMD : Seg1=%llu MB (PA=0x%010llX), Seg2=%llu MB | DX11 UMD=%s\n",
+        printf("       GPU Memory / UMD : Seg1=%llu MB (PA=0x%010llX), Seg2=%llu MB | DX11 UMD=%s | HEVC MFT=%s (Nodes=%lu, Feat=0x%02lX)\n",
                umdInfo.LocalVramBytes / (1024ULL * 1024ULL),
                NT_SUCCESS(escSt) ? escPkt.LocalVramPhys : 0ULL,
                umdInfo.SysApertureBytes / (1024ULL * 1024ULL),
-               umdExists ? "PRESENT" : "MISSING");
+               umdExists ? "PRESENT" : "MISSING",
+               mftExists ? "PRESENT" : "MISSING",
+               activeNodes, featFlags);
     } else {
         printf("       WDDM Mode / Build: KMDOD (WddmMode=0, HVS=0x%02lX [%s], HSM=%lu MHz, TFU=%s)\n",
                hvsVer, stepStr,
@@ -330,10 +579,70 @@ static int CheckVc7Gpu(void)
                    escPkt.LastMmuFaultGmpSts, escPkt.LastMmuFaultGmpVioAddr,
                    escPkt.LastMmuFaultHwPte, escPkt.LastMmuFaultShadowPte);
         }
+        if (NT_SUCCESS(mpoSt)) {
+            ULONG scalerBad = mpoPkt.BadCob | mpoPkt.BadLbm | mpoPkt.BadUpm | mpoPkt.BadAxi | mpoPkt.HandleError;
+            printf("       HVS6 MPO3 Health : Planes=%lu (Peak=%lu, FlipMode=%lu) MpoFlips=%lu Checks=%lu (Rej=%lu) LBM=%luB UBM=%luB ScalerBad=%s(0x%lX)\n",
+                   mpoPkt.HvsMpoActivePlanes, mpoPkt.HvsMpoPeakPlanes, mpoPkt.MpoFlipModeActive,
+                   mpoPkt.MpoFlips, mpoPkt.MpoCheckCalls, mpoPkt.MpoCheckRejected,
+                   mpoPkt.HvsLbmSize, mpoPkt.HvsUbmSize,
+                   (scalerBad == 0UL) ? "NONE" : "WARN", scalerBad);
+            g_Snap.MpoFlips         = mpoPkt.MpoFlips;
+            g_Snap.MpoScalerBadMask = scalerBad;
+        }
+        if (n1Pkt != NULL && NT_SUCCESS(n1St)) {
+            printf("       HEVC Node 1      : Ready=%s (%lu MHz) Frames=%llu Slices=%lu Ctx=%lu Fence=%lu/%lu Alloc=%llu KB P1Err=%llu TDRs=%lu\n",
+                   n1Pkt->Node1Ready ? "YES" : "NO",
+                   n1Pkt->HevcClockHz / 1000000UL,
+                   n1Pkt->Node1FramesDecoded, n1Pkt->HevcActiveSlices, n1Pkt->HevcContextCount,
+                   n1Pkt->Node1SubmittedFence, n1Pkt->Node1CompletedFence,
+                   n1Pkt->HevcAllocatedBytes / 1024ULL,
+                   n1Pkt->Node1Phase1Errors, n1Pkt->Node1TdrResetCount);
+            g_Snap.Node1Ready        = (n1Pkt->Node1Ready != 0UL);
+            g_Snap.Node1Mhz          = n1Pkt->HevcClockHz / 1000000UL;
+            g_Snap.Node1Frames       = n1Pkt->Node1FramesDecoded;
+            g_Snap.Node1Phase1Errors = n1Pkt->Node1Phase1Errors;
+            g_Snap.Node1Tdrs         = n1Pkt->Node1TdrResetCount;
+        }
         printf("\n");
     } else {
         printf("       KMD Escape Stats : Skipped (status=0x%08lX; run as Administrator for live V3D/ISR telemetry)\n\n",
                (unsigned long)escSt);
+    }
+
+    g_Snap.GpuOk          = (fail == 0);
+    g_Snap.GpuFullWddm    = isFullWddm;
+    g_Snap.GpuBuildHex    = bld;
+    g_Snap.HvsVersion     = hvsVer;
+    g_Snap.IsSteppingD0   = (NT_SUCCESS(escSt) && escPkt.Base.IsSteppingD0 != 0UL);
+    g_Snap.V3dMhz         = haveUmdInfo ? (umdInfo.V3dClockHz / 1000000UL) : 0UL;
+    g_Snap.HsmMhz         = NT_SUCCESS(escSt) ? (escPkt.HsmClockHz / 1000000UL) : 0UL;
+    g_Snap.LocalVramMb    = haveUmdInfo ? (umdInfo.LocalVramBytes / (1024ULL * 1024ULL)) : 0ULL;
+    g_Snap.SysApertureMb  = haveUmdInfo ? (umdInfo.SysApertureBytes / (1024ULL * 1024ULL)) : 0ULL;
+    g_Snap.UmdPresent     = umdExists;
+    g_Snap.HevcMftPresent = mftExists;
+    g_Snap.ActiveNodes    = activeNodes;
+    g_Snap.FeatureFlags   = featFlags;
+    if (NT_SUCCESS(escSt)) {
+        g_Snap.Hdmi0Connected = (escPkt.Base.Targets[0].Connected != 0UL);
+        g_Snap.Hdmi0W         = escPkt.Base.Targets[0].ActiveW;
+        g_Snap.Hdmi0H         = escPkt.Base.Targets[0].ActiveH;
+        g_Snap.Hdmi0Hz        = escPkt.Base.Targets[0].ActiveHz;
+        g_Snap.Hdmi1Connected = (escPkt.Base.Targets[1].Connected != 0UL);
+        g_Snap.Hdmi1W         = escPkt.Base.Targets[1].ActiveW;
+        g_Snap.Hdmi1H         = escPkt.Base.Targets[1].ActiveH;
+        g_Snap.Hdmi1Hz        = escPkt.Base.Targets[1].ActiveHz;
+        g_Snap.ClJobs         = escPkt.Node0ClJobs;
+        g_Snap.CsdJobs        = escPkt.Node0CsdJobs;
+        g_Snap.TfuJobs        = escPkt.Node0TfuJobs;
+        g_Snap.PrimaryFlips   = escPkt.PrimaryFlips;
+        g_Snap.MmuFaults      = escPkt.MmuFaultCount;
+        g_Snap.Node0Tdrs      = escPkt.Node0TdrResetCount;
+        g_Snap.GpuMaxIsrUs    = escPkt.Base.MaxIsrTimeUs;
+        g_Snap.GpuMaxDpcUs    = escPkt.Base.MaxDpcTimeUs;
+    }
+
+    if (n1Pkt != NULL) {
+        HeapFree(GetProcessHeap(), 0, n1Pkt);
     }
 
     return fail;
@@ -397,6 +706,11 @@ static int CheckVc7HdmiAudio(void)
            activeSinks,
            sinkSummary[0] ? sinkSummary : L"none connected / DVI mode");
 
+    g_Snap.AudioOk          = (fail == 0);
+    g_Snap.AudioHdmi0Ok     = h0Ok;
+    g_Snap.AudioHdmi1Ok     = h1Ok;
+    g_Snap.AudioActiveSinks = activeSinks;
+
     return fail;
 }
 
@@ -455,6 +769,13 @@ static int CheckBrcmNvme(void)
         printf("       SMART & Latency  : Temp=%u C, Spare=%u%%, Used=%u%%, CritWarn=0x%02X | MaxISR=%luus MaxDPC=%luus\n\n",
                tel->TempCelsius, tel->AvailableSpare, tel->PercentageUsed, tel->SmartCritWarn,
                tel->MaxIsrUs, tel->MaxDpcUs);
+        g_Snap.NvmePresent       = TRUE;
+        g_Snap.NvmeOk            = (fail == 0);
+        g_Snap.NvmeIoErrors      = tel->NvmeIoErrors;
+        g_Snap.NvmeSmartCritWarn = tel->SmartCritWarn;
+        g_Snap.NvmeTempC         = tel->TempCelsius;
+        g_Snap.NvmeMaxIsrUs      = tel->MaxIsrUs;
+        g_Snap.NvmeMaxDpcUs      = tel->MaxDpcUs;
         return fail;
     }
 
@@ -551,6 +872,13 @@ static int CheckRp1HeaderAndSerialBuses(void)
     printf("       Header UART COMs : %lu/5 (%ls)\n\n",
            uartCount, comSummary[0] ? comSummary : L"none");
 
+    g_Snap.Rp1HeaderOk = (fail == 0);
+    g_Snap.RhpxOk      = rhOk;
+    g_Snap.I2cMask     = i2cMask;
+    g_Snap.SpiMask     = spiMask;
+    g_Snap.UartCount   = uartCount;
+    g_Snap.DbgUartOk   = dbgUartOk;
+
     return fail;
 }
 
@@ -582,14 +910,204 @@ static int CheckFtpm20(void)
            pnpOk ? "STARTED" : "NOT READY", tpmProb,
            (tbsRc == 0U) ? "READY" : "ERROR", info.tpmVersion, info.tpmInterfaceType, info.tpmImpRevision);
 
+    g_Snap.FtpmOk      = (fail == 0);
+    g_Snap.FtpmPnpOk   = pnpOk;
+    g_Snap.FtpmTbsOk   = tbsOk;
+    g_Snap.FtpmVersion = info.tpmVersion;
+
     return fail;
 }
 
-int main(void)
+static void WriteJsonEscapedAscii(FILE *fp, const char *str)
+{
+    fputc('"', fp);
+    if (str != NULL) {
+        for (const unsigned char *p = (const unsigned char *)str; *p != '\0'; ++p) {
+            unsigned char c = *p;
+            if (c == '"' || c == '\\') {
+                fputc('\\', fp);
+                fputc((int)c, fp);
+            } else if (c == '\n' || c == '\r' || c == '\t') {
+                fputc(' ', fp);
+            } else if (c >= 0x20U && c < 0x7FU) {
+                fputc((int)c, fp);
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
+static BOOL WriteJsonSummaryFile(const char *jsonPath, int failures)
+{
+    FILE *fp = stdout;
+    if (strcmp(jsonPath, "-") != 0) {
+        if (fopen_s(&fp, jsonPath, "wb") != 0 || fp == NULL) {
+            fprintf(stderr, "[WARN] Failed to open JSON output path: %s\n", jsonPath);
+            return FALSE;
+        }
+    }
+
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"diag_version\": \"%s\",\n", RASPUTWIN_DIAG_VERSION);
+    fprintf(fp, "  \"overall_pass\": %s,\n", (failures == 0) ? "true" : "false");
+    fprintf(fp, "  \"failure_count\": %d,\n", failures);
+    fprintf(fp, "  \"soc\": {\n");
+    fprintf(fp, "    \"ok\": %s,\n", g_Snap.SocOk ? "true" : "false");
+    fprintf(fp, "    \"fw_rev_hex\": \"0x%08lX\",\n", g_Snap.FwRev);
+    fprintf(fp, "    \"board_rev_hex\": \"0x%06lX\",\n", g_Snap.BoardRev);
+    fprintf(fp, "    \"board_serial_hex\": \"0x%016llX\",\n", g_Snap.BoardSerial);
+    fprintf(fp, "    \"arm_mhz\": %lu,\n", g_Snap.ArmMhz);
+    fprintf(fp, "    \"arm_max_mhz\": %lu,\n", g_Snap.ArmMaxMhz);
+    fprintf(fp, "    \"core_mhz\": %lu,\n", g_Snap.CoreMhz);
+    fprintf(fp, "    \"temp_c\": %.2f,\n", g_Snap.SocTempC);
+    fprintf(fp, "    \"throttled_flags_hex\": \"0x%08lX\"\n", g_Snap.ThrottledFlags);
+    fprintf(fp, "  },\n");
+    fprintf(fp, "  \"rp1_core\": { \"present\": %s, \"ok\": %s, \"chip_id_hex\": \"0x%08lX\", \"platform_hex\": \"0x%lX\", \"enabled_irq_hex\": \"0x%016llX\", \"pending_irq_hex\": \"0x%016llX\", \"reset_done_hex\": \"0x%08lX\" },\n",
+            g_Snap.Rp1CorePresent ? "true" : "false", g_Snap.Rp1CoreOk ? "true" : "false",
+            g_Snap.Rp1ChipId, g_Snap.Rp1Platform, g_Snap.Rp1EnabledIrqMask, g_Snap.Rp1PendingIrqMask, g_Snap.Rp1ResetDone);
+    fprintf(fp, "  \"rp1_clk\": { \"present\": %s, \"ok\": %s, \"xosc_hz\": %lu, \"pll_sys_hz\": %lu, \"clk_sys_hz\": %lu, \"fc0_clk_sys_khz\": %lu, \"clk_eth_hz\": %lu, \"fc0_clk_eth_khz\": %lu, \"clk_dma_hz\": %lu, \"clk_uart_hz\": %lu },\n",
+            g_Snap.Rp1ClkPresent ? "true" : "false", g_Snap.Rp1ClkOk ? "true" : "false",
+            g_Snap.Rp1XoscHz, g_Snap.Rp1PllSysHz, g_Snap.Rp1ClkSysHz, g_Snap.Rp1Fc0ClkSysKhz,
+            g_Snap.Rp1ClkEthHz, g_Snap.Rp1Fc0ClkEthKhz, g_Snap.Rp1ClkDmaHz, g_Snap.Rp1ClkUartHz);
+    fprintf(fp, "  \"rp1_gpio\": { \"present\": %s, \"ok\": %s, \"total_pins\": %lu, \"rio_in_hex\": \"0x%014llX\", \"rio_out_hex\": \"0x%014llX\", \"rio_oe_hex\": \"0x%014llX\", \"gpio32_fsel\": %lu, \"gpio45_fsel\": %lu },\n",
+            g_Snap.Rp1GpioPresent ? "true" : "false", g_Snap.Rp1GpioOk ? "true" : "false",
+            g_Snap.Rp1GpioTotalPins, g_Snap.Rp1RioInMask, g_Snap.Rp1RioOutMask, g_Snap.Rp1RioOeMask,
+            g_Snap.Rp1Gpio32Fsel, g_Snap.Rp1Gpio45Fsel);
+    fprintf(fp, "  \"fan\": {\n");
+    fprintf(fp, "    \"ok\": %s,\n", g_Snap.FanOk ? "true" : "false");
+    fprintf(fp, "    \"avs_temp_c\": %.2f,\n", g_Snap.FanAvsTempC);
+    fprintf(fp, "    \"state\": %lu,\n", g_Snap.FanState);
+    fprintf(fp, "    \"duty_pct\": %lu,\n", g_Snap.FanDutyPct);
+    fprintf(fp, "    \"tach_raw\": %lu,\n", g_Snap.FanTach);
+    fprintf(fp, "    \"poll_count\": %llu\n", g_Snap.FanPolls);
+    fprintf(fp, "  },\n");
+    fprintf(fp, "  \"gpu\": {\n");
+    fprintf(fp, "    \"ok\": %s,\n", g_Snap.GpuOk ? "true" : "false");
+    fprintf(fp, "    \"full_wddm\": %s,\n", g_Snap.GpuFullWddm ? "true" : "false");
+    fprintf(fp, "    \"driver_build_hex\": \"0x%08lX\",\n", g_Snap.GpuBuildHex);
+    fprintf(fp, "    \"hvs_version_hex\": \"0x%02lX\",\n", g_Snap.HvsVersion);
+    fprintf(fp, "    \"stepping_d0\": %s,\n", g_Snap.IsSteppingD0 ? "true" : "false");
+    fprintf(fp, "    \"v3d_mhz\": %lu,\n", g_Snap.V3dMhz);
+    fprintf(fp, "    \"hsm_mhz\": %lu,\n", g_Snap.HsmMhz);
+    fprintf(fp, "    \"local_vram_mb\": %llu,\n", g_Snap.LocalVramMb);
+    fprintf(fp, "    \"sys_aperture_mb\": %llu,\n", g_Snap.SysApertureMb);
+    fprintf(fp, "    \"umd_present\": %s,\n", g_Snap.UmdPresent ? "true" : "false");
+    fprintf(fp, "    \"hevc_mft_present\": %s,\n", g_Snap.HevcMftPresent ? "true" : "false");
+    fprintf(fp, "    \"active_nodes\": %lu,\n", g_Snap.ActiveNodes);
+    fprintf(fp, "    \"feature_flags_hex\": \"0x%02lX\",\n", g_Snap.FeatureFlags);
+    fprintf(fp, "    \"hdmi0\": { \"connected\": %s, \"w\": %lu, \"h\": %lu, \"hz\": %lu },\n",
+            g_Snap.Hdmi0Connected ? "true" : "false", g_Snap.Hdmi0W, g_Snap.Hdmi0H, g_Snap.Hdmi0Hz);
+    fprintf(fp, "    \"hdmi1\": { \"connected\": %s, \"w\": %lu, \"h\": %lu, \"hz\": %lu },\n",
+            g_Snap.Hdmi1Connected ? "true" : "false", g_Snap.Hdmi1W, g_Snap.Hdmi1H, g_Snap.Hdmi1Hz);
+    fprintf(fp, "    \"cl_jobs\": %llu,\n", g_Snap.ClJobs);
+    fprintf(fp, "    \"csd_jobs\": %llu,\n", g_Snap.CsdJobs);
+    fprintf(fp, "    \"tfu_jobs\": %llu,\n", g_Snap.TfuJobs);
+    fprintf(fp, "    \"primary_flips\": %lu,\n", g_Snap.PrimaryFlips);
+    fprintf(fp, "    \"mpo_flips\": %lu,\n", g_Snap.MpoFlips);
+    fprintf(fp, "    \"mpo_scaler_bad_mask\": %lu,\n", g_Snap.MpoScalerBadMask);
+    fprintf(fp, "    \"mmu_faults\": %llu,\n", g_Snap.MmuFaults);
+    fprintf(fp, "    \"node0_tdrs\": %lu,\n", g_Snap.Node0Tdrs);
+    fprintf(fp, "    \"node1_ready\": %s,\n", g_Snap.Node1Ready ? "true" : "false");
+    fprintf(fp, "    \"node1_mhz\": %lu,\n", g_Snap.Node1Mhz);
+    fprintf(fp, "    \"node1_frames\": %llu,\n", g_Snap.Node1Frames);
+    fprintf(fp, "    \"node1_phase1_errors\": %llu,\n", g_Snap.Node1Phase1Errors);
+    fprintf(fp, "    \"node1_tdrs\": %lu,\n", g_Snap.Node1Tdrs);
+    fprintf(fp, "    \"max_isr_us\": %lu,\n", g_Snap.GpuMaxIsrUs);
+    fprintf(fp, "    \"max_dpc_us\": %lu\n", g_Snap.GpuMaxDpcUs);
+    fprintf(fp, "  },\n");
+    fprintf(fp, "  \"audio\": { \"ok\": %s, \"hdmi0_ok\": %s, \"hdmi1_ok\": %s, \"active_sinks\": %lu },\n",
+            g_Snap.AudioOk ? "true" : "false", g_Snap.AudioHdmi0Ok ? "true" : "false",
+            g_Snap.AudioHdmi1Ok ? "true" : "false", g_Snap.AudioActiveSinks);
+    fprintf(fp, "  \"nvme\": { \"present\": %s, \"ok\": %s, \"io_errors\": %lu, \"smart_crit_warn\": %lu, \"temp_c\": %lu, \"max_isr_us\": %lu, \"max_dpc_us\": %lu },\n",
+            g_Snap.NvmePresent ? "true" : "false", g_Snap.NvmeOk ? "true" : "false",
+            g_Snap.NvmeIoErrors, g_Snap.NvmeSmartCritWarn, g_Snap.NvmeTempC,
+            g_Snap.NvmeMaxIsrUs, g_Snap.NvmeMaxDpcUs);
+    fprintf(fp, "  \"rp1_header\": { \"ok\": %s, \"rhpx_ok\": %s, \"i2c_mask\": %lu, \"spi_mask\": %lu, \"uart_count\": %lu, \"dbg_uart_ok\": %s },\n",
+            g_Snap.Rp1HeaderOk ? "true" : "false", g_Snap.RhpxOk ? "true" : "false",
+            g_Snap.I2cMask, g_Snap.SpiMask, g_Snap.UartCount, g_Snap.DbgUartOk ? "true" : "false");
+    fprintf(fp, "  \"rp1_eth\": { \"present\": %s, \"ok\": %s, \"module_id_hex\": \"0x%08lX\", \"phy_id_hex\": \"0x%08lX\", \"link_up\": %s, \"speed_mbps\": %lu, \"full_duplex\": %s, \"mac\": \"%02X:%02X:%02X:%02X:%02X:%02X\", \"tx_packets\": %llu, \"rx_packets\": %llu, \"irq_count\": %llu, \"hw_resets\": %lu, \"rx_ring_full_hits\": %lu },\n",
+            g_Snap.Rp1EthPresent ? "true" : "false", g_Snap.Rp1EthOk ? "true" : "false",
+            g_Snap.Rp1EthModuleId, g_Snap.Rp1EthPhyId,
+            g_Snap.Rp1EthLinkUp ? "true" : "false", g_Snap.Rp1EthSpeedMbps, g_Snap.Rp1EthFullDuplex ? "true" : "false",
+            g_Snap.Rp1EthMac[0], g_Snap.Rp1EthMac[1], g_Snap.Rp1EthMac[2],
+            g_Snap.Rp1EthMac[3], g_Snap.Rp1EthMac[4], g_Snap.Rp1EthMac[5],
+            g_Snap.Rp1EthTxPackets, g_Snap.Rp1EthRxPackets, g_Snap.Rp1EthIrqCount,
+            g_Snap.Rp1EthHwResets, g_Snap.Rp1EthRxRingFullHits);
+    fprintf(fp, "  \"bcm2712_gpio\": { \"present\": %s, \"ok\": %s, \"stepping_d0\": %s, \"bank0_data_hex\": \"0x%08lX\", \"bank0_iodir_hex\": \"0x%08lX\", \"wl_on\": %lu, \"bt_on\": %lu },\n",
+            g_Snap.BcmGpioPresent ? "true" : "false", g_Snap.BcmGpioOk ? "true" : "false",
+            g_Snap.BcmGpioSteppingD0 ? "true" : "false",
+            g_Snap.BcmGpioBank0Data, g_Snap.BcmGpioBank0IoDir, g_Snap.BcmGpioWlOn, g_Snap.BcmGpioBtOn);
+    fprintf(fp, "  \"bluetooth\": { \"present\": %s, \"ok\": %s, \"firmware_loaded\": %s, \"baud\": %lu, \"hcd_cmds\": %lu, \"bd_addr\": \"%02X:%02X:%02X:%02X:%02X:%02X\", \"tx_packets\": %llu, \"rx_events\": %llu, \"rx_acl_packets\": %llu, \"rx_frame_errors\": %llu },\n",
+            g_Snap.BthPresent ? "true" : "false", g_Snap.BthOk ? "true" : "false",
+            g_Snap.BthFirmwareLoaded ? "true" : "false", g_Snap.BthBaud, g_Snap.BthHcdCmds,
+            g_Snap.BthBdAddr[0], g_Snap.BthBdAddr[1], g_Snap.BthBdAddr[2],
+            g_Snap.BthBdAddr[3], g_Snap.BthBdAddr[4], g_Snap.BthBdAddr[5],
+            g_Snap.BthTxPackets, g_Snap.BthRxEvents, g_Snap.BthRxAclPackets, g_Snap.BthRxFrameErrors);
+    fprintf(fp, "  \"wifi_sdio\": { \"present\": %s, \"ok\": %s, \"chip_id_hex\": \"0x%04lX\", \"chip_rev\": %lu, \"firmware_loaded\": %s, \"firmware_bytes\": %lu, \"nvram_bytes\": %lu, \"f2_ready\": %s, \"mac\": \"%02X:%02X:%02X:%02X:%02X:%02X\" },\n",
+            g_Snap.WifiSdioPresent ? "true" : "false", g_Snap.WifiSdioOk ? "true" : "false",
+            g_Snap.WifiSdioChipId, g_Snap.WifiSdioChipRev,
+            g_Snap.WifiSdioFwLoaded ? "true" : "false", g_Snap.WifiSdioFwBytes, g_Snap.WifiSdioNvramBytes,
+            g_Snap.WifiSdioF2Ready ? "true" : "false",
+            g_Snap.WifiSdioMac[0], g_Snap.WifiSdioMac[1], g_Snap.WifiSdioMac[2],
+            g_Snap.WifiSdioMac[3], g_Snap.WifiSdioMac[4], g_Snap.WifiSdioMac[5]);
+    fprintf(fp, "  \"wifi_wlan\": { \"present\": %s, \"ok\": %s, \"radio_up\": %s, \"clm_loaded\": %s, \"sdpcm_ver\": %lu, \"connected\": %s, \"channel\": %lu, \"rssi_dbm\": %ld, \"scan_count\": %lu, \"last_scan_bss\": %lu, \"tx_packets\": %llu, \"rx_packets\": %llu, \"mac\": \"%02X:%02X:%02X:%02X:%02X:%02X\", \"firmware_ver\": ",
+            g_Snap.WifiWlanPresent ? "true" : "false", g_Snap.WifiWlanOk ? "true" : "false",
+            g_Snap.WifiWlanRadioUp ? "true" : "false", g_Snap.WifiWlanClmLoaded ? "true" : "false",
+            g_Snap.WifiWlanSdpcmVer, g_Snap.WifiWlanConnected ? "true" : "false",
+            g_Snap.WifiWlanChannel, g_Snap.WifiWlanRssi, g_Snap.WifiWlanScans, g_Snap.WifiWlanLastScanBss,
+            g_Snap.WifiWlanTxPackets, g_Snap.WifiWlanRxPackets,
+            g_Snap.WifiWlanMac[0], g_Snap.WifiWlanMac[1], g_Snap.WifiWlanMac[2],
+            g_Snap.WifiWlanMac[3], g_Snap.WifiWlanMac[4], g_Snap.WifiWlanMac[5]);
+    WriteJsonEscapedAscii(fp, g_Snap.WifiWlanFwVer);
+    fprintf(fp, " },\n");
+    fprintf(fp, "  \"rng\": { \"present\": %s, \"ok\": %s, \"ctrl_hex\": \"0x%08lX\", \"fifo_count\": %lu, \"warmup_resets\": %lu, \"bytes_generated\": %llu },\n",
+            g_Snap.RngPresent ? "true" : "false", g_Snap.RngOk ? "true" : "false",
+            g_Snap.RngCtrl, g_Snap.RngFifoCount, g_Snap.RngWarmupResets, g_Snap.RngBytesGenerated);
+    fprintf(fp, "  \"pm_watchdog\": { \"present\": %s, \"ok\": %s, \"rsts_hex\": \"0x%08lX\", \"rstc_hex\": \"0x%08lX\", \"boot_partition\": %lu, \"was_watchdog_reset\": %s, \"watchdog_running\": %s, \"configured_timeout_ms\": %lu },\n",
+            g_Snap.PmPresent ? "true" : "false", g_Snap.PmOk ? "true" : "false",
+            g_Snap.PmRsts, g_Snap.PmRstc, g_Snap.PmBootPartition,
+            g_Snap.PmWasWdogReset ? "true" : "false", g_Snap.PmWdogRunning ? "true" : "false",
+            g_Snap.PmConfiguredTimeoutMs);
+    fprintf(fp, "  \"rp1_adc\": { \"present\": %s, \"ok\": %s, \"clock_enabled\": %s, \"conversion_errors\": %lu, \"temp_c\": %.2f, \"ain_mv\": [%u, %u, %u, %u] },\n",
+            g_Snap.Rp1AdcPresent ? "true" : "false", g_Snap.Rp1AdcOk ? "true" : "false",
+            g_Snap.Rp1AdcClockEnabled ? "true" : "false", g_Snap.Rp1AdcErrors, g_Snap.Rp1AdcTempC,
+            g_Snap.Rp1AdcMv[0], g_Snap.Rp1AdcMv[1], g_Snap.Rp1AdcMv[2], g_Snap.Rp1AdcMv[3]);
+    fprintf(fp, "  \"ftpm\": { \"ok\": %s, \"pnp_ok\": %s, \"tbs_ok\": %s, \"tpm_version\": %u }\n",
+            g_Snap.FtpmOk ? "true" : "false", g_Snap.FtpmPnpOk ? "true" : "false",
+            g_Snap.FtpmTbsOk ? "true" : "false", g_Snap.FtpmVersion);
+    fprintf(fp, "}\n");
+
+    if (fp != stdout) {
+        fclose(fp);
+    }
+    return TRUE;
+}
+
+static void PrintUsage(void)
+{
+    printf("RasPutWin Live Silicon Verification Utility v%s\n\n", RASPUTWIN_DIAG_VERSION);
+    printf("Usage: rasputwin_diag.exe [options]\n\n");
+    printf("Options:\n");
+    printf("  --json [path|-]   Write structured JSON subsystem summary to <path> or stdout ('-')\n");
+    printf("  -h, --help        Show this help message and exit\n");
+}
+
+int main(int argc, char **argv)
 {
     HANDLE h;
     DWORD bytes = 0;
     int failures = 0;
+    const char *jsonOutPath = NULL;
+
+    ZeroMemory(&g_Snap, sizeof(g_Snap));
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "/?") == 0) {
+            PrintUsage();
+            return 0;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            jsonOutPath = ((i + 1) < argc) ? argv[++i] : "-";
+        }
+    }
 
     printf("================================================================\n");
     printf(" RasPutWin Live Silicon Verification (Windows 11 ARM64)\n");
@@ -612,6 +1130,15 @@ int main(void)
             printf("       VPU Core Clock   : %lu MHz\n", mbox.CoreClockHz / 1000000UL);
             printf("       SoC Temperature  : %.2f C (%lu mC)\n", (double)mbox.SocTempMilliC / 1000.0, mbox.SocTempMilliC);
             printf("       Throttled Flags  : 0x%08lX\n\n", mbox.ThrottledFlags);
+            g_Snap.SocOk          = TRUE;
+            g_Snap.FwRev          = mbox.FirmwareRevision;
+            g_Snap.BoardRev       = mbox.BoardRevision;
+            g_Snap.BoardSerial    = mbox.BoardSerial;
+            g_Snap.ArmMhz         = mbox.ArmClockHz / 1000000UL;
+            g_Snap.ArmMaxMhz      = mbox.ArmMaxClockHz / 1000000UL;
+            g_Snap.CoreMhz        = mbox.CoreClockHz / 1000000UL;
+            g_Snap.SocTempC       = (double)mbox.SocTempMilliC / 1000.0;
+            g_Snap.ThrottledFlags = mbox.ThrottledFlags;
         } else {
             printf("[FAIL] IOCTL_BCM2712_MBOX_GET_INFO failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -626,6 +1153,7 @@ int main(void)
         printf("[FAIL] Open %ls failed (err=%lu)\n", RP1_CORE_SYMLINK_USER, GetLastError());
         failures++;
     } else {
+        g_Snap.Rp1CorePresent = TRUE;
         RP1_CORE_INFO rp1 = {0};
         if (DeviceIoControl(h, IOCTL_RP1_CORE_GET_INFO, NULL, 0, &rp1, sizeof(rp1), &bytes, NULL)) {
             printf("[PASS] rp1core.sys (ACPI\\RP1B0000):\n");
@@ -634,6 +1162,12 @@ int main(void)
             printf("       Enabled IRQ Mask : 0x%016llX\n", rp1.EnabledIrqMask);
             printf("       Pending IRQ Mask : 0x%016llX\n", rp1.PendingIrqMask);
             printf("       Resets / Done    : 0x%08lX / 0x%08lX\n\n", rp1.ResetState, rp1.ResetDone);
+            g_Snap.Rp1CoreOk         = TRUE;
+            g_Snap.Rp1ChipId         = rp1.ChipId;
+            g_Snap.Rp1Platform       = rp1.Platform;
+            g_Snap.Rp1EnabledIrqMask = rp1.EnabledIrqMask;
+            g_Snap.Rp1PendingIrqMask = rp1.PendingIrqMask;
+            g_Snap.Rp1ResetDone      = rp1.ResetDone;
         } else {
             printf("[FAIL] IOCTL_RP1_CORE_GET_INFO failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -648,6 +1182,7 @@ int main(void)
         printf("[FAIL] Open %ls failed (err=%lu)\n", RP1_CLK_SYMLINK_USER, GetLastError());
         failures++;
     } else {
+        g_Snap.Rp1ClkPresent = TRUE;
         RP1_CLK_SUMMARY clk = {0};
         if (DeviceIoControl(h, IOCTL_RP1_CLK_GET_SUMMARY, NULL, 0, &clk, sizeof(clk), &bytes, NULL)) {
             printf("[PASS] rp1clk.sys (ACPI\\RP1B0001):\n");
@@ -659,6 +1194,15 @@ int main(void)
             printf("       CLK_ETH (RGMII)  : %lu Hz (FC0 Silicon Measured: %lu kHz)\n", clk.ClkEthHz, clk.Fc0MeasuredClkEthKhz);
             printf("       CLK_ETH_TSU      : %lu Hz\n", clk.ClkEthTsuHz);
             printf("       CLK_DMA / UART   : %lu Hz / %lu Hz\n\n", clk.ClkDmaHz, clk.ClkUartHz);
+            g_Snap.Rp1ClkOk        = TRUE;
+            g_Snap.Rp1XoscHz       = clk.XoscHz;
+            g_Snap.Rp1PllSysHz     = clk.PllSysHz;
+            g_Snap.Rp1ClkSysHz     = clk.ClkSysHz;
+            g_Snap.Rp1Fc0ClkSysKhz = clk.Fc0MeasuredClkSysKhz;
+            g_Snap.Rp1ClkEthHz     = clk.ClkEthHz;
+            g_Snap.Rp1Fc0ClkEthKhz = clk.Fc0MeasuredClkEthKhz;
+            g_Snap.Rp1ClkDmaHz     = clk.ClkDmaHz;
+            g_Snap.Rp1ClkUartHz    = clk.ClkUartHz;
         } else {
             printf("[FAIL] IOCTL_RP1_CLK_GET_SUMMARY failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -673,6 +1217,7 @@ int main(void)
         printf("[FAIL] Open %ls failed (err=%lu)\n\n", RP1_GPIO_SYMLINK_USER, GetLastError());
         failures++;
     } else {
+        g_Snap.Rp1GpioPresent = TRUE;
         RP1_GPIO_SUMMARY gpio = {0};
         if (DeviceIoControl(h, IOCTL_RP1_GPIO_GET_SUMMARY, NULL, 0, &gpio, sizeof(gpio), &bytes, NULL)) {
             printf("[PASS] rp1gpio.sys (ACPI\\RP1B0003 - GpioClx + Pinmux):\n");
@@ -682,6 +1227,13 @@ int main(void)
                    gpio.Gpio32Ctrl, gpio.Gpio32Ctrl & 0x1FUL, gpio.Gpio32Pad);
             printf("       GPIO 45 (FAN PWM): CTRL=0x%08lX (FSEL=%lu) PAD=0x%08lX\n\n",
                    gpio.Gpio45Ctrl, gpio.Gpio45Ctrl & 0x1FUL, gpio.Gpio45Pad);
+            g_Snap.Rp1GpioOk        = TRUE;
+            g_Snap.Rp1GpioTotalPins = gpio.TotalPins;
+            g_Snap.Rp1RioInMask     = gpio.RioInMask;
+            g_Snap.Rp1RioOutMask    = gpio.RioOutMask;
+            g_Snap.Rp1RioOeMask     = gpio.RioOeMask;
+            g_Snap.Rp1Gpio32Fsel    = gpio.Gpio32Ctrl & 0x1FUL;
+            g_Snap.Rp1Gpio45Fsel    = gpio.Gpio45Ctrl & 0x1FUL;
         } else {
             printf("[FAIL] IOCTL_RP1_GPIO_GET_SUMMARY failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -708,6 +1260,7 @@ int main(void)
     h = CreateFileW(RP1_ETH_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.Rp1EthPresent = TRUE;
         RP1_ETH_DIAG_EX ethEx = {0};
         RP1_ETH_DIAG eth = {0};
         BOOL haveEx = DeviceIoControl(h, IOCTL_RP1_ETH_GET_DIAG_EX, NULL, 0, &ethEx, sizeof(ethEx), &bytes, NULL);
@@ -736,6 +1289,18 @@ int main(void)
             } else {
                 printf("\n");
             }
+            g_Snap.Rp1EthOk             = TRUE;
+            g_Snap.Rp1EthModuleId       = ep->ModuleId;
+            g_Snap.Rp1EthPhyId          = ep->PhyId;
+            g_Snap.Rp1EthLinkUp         = (ep->LinkUp != 0UL);
+            g_Snap.Rp1EthSpeedMbps      = ep->SpeedMbps;
+            g_Snap.Rp1EthFullDuplex     = (ep->FullDuplex != 0UL);
+            memcpy(g_Snap.Rp1EthMac, ep->MacAddress, sizeof(g_Snap.Rp1EthMac));
+            g_Snap.Rp1EthTxPackets      = ep->TxPackets;
+            g_Snap.Rp1EthRxPackets      = ep->RxPackets;
+            g_Snap.Rp1EthIrqCount       = ep->IrqCount;
+            g_Snap.Rp1EthHwResets       = haveEx ? ethEx.HwResetCount : 0UL;
+            g_Snap.Rp1EthRxRingFullHits = haveEx ? ethEx.RxRingFullHits : 0UL;
         } else {
             printf("[FAIL] IOCTL_RP1_ETH_GET_DIAG failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -747,6 +1312,7 @@ int main(void)
     h = CreateFileW(BCM2712_GPIO_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.BcmGpioPresent = TRUE;
         BCM2712_GPIO_SUMMARY bgio = {0};
         if (DeviceIoControl(h, IOCTL_BCM2712_GPIO_GET_SUMMARY, NULL, 0, &bgio, sizeof(bgio), &bytes, NULL)) {
             printf("[PASS] bcm2712gpio.sys (ACPI\\BRCM2710 GIO0 + BRCM271A GIOA):\n");
@@ -756,6 +1322,12 @@ int main(void)
                    bgio.Bank0Data, bgio.Bank0IoDir, bgio.UartMuxReg);
             printf("       Wireless Pins    : WL_ON (GPIO28)=%lu, BT_ON (GPIO29)=%lu\n\n",
                    bgio.WlOnLevel, bgio.BtOnLevel);
+            g_Snap.BcmGpioOk          = TRUE;
+            g_Snap.BcmGpioSteppingD0  = (bgio.IsSteppingD0 != 0UL);
+            g_Snap.BcmGpioBank0Data   = bgio.Bank0Data;
+            g_Snap.BcmGpioBank0IoDir  = bgio.Bank0IoDir;
+            g_Snap.BcmGpioWlOn        = bgio.WlOnLevel;
+            g_Snap.BcmGpioBtOn        = bgio.BtOnLevel;
         } else {
             printf("[FAIL] IOCTL_BCM2712_GPIO_GET_SUMMARY failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -767,9 +1339,12 @@ int main(void)
     h = CreateFileW(BCM2712_BTH_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.BthPresent = TRUE;
         BCM2712_BTH_DIAG bth = {0};
         if (DeviceIoControl(h, IOCTL_BCM2712_BTH_GET_DIAG, NULL, 0, &bth, sizeof(bth), &bytes, NULL)) {
-            printf("[PASS] bcm2712bth.sys (ACPI\\BRCM7271 -> CYW43455 Bluetooth 5.0):\n");
+            BOOL bthOk = (bth.FirmwareLoaded != 0UL);
+            printf("[%s] bcm2712bth.sys (ACPI\\BRCM7271 -> CYW43455 Bluetooth 5.0):\n",
+                   bthOk ? "PASS" : "FAIL");
             printf("       PatchRAM Loaded  : %s (%lu HCD cmds @ %lu baud, BTHX v%lu)\n",
                    bth.FirmwareLoaded ? "YES" : "NO", bth.HcdCommandsSent, bth.OperationalBaud, bth.BthxVersion);
             printf("       Factory BD_ADDR  : %02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -780,7 +1355,16 @@ int main(void)
             printf("       H4 HCI Counters  : TX=%llu pkts (%llu B), RX Evt=%llu ACL=%llu (%llu B), IRQs=%llu, FrameErr=%llu\n\n",
                    bth.TxHciPackets, bth.TxBytes, bth.RxHciEvents, bth.RxHciAclPackets,
                    bth.RxBytes, bth.UartIrqCount, bth.RxFrameErrors);
-            if (!bth.FirmwareLoaded) {
+            g_Snap.BthFirmwareLoaded = bthOk;
+            g_Snap.BthOk             = bthOk;
+            g_Snap.BthBaud           = bth.OperationalBaud;
+            g_Snap.BthHcdCmds        = bth.HcdCommandsSent;
+            memcpy(g_Snap.BthBdAddr, bth.BdAddr, sizeof(g_Snap.BthBdAddr));
+            g_Snap.BthTxPackets      = bth.TxHciPackets;
+            g_Snap.BthRxEvents       = bth.RxHciEvents;
+            g_Snap.BthRxAclPackets   = bth.RxHciAclPackets;
+            g_Snap.BthRxFrameErrors  = bth.RxFrameErrors;
+            if (!bthOk) {
                 failures++;
             }
         } else {
@@ -794,9 +1378,12 @@ int main(void)
     h = CreateFileW(BRCMFMAC_FN1_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.WifiSdioPresent = TRUE;
         BRCMFMAC_SDIO_DIAG sdio = {0};
         if (DeviceIoControl(h, IOCTL_BRCMFMAC_SDIO_GET_DIAG, NULL, 0, &sdio, sizeof(sdio), &bytes, NULL)) {
-            printf("[PASS] brcmfmac_sdio.sys (SD\\VID_02D0&PID_4345&FN_1 - CYW43455 Backplane):\n");
+            BOOL sdioOk = (sdio.FirmwareLoaded != 0UL && sdio.ChipId == 0x4345UL);
+            printf("[%s] brcmfmac_sdio.sys (SD\\VID_02D0&PID_4345&FN_1 - CYW43455 Backplane):\n",
+                   sdioOk ? "PASS" : "FAIL");
             printf("       Silicon Chip ID  : 0x%04lX Rev %lu (CC=0x%08lX SDIO=0x%08lX Rev %lu CR4=0x%08lX D11=0x%08lX)\n",
                    sdio.ChipId, sdio.ChipRev, sdio.ChipCommonBase, sdio.SdioCoreBase, sdio.SdioCoreRev,
                    sdio.ArmCr4Base, sdio.D11CoreBase);
@@ -811,7 +1398,15 @@ int main(void)
                    (sdio.CccrIoReady & 0x02U) ? 1U : 0U,
                    (sdio.CccrIoReady & 0x04U) ? 1U : 0U,
                    sdio.ChipClkCsr, sdio.SdioIntStatus);
-            if (!sdio.FirmwareLoaded || sdio.ChipId != 0x4345UL) {
+            g_Snap.WifiSdioChipId     = sdio.ChipId;
+            g_Snap.WifiSdioChipRev    = sdio.ChipRev;
+            g_Snap.WifiSdioFwLoaded   = (sdio.FirmwareLoaded != 0UL);
+            g_Snap.WifiSdioFwBytes    = sdio.FirmwareBytes;
+            g_Snap.WifiSdioNvramBytes = sdio.NvramBytes;
+            g_Snap.WifiSdioF2Ready    = ((sdio.CccrIoReady & 0x04UL) != 0UL);
+            memcpy(g_Snap.WifiSdioMac, sdio.WifiMac, sizeof(g_Snap.WifiSdioMac));
+            g_Snap.WifiSdioOk         = sdioOk;
+            if (!sdioOk) {
                 failures++;
             }
         } else {
@@ -825,13 +1420,21 @@ int main(void)
     h = CreateFileW(BRCMFMAC_WIFI_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.WifiWlanPresent = TRUE;
         BRCMFMAC_WIFI_DIAG wifi = {0};
         if (DeviceIoControl(h, IOCTL_BRCMFMAC_WIFI_GET_DIAG, NULL, 0, &wifi, sizeof(wifi), &bytes, NULL)) {
-            printf("[PASS] brcmfmac.sys (SD\\VID_02D0&PID_4345&FN_2 - CYW43455 802.11ac WifiCx 1.1):\n");
+            BOOL wifiHwOk = (wifi.ClmLoaded != 0UL && wifi.FirmwareVer[0] != '\0' && wifi.SdpcmVersion >= 4UL);
+            const char *radioStr = wifi.RadioUp ? "YES" : (wifiHwOk ? "OFF (OS SoftwareRadio=0)" : "NO");
+            printf("[%s] brcmfmac.sys (SD\\VID_02D0&PID_4345&FN_2 - CYW43455 802.11ac WifiCx 1.1):\n",
+                   wifiHwOk ? "PASS" : "FAIL");
             printf("       Dongle FW Ver    : %s\n", wifi.FirmwareVer[0] ? wifi.FirmwareVer : "(unknown)");
             printf("       CLM / Radio Up   : CLM=%s (%lu B), RadioUp=%s, SDPCM=v%lu (TxSeq=%lu/%lu RxSeq=%lu)\n",
-                   wifi.ClmLoaded ? "YES" : "NO", wifi.ClmBytes, wifi.RadioUp ? "YES" : "NO",
+                   wifi.ClmLoaded ? "YES" : "NO", wifi.ClmBytes, radioStr,
                    wifi.SdpcmVersion, wifi.TxSeq, wifi.TxMax, wifi.RxSeq);
+            if (wifiHwOk && !wifi.RadioUp) {
+                printf("       [WARN] Radio Note: OS SoftwareRadioState=OFF (driver/CLM/SDPCM v%lu healthy)\n",
+                       wifi.SdpcmVersion);
+            }
             printf("       WLAN MAC / State : %02X:%02X:%02X:%02X:%02X:%02X | Connected=%s (Ch=%lu RSSI=%ld dBm)\n",
                    wifi.MacAddress[0], wifi.MacAddress[1], wifi.MacAddress[2],
                    wifi.MacAddress[3], wifi.MacAddress[4], wifi.MacAddress[5],
@@ -839,7 +1442,20 @@ int main(void)
             printf("       Counters         : BCDC=%lu Evt=%lu Scans=%lu (LastBSS=%lu) WDI=%lu (Last=%lu) TX=%llu RX=%llu\n\n",
                    wifi.BcdcCtrlSent, wifi.RxEvents, wifi.ScanCount, wifi.LastScanBssCount,
                    wifi.WdiCommandsHandled, wifi.LastWdiMessageId, wifi.TxDataPackets, wifi.RxDataPackets);
-            if (!wifi.RadioUp) {
+            g_Snap.WifiWlanRadioUp     = (wifi.RadioUp != 0UL);
+            g_Snap.WifiWlanOk          = wifiHwOk;
+            g_Snap.WifiWlanClmLoaded   = (wifi.ClmLoaded != 0UL);
+            g_Snap.WifiWlanSdpcmVer    = wifi.SdpcmVersion;
+            g_Snap.WifiWlanConnected   = (wifi.Connected != 0UL);
+            g_Snap.WifiWlanChannel     = wifi.ConnectedChannel;
+            g_Snap.WifiWlanRssi        = wifi.ConnectedRssi;
+            g_Snap.WifiWlanScans       = wifi.ScanCount;
+            g_Snap.WifiWlanLastScanBss = wifi.LastScanBssCount;
+            g_Snap.WifiWlanTxPackets   = wifi.TxDataPackets;
+            g_Snap.WifiWlanRxPackets   = wifi.RxDataPackets;
+            memcpy(g_Snap.WifiWlanMac, wifi.MacAddress, sizeof(g_Snap.WifiWlanMac));
+            strncpy_s(g_Snap.WifiWlanFwVer, sizeof(g_Snap.WifiWlanFwVer), wifi.FirmwareVer, _TRUNCATE);
+            if (!wifiHwOk) {
                 failures++;
             }
         } else {
@@ -853,6 +1469,7 @@ int main(void)
     h = CreateFileW(BCM2712_RNG_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.RngPresent = TRUE;
         BCM2712_RNG_DIAG rng = {0};
         UCHAR entropy[16] = {0};
         DWORD rndRead = 0;
@@ -868,6 +1485,11 @@ int main(void)
                    entropy[8], entropy[9], entropy[10], entropy[11],
                    entropy[12], entropy[13], entropy[14], entropy[15],
                    rng.BytesGenerated);
+            g_Snap.RngOk             = TRUE;
+            g_Snap.RngCtrl           = rng.Ctrl;
+            g_Snap.RngFifoCount      = rng.FifoCount;
+            g_Snap.RngWarmupResets   = rng.WarmupResets;
+            g_Snap.RngBytesGenerated = rng.BytesGenerated;
         } else {
             printf("[FAIL] BCM2712 RNG IOCTL failed (diag=%d read=%d err=%lu)\n\n", okDiag, okRead, GetLastError());
             failures++;
@@ -879,6 +1501,7 @@ int main(void)
     h = CreateFileW(BCM2712_PM_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.PmPresent = TRUE;
         BCM2712_PM_INFO pm = {0};
         if (DeviceIoControl(h, IOCTL_BCM2712_PM_GET_INFO, NULL, 0, &pm, sizeof(pm), &bytes, NULL)) {
             printf("[PASS] bcm2712pm.sys (ACPI\\BRCM2719 - PM / Watchdog):\n");
@@ -887,6 +1510,13 @@ int main(void)
             printf("       Watchdog State   : %s (Configured=%lu ms, Remaining=%lu ms)\n\n",
                    pm.WatchdogRunning ? "ARMED" : "DISARMED",
                    pm.ConfiguredTimeoutMs, pm.TimeoutMsRemaining);
+            g_Snap.PmOk                  = TRUE;
+            g_Snap.PmRsts                = pm.Rsts;
+            g_Snap.PmRstc                = pm.Rstc;
+            g_Snap.PmBootPartition       = pm.BootPartition;
+            g_Snap.PmWasWdogReset        = (pm.WasWatchdogReset != 0UL);
+            g_Snap.PmWdogRunning         = (pm.WatchdogRunning != 0UL);
+            g_Snap.PmConfiguredTimeoutMs = pm.ConfiguredTimeoutMs;
         } else {
             printf("[FAIL] IOCTL_BCM2712_PM_GET_INFO failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -898,6 +1528,7 @@ int main(void)
     h = CreateFileW(RP1_ADC_SYMLINK_USER, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
+        g_Snap.Rp1AdcPresent = TRUE;
         RP1_ADC_SUMMARY adc = {0};
         if (DeviceIoControl(h, IOCTL_RP1_ADC_GET_SUMMARY, NULL, 0, &adc, sizeof(adc), &bytes, NULL)) {
             printf("[PASS] rp1adc.sys (ACPI\\RP1B000A - RP1 12-bit SAR ADC):\n");
@@ -906,6 +1537,13 @@ int main(void)
             printf("       AIN0..3 (mV)     : %u, %u, %u, %u mV | RP1 Die Temp=%.2f C (%ld mC)\n\n",
                    adc.ChannelMv[0], adc.ChannelMv[1], adc.ChannelMv[2], adc.ChannelMv[3],
                    (double)adc.TempMilliC / 1000.0, adc.TempMilliC);
+            g_Snap.Rp1AdcOk           = TRUE;
+            g_Snap.Rp1AdcClockEnabled = (adc.ClockEnabled != 0UL);
+            g_Snap.Rp1AdcErrors       = adc.ConversionErrors;
+            g_Snap.Rp1AdcTempC        = (double)adc.TempMilliC / 1000.0;
+            for (int ch = 0; ch < 4; ++ch) {
+                g_Snap.Rp1AdcMv[ch] = adc.ChannelMv[ch];
+            }
         } else {
             printf("[FAIL] IOCTL_RP1_ADC_GET_SUMMARY failed (err=%lu)\n\n", GetLastError());
             failures++;
@@ -919,5 +1557,8 @@ int main(void)
     printf("================================================================\n");
     printf(" Overall Result: %s (%d failures)\n", (failures == 0) ? "ALL DRIVERS PASS" : "FAILED", failures);
     printf("================================================================\n");
+    if (jsonOutPath != NULL) {
+        (void)WriteJsonSummaryFile(jsonOutPath, failures);
+    }
     return (failures == 0) ? 0 : 1;
 }

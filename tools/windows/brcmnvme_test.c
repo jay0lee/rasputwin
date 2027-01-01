@@ -4336,9 +4336,452 @@ static int cmd_soak_mixed(HANDLE hPort, int portNum, int argc, wchar_t **argv) {
     return pass ? 0 : 1;
 }
 
+/* =========================================================================
+ * Bounded 4K Q32T1 Random-Read & Random-Write Benchmark (bench-4k)
+ * ========================================================================= */
+
+typedef struct _BENCH4K_SLOT {
+    OVERLAPPED    ov;
+    uint8_t      *buf;
+    uint32_t      page_idx;
+    LARGE_INTEGER t0;
+    int           in_flight;
+} BENCH4K_SLOT;
+
+static int cmd_bench_4k(HANDLE hPort, int portNum, int argc, wchar_t **argv) {
+    wchar_t default_path[MAX_PATH];
+    default_path[0] = L'\0';
+    DWORD tmp_len = GetTempPathW((DWORD)_countof(default_path), default_path);
+    if (tmp_len == 0U || tmp_len >= (DWORD)(_countof(default_path) - 24U)) {
+        wcscpy_s(default_path, _countof(default_path), L".\\nvme_bench4k_tmp.bin");
+    } else {
+        if (default_path[tmp_len - 1U] != L'\\' && default_path[tmp_len - 1U] != L'/') {
+            wcscat_s(default_path, _countof(default_path), L"\\");
+        }
+        wcscat_s(default_path, _countof(default_path), L"nvme_bench4k_tmp.bin");
+    }
+    const wchar_t *path = default_path;
+    uint32_t file_mb = 32U;
+    uint32_t qd = 32U;
+    uint32_t dur_sec = 2U;
+    int read_only = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (_wcsicmp(argv[i], L"--path") == 0 && i + 1 < argc) {
+            path = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--mb") == 0 && i + 1 < argc) {
+            file_mb = (uint32_t)_wtoi(argv[++i]);
+        } else if (_wcsicmp(argv[i], L"--qd") == 0 && i + 1 < argc) {
+            qd = (uint32_t)_wtoi(argv[++i]);
+        } else if (_wcsicmp(argv[i], L"--sec") == 0 && i + 1 < argc) {
+            dur_sec = (uint32_t)_wtoi(argv[++i]);
+        } else if (_wcsicmp(argv[i], L"--read-only") == 0) {
+            read_only = 1;
+        }
+    }
+
+    if (file_mb < 4U)  file_mb = 4U;
+    if (file_mb > 64U) file_mb = 64U;
+    if (qd < 1U)       qd = 1U;
+    if (qd > 64U)      qd = 64U;
+    if (dur_sec < 1U)  dur_sec = 1U;
+    if (dur_sec > 10U) dur_sec = 10U;
+
+    BRCMNVME_TELEMETRY_V1 telPre, telPost;
+    ZeroMemory(&telPre, sizeof(telPre));
+    ZeroMemory(&telPost, sizeof(telPost));
+    ULONG ret = 0;
+    if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telPre, sizeof(telPre), &ret) ||
+        ret != BRCMNVME_DIAG_STATUS_OK) {
+        printf("FAIL: bench-4k pre GET_TELEMETRY failed (ret=%lu err=%lu)\n",
+               (unsigned long)ret, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    if (read_only) {
+        double avg_dpc_us = (telPre.TotalDpcCount > 0ULL && telPre.QpcFreqHz > 0U)
+            ? (((double)telPre.TotalDpcTicks * 1000000.0) / ((double)telPre.QpcFreqHz * (double)telPre.TotalDpcCount))
+            : 0.0;
+        printf("=== NVME bench-4k (Scsi%d:, read-only telemetry guard) ===\n", portNum);
+        print_telemetry(portNum, &telPre);
+        printf("BENCH_4K_SUMMARY: mode=telemetry_only qd=%u mb=%u rd_iops=0.0 rd_mbps=0.00 rd_p50_us=0 rd_p99_us=0 wr_iops=0.0 wr_mbps=0.00 wr_p50_us=0 wr_p99_us=0 avg_dpc_us=%.2f max_dpc_us=%lu max_isr_us=%lu err_delta=0 reset_delta=0 PASS\n",
+               qd, file_mb, avg_dpc_us, (unsigned long)telPre.MaxDpcUs, (unsigned long)telPre.MaxIsrUs);
+        printf("NVME_BENCH_4K: PASS\n");
+        return 0;
+    }
+
+    const uint64_t kMagic = 0x525057344B424E43ULL; /* "RPW4KBNC" */
+    const uint32_t kLatCap = 262144U;
+    uint32_t num_pages = file_mb * 256U;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hIocp = NULL;
+    uint8_t *seed_buf = NULL;
+    uint8_t *io_arena = NULL;
+    uint8_t *page_busy = NULL;
+    uint32_t *lat_rd = NULL;
+    uint32_t *lat_wr = NULL;
+    int created_file = 0;
+    int rc = 1;
+
+    BENCH4K_SLOT slots[64];
+    ZeroMemory(slots, sizeof(slots));
+
+    printf("=== NVME bench-4k (Scsi%d:, path=%ls, %u MB, Q%uT1, %us rd + %us wr) ===\n",
+           portNum, path, file_mb, qd, dur_sec, dur_sec);
+
+    seed_buf  = (uint8_t *)VirtualAlloc(NULL, 1024U * 1024U, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    io_arena  = (uint8_t *)VirtualAlloc(NULL, (size_t)qd * 4096U, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    page_busy = (uint8_t *)VirtualAlloc(NULL, num_pages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    lat_rd    = (uint32_t *)VirtualAlloc(NULL, (size_t)kLatCap * sizeof(uint32_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    lat_wr    = (uint32_t *)VirtualAlloc(NULL, (size_t)kLatCap * sizeof(uint32_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!seed_buf || !io_arena || !page_busy || !lat_rd || !lat_wr) {
+        printf("FAIL: VirtualAlloc failed in cmd_bench_4k\n");
+        goto cleanup;
+    }
+
+    hFile = CreateFileW(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+        NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        printf("FAIL: CreateFileW(%ls) failed err=%lu\n", path, (unsigned long)GetLastError());
+        goto cleanup;
+    }
+    created_file = 1;
+
+    /* Pre-allocate & seed 1 MB sequential chunks (eliminates sparse-zero reads) */
+    {
+        LARGE_INTEGER sz;
+        sz.QuadPart = (LONGLONG)file_mb * 1024LL * 1024LL;
+        if (!SetFilePointerEx(hFile, sz, NULL, FILE_BEGIN) || !SetEndOfFile(hFile)) {
+            printf("FAIL: SetEndOfFile(%u MB) failed err=%lu\n", file_mb, (unsigned long)GetLastError());
+            goto cleanup;
+        }
+        for (uint32_t mb = 0; mb < file_mb; mb++) {
+            for (uint32_t p = 0; p < 256U; p++) {
+                uint64_t *q = (uint64_t *)(seed_buf + (size_t)p * 4096U);
+                q[0] = kMagic;
+                q[1] = (uint64_t)(mb * 256U + p);
+                q[2] = 0ULL;
+            }
+            OVERLAPPED ov;
+            ZeroMemory(&ov, sizeof(ov));
+            uint64_t off = (uint64_t)mb * 1048576ULL;
+            ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+            ov.OffsetHigh = (DWORD)(off >> 32);
+            ov.hEvent     = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (!ov.hEvent) goto cleanup;
+            DWORD written = 0;
+            BOOL okW = WriteFile(hFile, seed_buf, 1024U * 1024U, &written, &ov);
+            if (!okW) {
+                DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING || !GetOverlappedResult(hFile, &ov, &written, TRUE)) {
+                    CloseHandle(ov.hEvent);
+                    printf("FAIL: seed WriteFile mb=%u err=%lu\n", mb, (unsigned long)GetLastError());
+                    goto cleanup;
+                }
+            }
+            CloseHandle(ov.hEvent);
+            if (written != 1024U * 1024U) {
+                printf("FAIL: short seed write %lu\n", (unsigned long)written);
+                goto cleanup;
+            }
+        }
+        (void)FlushFileBuffers(hFile);
+    }
+
+    hIocp = CreateIoCompletionPort(hFile, NULL, 0, 1);
+    if (!hIocp) {
+        printf("FAIL: CreateIoCompletionPort failed err=%lu\n", (unsigned long)GetLastError());
+        goto cleanup;
+    }
+
+    for (uint32_t i = 0; i < qd; i++) {
+        slots[i].buf = io_arena + (size_t)i * 4096U;
+    }
+
+    LARGE_INTEGER qpf;
+    QueryPerformanceFrequency(&qpf);
+    const LONGLONG durTicks = (LONGLONG)dur_sec * qpf.QuadPart;
+
+    /* Phase 1: 4K Q32T1 Random Read */
+    uint64_t rd_ops = 0, rd_errs = 0, rd_corrupt = 0;
+    uint32_t rd_lat_n = 0;
+    double rd_sec = 0.0;
+    {
+        uint64_t rng = 0xA5A55A5AF00DCAFEULL;
+        uint32_t inflight = 0;
+        LARGE_INTEGER tStart, tNow;
+        QueryPerformanceCounter(&tStart);
+        LONGLONG deadline = tStart.QuadPart + durTicks;
+
+        for (uint32_t i = 0; i < qd; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint32_t pg = (uint32_t)(rng % num_pages);
+            uint64_t off = (uint64_t)pg * 4096ULL;
+            ZeroMemory(&slots[i].ov, sizeof(OVERLAPPED));
+            slots[i].ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+            slots[i].ov.OffsetHigh = (DWORD)(off >> 32);
+            slots[i].page_idx      = pg;
+            slots[i].in_flight     = 1;
+            QueryPerformanceCounter(&slots[i].t0);
+            DWORD br = 0;
+            if (!ReadFile(hFile, slots[i].buf, 4096U, &br, &slots[i].ov) &&
+                GetLastError() != ERROR_IO_PENDING) {
+                rd_errs++;
+                slots[i].in_flight = 0;
+            } else {
+                inflight++;
+            }
+        }
+
+        while (inflight > 0) {
+            DWORD xfer = 0;
+            ULONG_PTR key = 0;
+            LPOVERLAPPED pOv = NULL;
+            BOOL okG = GetQueuedCompletionStatus(hIocp, &xfer, &key, &pOv, 10000);
+            QueryPerformanceCounter(&tNow);
+            if (!pOv) {
+                rd_errs++;
+                break;
+            }
+            BENCH4K_SLOT *s = (BENCH4K_SLOT *)pOv;
+            s->in_flight = 0;
+            inflight--;
+            if (!okG || xfer != 4096U) {
+                rd_errs++;
+            } else {
+                const uint64_t *q = (const uint64_t *)s->buf;
+                if (q[0] != kMagic || q[1] != (uint64_t)s->page_idx) {
+                    rd_corrupt++;
+                }
+                rd_ops++;
+                if (rd_lat_n < kLatCap) {
+                    uint64_t us = (uint64_t)(((tNow.QuadPart - s->t0.QuadPart) * 1000000LL) / qpf.QuadPart);
+                    lat_rd[rd_lat_n++] = (uint32_t)((us > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : us);
+                }
+            }
+
+            if (tNow.QuadPart < deadline && rd_errs == 0 && rd_corrupt == 0) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                uint32_t pg = (uint32_t)(rng % num_pages);
+                uint64_t off = (uint64_t)pg * 4096ULL;
+                ZeroMemory(&s->ov, sizeof(OVERLAPPED));
+                s->ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+                s->ov.OffsetHigh = (DWORD)(off >> 32);
+                s->page_idx      = pg;
+                s->in_flight     = 1;
+                QueryPerformanceCounter(&s->t0);
+                DWORD br = 0;
+                if (!ReadFile(hFile, s->buf, 4096U, &br, &s->ov) &&
+                    GetLastError() != ERROR_IO_PENDING) {
+                    rd_errs++;
+                    s->in_flight = 0;
+                } else {
+                    inflight++;
+                }
+            }
+        }
+        QueryPerformanceCounter(&tNow);
+        rd_sec = (double)(tNow.QuadPart - tStart.QuadPart) / (double)qpf.QuadPart;
+    }
+
+    /* Phase 2: 4K Q32T1 Random Write */
+    uint64_t wr_ops = 0, wr_errs = 0;
+    uint32_t wr_lat_n = 0;
+    double wr_sec = 0.0;
+    {
+        uint64_t rng = 0x13579BDF2468ACE0ULL;
+        uint64_t seq = 1ULL;
+        uint32_t inflight = 0;
+        ZeroMemory(page_busy, num_pages);
+        LARGE_INTEGER tStart, tNow;
+        QueryPerformanceCounter(&tStart);
+        LONGLONG deadline = tStart.QuadPart + durTicks;
+
+        for (uint32_t i = 0; i < qd; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint32_t pg = (uint32_t)(rng % num_pages);
+            while (page_busy[pg]) {
+                pg = (pg + 1U) % num_pages;
+            }
+            page_busy[pg] = 1;
+            uint64_t *q = (uint64_t *)slots[i].buf;
+            q[0] = kMagic;
+            q[1] = (uint64_t)pg;
+            q[2] = seq++;
+            uint64_t off = (uint64_t)pg * 4096ULL;
+            ZeroMemory(&slots[i].ov, sizeof(OVERLAPPED));
+            slots[i].ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+            slots[i].ov.OffsetHigh = (DWORD)(off >> 32);
+            slots[i].page_idx      = pg;
+            slots[i].in_flight     = 1;
+            QueryPerformanceCounter(&slots[i].t0);
+            DWORD bw = 0;
+            if (!WriteFile(hFile, slots[i].buf, 4096U, &bw, &slots[i].ov) &&
+                GetLastError() != ERROR_IO_PENDING) {
+                wr_errs++;
+                page_busy[pg] = 0;
+                slots[i].in_flight = 0;
+            } else {
+                inflight++;
+            }
+        }
+
+        while (inflight > 0) {
+            DWORD xfer = 0;
+            ULONG_PTR key = 0;
+            LPOVERLAPPED pOv = NULL;
+            BOOL okG = GetQueuedCompletionStatus(hIocp, &xfer, &key, &pOv, 10000);
+            QueryPerformanceCounter(&tNow);
+            if (!pOv) {
+                wr_errs++;
+                break;
+            }
+            BENCH4K_SLOT *s = (BENCH4K_SLOT *)pOv;
+            page_busy[s->page_idx] = 0;
+            s->in_flight = 0;
+            inflight--;
+            if (!okG || xfer != 4096U) {
+                wr_errs++;
+            } else {
+                wr_ops++;
+                if (wr_lat_n < kLatCap) {
+                    uint64_t us = (uint64_t)(((tNow.QuadPart - s->t0.QuadPart) * 1000000LL) / qpf.QuadPart);
+                    lat_wr[wr_lat_n++] = (uint32_t)((us > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : us);
+                }
+            }
+
+            if (tNow.QuadPart < deadline && wr_errs == 0) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                uint32_t pg = (uint32_t)(rng % num_pages);
+                while (page_busy[pg]) {
+                    pg = (pg + 1U) % num_pages;
+                }
+                page_busy[pg] = 1;
+                uint64_t *q = (uint64_t *)s->buf;
+                q[0] = kMagic;
+                q[1] = (uint64_t)pg;
+                q[2] = seq++;
+                uint64_t off = (uint64_t)pg * 4096ULL;
+                ZeroMemory(&s->ov, sizeof(OVERLAPPED));
+                s->ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+                s->ov.OffsetHigh = (DWORD)(off >> 32);
+                s->page_idx      = pg;
+                s->in_flight     = 1;
+                QueryPerformanceCounter(&s->t0);
+                DWORD bw = 0;
+                if (!WriteFile(hFile, s->buf, 4096U, &bw, &s->ov) &&
+                    GetLastError() != ERROR_IO_PENDING) {
+                    wr_errs++;
+                    page_busy[pg] = 0;
+                    s->in_flight = 0;
+                } else {
+                    inflight++;
+                }
+            }
+        }
+        (void)FlushFileBuffers(hFile);
+        QueryPerformanceCounter(&tNow);
+        wr_sec = (double)(tNow.QuadPart - tStart.QuadPart) / (double)qpf.QuadPart;
+    }
+
+    /* Post-write spot verification on 64 pages */
+    uint64_t post_corrupt = 0;
+    for (uint32_t s = 0; s < 64U; s++) {
+        uint32_t pg = (s * 127U) % num_pages;
+        uint64_t off = (uint64_t)pg * 4096ULL;
+        ZeroMemory(&slots[0].ov, sizeof(OVERLAPPED));
+        slots[0].ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
+        slots[0].ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD br = 0;
+        if (!ReadFile(hFile, slots[0].buf, 4096U, &br, &slots[0].ov) &&
+            GetLastError() != ERROR_IO_PENDING) {
+            post_corrupt++;
+            continue;
+        }
+        DWORD xfer = 0; ULONG_PTR key = 0; LPOVERLAPPED pOv = NULL;
+        if (!GetQueuedCompletionStatus(hIocp, &xfer, &key, &pOv, 5000) || xfer != 4096U) {
+            post_corrupt++;
+            continue;
+        }
+        const uint64_t *q = (const uint64_t *)slots[0].buf;
+        if (q[0] != kMagic || q[1] != (uint64_t)pg) {
+            post_corrupt++;
+        }
+    }
+
+    CloseHandle(hIocp); hIocp = NULL;
+    CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE;
+    (void)DeleteFileW(path);
+    created_file = 0;
+
+    if (!send_diag(hPort, BRCMNVME_DIAG_OP_GET_TELEMETRY, &telPost, sizeof(telPost), &ret) ||
+        ret != BRCMNVME_DIAG_STATUS_OK) {
+        printf("FAIL: bench-4k post GET_TELEMETRY failed (ret=%lu err=%lu)\n",
+               (unsigned long)ret, (unsigned long)GetLastError());
+        goto cleanup;
+    }
+
+    if (rd_lat_n > 1U) qsort(lat_rd, rd_lat_n, sizeof(uint32_t), cmp_u32_asc);
+    if (wr_lat_n > 1U) qsort(lat_wr, wr_lat_n, sizeof(uint32_t), cmp_u32_asc);
+
+    uint32_t rd_p50 = (rd_lat_n > 0U) ? lat_rd[(rd_lat_n - 1U) / 2U] : 0U;
+    uint32_t rd_p99 = (rd_lat_n > 0U) ? lat_rd[((rd_lat_n - 1U) * 99U) / 100U] : 0U;
+    uint32_t wr_p50 = (wr_lat_n > 0U) ? lat_wr[(wr_lat_n - 1U) / 2U] : 0U;
+    uint32_t wr_p99 = (wr_lat_n > 0U) ? lat_wr[((wr_lat_n - 1U) * 99U) / 100U] : 0U;
+
+    double rd_iops = (rd_sec > 0.0) ? ((double)rd_ops / rd_sec) : 0.0;
+    double wr_iops = (wr_sec > 0.0) ? ((double)wr_ops / wr_sec) : 0.0;
+    double rd_mbps = (rd_iops * 4096.0) / 1048576.0;
+    double wr_mbps = (wr_iops * 4096.0) / 1048576.0;
+
+    ULONG64 dpc_cnt_d   = (telPost.TotalDpcCount >= telPre.TotalDpcCount) ? (telPost.TotalDpcCount - telPre.TotalDpcCount) : 0ULL;
+    ULONG64 dpc_ticks_d = (telPost.TotalDpcTicks >= telPre.TotalDpcTicks) ? (telPost.TotalDpcTicks - telPre.TotalDpcTicks) : 0ULL;
+    double avg_dpc_us = (dpc_cnt_d > 0ULL && telPost.QpcFreqHz > 0U)
+        ? (((double)dpc_ticks_d * 1000000.0) / ((double)telPost.QpcFreqHz * (double)dpc_cnt_d))
+        : 0.0;
+    ULONG err_delta   = (telPost.NvmeIoErrors >= telPre.NvmeIoErrors) ? (telPost.NvmeIoErrors - telPre.NvmeIoErrors) : 0UL;
+    ULONG reset_delta = (telPost.BusResetCount >= telPre.BusResetCount) ? (telPost.BusResetCount - telPre.BusResetCount) : 0UL;
+
+    int pass = (rd_ops > 0ULL && wr_ops > 0ULL && rd_errs == 0ULL && wr_errs == 0ULL &&
+                rd_corrupt == 0ULL && post_corrupt == 0ULL && err_delta == 0UL && reset_delta == 0UL);
+
+    printf("  4K RandRead  Q%uT1: %.0f IOPS (%.2f MB/s, p50=%u us, p99=%u us, ops=%llu, err=%llu, corrupt=%llu)\n",
+           qd, rd_iops, rd_mbps, rd_p50, rd_p99, (unsigned long long)rd_ops, (unsigned long long)rd_errs, (unsigned long long)rd_corrupt);
+    printf("  4K RandWrite Q%uT1: %.0f IOPS (%.2f MB/s, p50=%u us, p99=%u us, ops=%llu, err=%llu, spotCorrupt=%llu)\n",
+           qd, wr_iops, wr_mbps, wr_p50, wr_p99, (unsigned long long)wr_ops, (unsigned long long)wr_errs, (unsigned long long)post_corrupt);
+    printf("  brcmnvme Delta    : AvgDpcUs=%.2f MaxDpcUs=%lu MaxIsrUs=%lu IoErrDelta=%lu ResetDelta=%lu\n",
+           avg_dpc_us, (unsigned long)telPost.MaxDpcUs, (unsigned long)telPost.MaxIsrUs,
+           (unsigned long)err_delta, (unsigned long)reset_delta);
+    printf("BENCH_4K_SUMMARY: mode=rw qd=%u mb=%u rd_iops=%.1f rd_mbps=%.2f rd_p50_us=%u rd_p99_us=%u wr_iops=%.1f wr_mbps=%.2f wr_p50_us=%u wr_p99_us=%u avg_dpc_us=%.2f max_dpc_us=%lu max_isr_us=%lu err_delta=%lu reset_delta=%lu %s\n",
+           qd, file_mb, rd_iops, rd_mbps, rd_p50, rd_p99,
+           wr_iops, wr_mbps, wr_p50, wr_p99,
+           avg_dpc_us, (unsigned long)telPost.MaxDpcUs, (unsigned long)telPost.MaxIsrUs,
+           (unsigned long)err_delta, (unsigned long)reset_delta,
+           pass ? "PASS" : "FAIL");
+    printf("%s\n", pass ? "NVME_BENCH_4K: PASS" : "NVME_BENCH_4K: FAIL");
+    rc = pass ? 0 : 1;
+
+cleanup:
+    if (hIocp) CloseHandle(hIocp);
+    if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+    if (created_file) (void)DeleteFileW(path);
+    if (lat_wr)    VirtualFree(lat_wr, 0, MEM_RELEASE);
+    if (lat_rd)    VirtualFree(lat_rd, 0, MEM_RELEASE);
+    if (page_busy) VirtualFree(page_busy, 0, MEM_RELEASE);
+    if (io_arena)  VirtualFree(io_arena, 0, MEM_RELEASE);
+    if (seed_buf)  VirtualFree(seed_buf, 0, MEM_RELEASE);
+    return rc;
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) {
-        printf("Usage: brcmnvme_test.exe <telemetry|smart|reset-counters|force-reset|test-reset-epoch [path]|test-coherency [path]|test-async-reset [path]|test-dump-path|test-fuzz|test-trim-fua [base_prefix]|soak-mixed [options]>\n");
+        printf("Usage: brcmnvme_test.exe <telemetry|smart|reset-counters|force-reset|test-reset-epoch [path]|test-coherency [path]|test-async-reset [path]|test-dump-path|test-fuzz|test-trim-fua [base_prefix]|soak-mixed [options]|bench-4k [--path p] [--mb N] [--qd N] [--sec N] [--read-only]>\n");
         return 2;
     }
     if (_wcsicmp(argv[1], L"--rt-child") == 0 && argc >= 4) {
@@ -4405,6 +4848,8 @@ int wmain(int argc, wchar_t **argv) {
         rc = cmd_test_trim_fua(h, port, base);
     } else if (_wcsicmp(argv[1], L"soak-mixed") == 0) {
         rc = cmd_soak_mixed(h, port, argc, argv);
+    } else if (_wcsicmp(argv[1], L"bench-4k") == 0) {
+        rc = cmd_bench_4k(h, port, argc, argv);
     } else {
         printf("Unknown command: %ls\n", argv[1]);
         rc = 2;

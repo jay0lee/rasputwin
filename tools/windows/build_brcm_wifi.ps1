@@ -1,8 +1,13 @@
 param(
     [switch]$Analyze,
+    [string]$RepoRoot = "",
     [string[]]$Targets = @("bcm2712gpio", "brcmfmac_sdio", "brcmfmac")
 )
 $ErrorActionPreference = "Stop"
+
+if (-not $RepoRoot) {
+    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
 
 . (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
 $tc      = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre
@@ -46,15 +51,16 @@ $builder = Join-Path $PSScriptRoot "build_kmdf_driver.ps1"
 
 foreach ($t in $Targets) {
     if ($t -eq "bcm2712gpio") {
-        & $builder -DriverName "bcm2712gpio" -Analyze:$Analyze
+        & $builder -DriverName "bcm2712gpio" -RepoRoot $RepoRoot -Analyze:$Analyze
     } elseif ($t -eq "brcmfmac_sdio") {
-        & $builder -DriverName "brcmfmac_sdio" -ExtraLibs @("sdbus.lib") -Analyze:$Analyze
+        & $builder -DriverName "brcmfmac_sdio" -RepoRoot $RepoRoot -ExtraLibs @("sdbus.lib") -Analyze:$Analyze
     } elseif ($t -eq "brcmfmac") {
         $incList = @($netInc, $wifiInc, $tlvInc)
         if ($netExtFile) { $incList += $netExtFile.Directory.Parent.FullName }
         $netLibs = @(Get-ChildItem $netLibDir -Filter "*.lib" | Select-Object -ExpandProperty Name)
         $wifiLibs = $netLibs + @("wificxstub.lib", "WificxTLVGenParse.lib", "ndis.lib", "sdbus.lib")
         & $builder -DriverName "brcmfmac" `
+            -RepoRoot $RepoRoot `
             -ExtraIncludes $incList `
             -ExtraDefines @("NET_ADAPTER_CX_VERSION_MAJOR=2", "NET_ADAPTER_CX_VERSION_MINOR=1", "WIFI_VERSION_MAJOR=1", "WIFI_VERSION_MINOR=1") `
             -ExtraLibPaths @($netLibDir, $wifiLibDir, $tlvLibDir) `
