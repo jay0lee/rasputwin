@@ -3304,7 +3304,6 @@ Vc7Node1HandleInterrupt(
 
     /* W1C pending bit(s) while preserving enable bits 0x44 */
     Vc7MmioWrite32NoFence(Ext, Vc7MmioHevcIntc, HEVC_INTC_ICTRL, intc);
-    __dmb(_ARM64_BARRIER_OSH);
 
     (VOID)InterlockedOr(&Ext->PendingHevcIrq, (LONG)pend);
     *OutQueueDpc = TRUE;

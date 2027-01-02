@@ -231,9 +231,22 @@ Vc7PumpDxgkNotify(
                 LONG bit = (vt == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
                 if ((vsFlags & bit) != 0L &&
                     (InterlockedAnd(&Ext->PendingNotifyFlags, ~bit) & bit) != 0L) {
+                    (VOID)InterlockedExchange(&Ext->Targets[vt].UpdatesSinceVsync, 0L);
                     if (Ext->OsVsyncInterruptEnabled && Ext->DesiredPvVsync[vt]) {
                         if (Ext->PendingVsyncUseMpo2[vt]) {
                             ULONG cnt = Ext->PendingMpoVsyncCount[vt];
+                            ULONGLONG vsyncOsQpc = Ext->PendingVsyncQpc[vt];
+                            if (vsyncOsQpc == 0ULL) {
+                                ULONGLONG isrCnt   = (ULONGLONG)ReadNoFence64(&Ext->PendingVsyncCntpct[vt]);
+                                ULONGLONG curCnt   = Vc7ReadCntpct();
+                                ULONGLONG curOsQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+                                ULONGLONG lag      = (isrCnt != 0ULL && curCnt > isrCnt &&
+                                                      Ext->QpcFrequency > 0ULL &&
+                                                      (curCnt - isrCnt) < Ext->QpcFrequency)
+                                                         ? (curCnt - isrCnt)
+                                                         : 0ULL;
+                                vsyncOsQpc = (curOsQpc > lag) ? (curOsQpc - lag) : curOsQpc;
+                            }
                             if (cnt == 0UL || cnt > VC7_MPO_MAX_PLANES) {
                                 cnt = 1UL;
                                 Ext->ActiveMpoVsyncInfo[vt][0].LayerIndex  = 0UL;
@@ -251,10 +264,7 @@ Vc7PumpDxgkNotify(
                                 &Ext->ActiveMpoVsyncInfo[vt][0];
                             notify.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
                                 (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
-                            notify.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
-                                (Ext->PendingVsyncQpc[vt] != 0ULL)
-                                    ? Ext->PendingVsyncQpc[vt]
-                                    : (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+                            notify.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = vsyncOsQpc;
                             notify.Flags.ValidPhysicalAdapterMask = 1U;
                         } else {
                             notify.InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -855,7 +865,6 @@ Vc7Node0HandleCoreInterrupt(
             *OutQueueDpc = TRUE;
         }
     }
-    __dmb(_ARM64_BARRIER_OSH);
 
     if ((coreSts & (V3D_CTL_INT_FLDONE | V3D_CTL_INT_FRDONE | V3D_CTL_INT_CSDDONE_V71)) != 0) {
         if ((coreSts & V3D_CTL_INT_OUTOMEM) == 0) {
@@ -940,7 +949,6 @@ Vc7Node0HandleHubInterrupt(
         (VOID)InterlockedOr(&Ext->PendingV3dFault, (LONG)hubSts);
         *OutQueueDpc = TRUE;
     }
-    __dmb(_ARM64_BARRIER_OSH);
 
     if ((hubSts & V3D_HUB_INT_TFUC) != 0) {
         (VOID)InterlockedCompareExchange(&Ext->Node0ActiveHw, VC7_NODE0_HW_NONE, VC7_NODE0_HW_HUB);

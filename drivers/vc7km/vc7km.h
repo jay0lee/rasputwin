@@ -199,11 +199,6 @@ typedef struct _VC7_TARGET_STATE {
     UCHAR              SlotWordCount[VC7_DLIST_RING_SLOTS];
     UCHAR              SlotUpmBank[VC7_DLIST_RING_SLOTS];
     ULONGLONG          SlotCtxWordMask[VC7_DLIST_RING_SLOTS];
-    BOOLEAN            HwPostedValid;
-    BOOLEAN            HwPostedMpoFlipMode;
-    PHYSICAL_ADDRESS   HwPostedPrimarySegOffset;
-    ULONGLONG          HwPostedPresentId[VC7_MPO_MAX_PLANES];
-    BOOLEAN            HwPostedLayerSeen[VC7_MPO_MAX_PLANES];
     VC7_HDMI_ELD_INFO  EldInfo;
     VC7_HDMI_AUDIO_STREAM_CFG AudioCfg;
     BOOLEAN            AudioConfigured;
@@ -637,6 +632,14 @@ typedef struct _VC7_NODE1_JOB {
     ULONG          P1CmdCount;
 } VC7_NODE1_JOB, *PVC7_NODE1_JOB;
 
+typedef struct _VC7_VSYNC_HW_POSTED {
+    BOOLEAN          Valid;
+    BOOLEAN          MpoFlipMode;
+    BOOLEAN          LayerSeen[VC7_MPO_MAX_PLANES];
+    PHYSICAL_ADDRESS PrimarySegOffset;
+    ULONGLONG        PresentId[VC7_MPO_MAX_PLANES];
+} VC7_VSYNC_HW_POSTED, *PVC7_VSYNC_HW_POSTED;
+
 #define VC7_NOTIFY_PEND_VSYNC0       0x1L
 #define VC7_NOTIFY_PEND_VSYNC1       0x2L
 #define VC7_NOTIFY_PEND_NODE0        0x4L
@@ -720,6 +723,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile BOOLEAN          PvVsyncEnabled[VC7_MAX_DISPLAY_TARGETS];
     volatile BOOLEAN          DesiredPvVsync[VC7_MAX_DISPLAY_TARGETS];
     volatile BOOLEAN          OsVsyncSourceEnabled[VC7_MAX_DISPLAY_TARGETS];
+    volatile BOOLEAN          PvCloneFollower[VC7_MAX_DISPLAY_TARGETS];
     volatile LONG             PendingPvIrqSync;
     volatile LONG             SynthVsyncMask;
     BOOLEAN                   SynthVsyncTimerArmed;
@@ -728,12 +732,15 @@ struct _VC7_DEVICE_EXTENSION {
     PEX_TIMER                 SynthVsyncTimer;
     volatile ULONG            PvNextTargetHint;
     ULONGLONG                 QpcFrequency;
+    ULONGLONG                 PvPeriodMinQpc;
+    ULONGLONG                 PvPeriodMaxQpc;
     volatile ULONGLONG        PvLastVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
     volatile ULONGLONG        PvRawVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
     volatile ULONGLONG        PvPeriodEstQpc[VC7_MAX_DISPLAY_TARGETS];
     volatile BOOLEAN          OsVsyncInterruptEnabled;
     volatile BOOLEAN          HpdIrqEnabled;
     volatile BOOLEAN          V3dSmsAwake;
+    volatile LONG             DispEofUnmaskedBits;
     volatile LONG             AonHpdUnmaskedBits;
     volatile LONG             PendingHpdWork;
     volatile LONG             HpdWorkItemQueued;
@@ -838,8 +845,11 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             PendingNotifyFlags;
     PHYSICAL_ADDRESS          PendingVsyncPhys[VC7_MAX_DISPLAY_TARGETS];
     ULONGLONG                 PendingVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
+    volatile LONG64           PendingVsyncCntpct[VC7_MAX_DISPLAY_TARGETS];
     BOOLEAN                   PendingVsyncUseMpo2[VC7_MAX_DISPLAY_TARGETS];
     ULONG                     PendingMpoVsyncCount[VC7_MAX_DISPLAY_TARGETS];
+    VC7_VSYNC_HW_POSTED       TargetHwPosted[VC7_MAX_DISPLAY_TARGETS];
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 PendingMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     volatile LONG             DeferNode0Kick;
     BOOLEAN                   PendingNotifyCompleted;
     UINT                      PendingCompletedFenceId;
@@ -856,6 +866,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONGLONG         HpdCount;
     volatile LONGLONG         TfuBlitCount;
     volatile LONG             MaxIsrTimeUs;
+    volatile LONG             PrevIsrHighSample;
     volatile LONGLONG         Node0TfuJobs;
     volatile LONGLONG         Node0CsdJobs;
     volatile LONGLONG         Node0ClJobs;
@@ -965,7 +976,6 @@ struct _VC7_DEVICE_EXTENSION {
     ULONGLONG                 ActiveDetileColMvPhys;
 
     /* Cold / multi-KB bulk tables kept past Page 0 so hot ISR/DPC state stays in 1 DTLB page */
-    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 PendingMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 ActiveMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     VC7_KERNEL_PKT_CACHE_ENTRY KernelPktCache[VC7_KERNEL_PKT_CACHE_SLOTS];
     VC7_TARGET_STATE          Targets[VC7_MAX_DISPLAY_TARGETS];
