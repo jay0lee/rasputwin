@@ -1206,7 +1206,7 @@ Vc7Hvs6StopChannel(
         Ext->Targets[Channel].ActiveUpmHandles = 0UL;
         Ext->Targets[Channel].ActiveUpmWords   = 0UL;
         Ext->Targets[Channel].ActiveLbmWords   = 0UL;
-        Ext->Targets[Channel].HwPostedValid    = FALSE;
+        Ext->TargetHwPosted[Channel].Valid     = FALSE;
         (VOID)InterlockedExchange(&Ext->Targets[Channel].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
         RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
@@ -1765,14 +1765,17 @@ Vc7Hvs6UpdateChannelPlanes(
 
     /* Record exact PresentId & PrimarySegOffset committed into SCALER6_DISPX_LPTRS so PV VSync ISR
      * never prematurely retires a deferred flip that is still queued in PendingHvsFlipMask. */
-    tgt->HwPostedPrimarySegOffset = src->CurrentPrimarySegOffset;
-    tgt->HwPostedMpoFlipMode      = src->MpoFlipMode;
-    for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
-        tgt->HwPostedPresentId[l] = src->MpoLastPresentId[l];
-        tgt->HwPostedLayerSeen[l] = (src->MpoLayerSeen[l] || src->MpoPlanes[l].Enabled) ? TRUE : FALSE;
+    {
+        PVC7_VSYNC_HW_POSTED hp = &Ext->TargetHwPosted[TargetId];
+        hp->PrimarySegOffset = src->CurrentPrimarySegOffset;
+        hp->MpoFlipMode      = src->MpoFlipMode;
+        for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+            hp->PresentId[l] = src->MpoLastPresentId[l];
+            hp->LayerSeen[l] = (src->MpoLayerSeen[l] || src->MpoPlanes[l].Enabled) ? TRUE : FALSE;
+        }
+        __dmb(_ARM64_BARRIER_ISHST);
+        hp->Valid = TRUE;
     }
-    __dmb(_ARM64_BARRIER_ISHST);
-    tgt->HwPostedValid = TRUE;
 
     if (locked) {
         KeReleaseSpinLock(&Ext->HvsLock, oldIrql);

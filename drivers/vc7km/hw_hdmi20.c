@@ -1965,19 +1965,20 @@ Vc7PvSetVsyncInterrupt(
     BOOLEAN Enable
 )
 {
-    VC7_MMIO_SLOT pv;
+    ULONG eofBit;
     if (TargetId >= VC7_MAX_DISPLAY_TARGETS) {
         return;
     }
-    pv = g_HdmiPorts[TargetId].Pv;
+    eofBit = (TargetId == 0UL) ? VC7_DISP_IRQ_HVS_CH0_EOF : VC7_DISP_IRQ_HVS_CH1_EOF;
     if (Ext->Started && Ext->PvVsyncEnabled[TargetId] == Enable) {
-        if (!Enable || (Vc7MmioRead32(Ext, pv, PV_INTEN) & PV_INT_VFP_START) != 0UL) {
+        if (!Enable || (Vc7MmioRead32(Ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_STATUS) & eofBit) == 0UL) {
             return;
         }
     }
     if (Enable) {
         BOOLEAN wasEnabled = Ext->PvVsyncEnabled[TargetId];
-        Vc7MmioWrite32(Ext, pv, PV_INTSTAT, PV_INT_VFP_START);
+        Vc7MmioWrite32(Ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_SET, eofBit);
+        Vc7MmioWrite32(Ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, eofBit);
         if (!wasEnabled) {
             Ext->PvRawVsyncQpc[TargetId] = 0ULL;
         }
@@ -1987,26 +1988,26 @@ Vc7PvSetVsyncInterrupt(
             ULONG vTot = (tm->VTotal > vAct) ? tm->VTotal : (vAct + 30UL);
             BOOLEAN inVb = FALSE;
             ULONG yLine = Vc7Hvs6GetScanLine(Ext, TargetId, &inVb);
-            ULONG pvLine = (!inVb && yLine >= 8UL) ? (yLine - 8UL) : 0UL;
-            ULONG linesRem = (!inVb && pvLine < vAct)
-                                 ? (vAct - pvLine)
+            ULONG linesRem = (!inVb && yLine < vAct)
+                                 ? (vAct - yLine)
                                  : ((yLine < vTot) ? (vTot - yLine + vAct) : vAct);
             ULONGLONG period = Ext->PvPeriodEstQpc[TargetId];
             ULONGLONG remQpc = (period * (ULONGLONG)linesRem) / (ULONGLONG)vTot;
-            ULONGLONG nowQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+            ULONGLONG nowQpc = Vc7ReadCntpct();
             if (remQpc < period && nowQpc > (period - remQpc)) {
                 Ext->PvLastVsyncQpc[TargetId] = nowQpc - (period - remQpc);
             }
         }
         Ext->PvVsyncEnabled[TargetId] = TRUE;
-        Vc7MmioWrite32(Ext, pv, PV_INTEN, PV_INT_VFP_START);
-        __dmb(_ARM64_BARRIER_OSH);
+        (VOID)InterlockedOr(&Ext->DispEofUnmaskedBits, (LONG)eofBit);
+        __dmb(_ARM64_BARRIER_ISHST);
+        Vc7MmioWrite32(Ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_CLEAR, eofBit);
     } else {
+        Vc7MmioWrite32(Ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_SET, eofBit);
+        (VOID)InterlockedAnd(&Ext->DispEofUnmaskedBits, ~(LONG)eofBit);
         Ext->PvVsyncEnabled[TargetId] = FALSE;
         Ext->PvRawVsyncQpc[TargetId]  = 0ULL;
-        Vc7MmioWrite32(Ext, pv, PV_INTEN, 0);
-        Vc7MmioWrite32(Ext, pv, PV_INTSTAT, PV_INT_VFP_START);
-        __dmb(_ARM64_BARRIER_OSH);
+        Vc7MmioWrite32(Ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, eofBit);
     }
 }
 

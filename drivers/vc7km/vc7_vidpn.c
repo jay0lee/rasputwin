@@ -949,8 +949,8 @@ Vc7CommitVidPn(
                         RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
                         for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                             if ((newAttachedMask[s] & (1UL << t)) != 0UL) {
-                                ext->Targets[t].HwPostedValid       = FALSE;
-                                ext->Targets[t].HwPostedMpoFlipMode = FALSE;
+                                ext->TargetHwPosted[t].Valid       = FALSE;
+                                ext->TargetHwPosted[t].MpoFlipMode = FALSE;
                             }
                         }
                     }
@@ -1006,10 +1006,16 @@ Vc7CommitVidPn(
     }
 
     /* 1. Quiesce disabled / DPMS-off targets first and pre-configure max display clocks
-     *    before starting any target so enabling Target 1 never shifts Target 0 scanout. */
+     *    before starting any target so enabling Target 1 never shifts Target 0 scanout.
+     *    Temporarily mask AON HPD across DVP/PHY modeset so transient TMDS/SCDC glitches
+     *    cannot fire a slow 27 MHz AON_INTC IRQ while PV0 VSync is armed. */
     {
+        BOOLEAN rearmHpdIrq = (ext->Started && !ext->Removing && ext->HpdIrqEnabled) ? TRUE : FALSE;
         ULONG maxClk = 0UL;
         ULONG hsmHz  = 0UL;
+        if (rearmHpdIrq) {
+            Vc7AonSetHpdInterrupt(ext, FALSE);
+        }
         for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
             if (!targetKeepAlive[t]) {
                 RtlZeroMemory(&ext->VidPnSavedTiming[t], sizeof(ext->VidPnSavedTiming[t]));
@@ -1033,37 +1039,42 @@ Vc7CommitVidPn(
                 ext->HsmClockHz = hsmHz;
             }
         }
-    }
 
-    for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
-        if (!targetKeepAlive[t]) {
-            continue;
+        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+            if (!targetKeepAlive[t]) {
+                continue;
+            }
+            ULONG sid = targetSourceMap[t];
+            if (sid >= VC7_MAX_DISPLAY_TARGETS) {
+                continue;
+            }
+            ext->VidPnSavedTiming[t] = targetTimingMap[t];
+            if (ext->Targets[t].VirtualConnected || !ext->Targets[t].Connected) {
+                Vc7EnableVirtualTargetMode(ext, t, sid, &targetTimingMap[t]);
+            } else if (ext->Targets[t].DpmsOff) {
+                continue;
+            } else if (ext->Targets[t].PoweredOn &&
+                RtlCompareMemory(&ext->Targets[t].ActiveTiming, &targetTimingMap[t], sizeof(VC7_DISPLAY_TIMING)) ==
+                    sizeof(VC7_DISPLAY_TIMING)) {
+                Vc7WaitTargetVBlank(ext, t);
+                Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+            } else {
+                (VOID)Vc7HdmiEnableMode(ext, t, sid, &targetTimingMap[t]);
+            }
         }
-        ULONG sid = targetSourceMap[t];
-        if (sid >= VC7_MAX_DISPLAY_TARGETS) {
-            continue;
-        }
-        ext->VidPnSavedTiming[t] = targetTimingMap[t];
-        if (ext->Targets[t].VirtualConnected || !ext->Targets[t].Connected) {
-            Vc7EnableVirtualTargetMode(ext, t, sid, &targetTimingMap[t]);
-        } else if (ext->Targets[t].DpmsOff) {
-            continue;
-        } else if (ext->Targets[t].PoweredOn &&
-            RtlCompareMemory(&ext->Targets[t].ActiveTiming, &targetTimingMap[t], sizeof(VC7_DISPLAY_TIMING)) ==
-                sizeof(VC7_DISPLAY_TIMING)) {
-            Vc7WaitTargetVBlank(ext, t);
-            Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
-        } else {
-            (VOID)Vc7HdmiEnableMode(ext, t, sid, &targetTimingMap[t]);
-        }
-    }
 
-    Vc7SyncVsyncHwAndTimer(ext);
+        Vc7SyncVsyncHwAndTimer(ext);
 
-    if (!ext->DisplayDoneNotified) {
-        ext->DisplayDoneNotified = TRUE;
-        (VOID)Vc7MboxNotifyDisplayDone();
-        Vc7AonSetHpdInterrupt(ext, TRUE);
+        if (!ext->DisplayDoneNotified) {
+            ext->DisplayDoneNotified = TRUE;
+            (VOID)Vc7MboxNotifyDisplayDone();
+            rearmHpdIrq = (ext->Started && !ext->Removing) ? TRUE : FALSE;
+        }
+        if (rearmHpdIrq && ext->Started && !ext->Removing &&
+            InterlockedCompareExchange(&ext->PendingHpdWork, 0L, 0L) == 0L &&
+            InterlockedCompareExchange(&ext->HpdWorkItemQueued, 0L, 0L) == 0L) {
+            Vc7AonSetHpdInterrupt(ext, TRUE);
+        }
     }
 
     Vc7ReleaseModeLock(ext);
