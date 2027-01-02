@@ -38,14 +38,19 @@
 #define SPI_FVB_NUM_BLOCKS            32U
 
 typedef struct {
-  union {
-    UINTN                       FvBase;
-    EFI_FIRMWARE_VOLUME_HEADER  *VolumeHeader;
-  };
-  UINTN                         FvLength;
-  UINTN                         NumOfBlocks;
-  BOOLEAN                       SpiReady;
+  UINTN                       FvBase;
+  UINTN                       FvLength;
+  UINTN                       NumOfBlocks;
+  BOOLEAN                     SpiReady;
+  EFI_FIRMWARE_VOLUME_HEADER  VolumeHeader;
+  EFI_FV_BLOCK_MAP_ENTRY      EndBlockMap;
 } EFI_FW_VOL_INSTANCE;
+
+STATIC_ASSERT (
+  OFFSET_OF (EFI_FW_VOL_INSTANCE, EndBlockMap) ==
+    OFFSET_OF (EFI_FW_VOL_INSTANCE, VolumeHeader) + sizeof (EFI_FIRMWARE_VOLUME_HEADER),
+  "EFI_FW_VOL_INSTANCE BlockMap entries must be contiguous"
+  );
 
 typedef struct {
   MEMMAP_DEVICE_PATH            MemMapDevPath;

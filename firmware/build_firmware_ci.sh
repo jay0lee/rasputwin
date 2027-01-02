@@ -65,6 +65,9 @@ sync_pinned_repo "edk2-non-osi"   "${EDK2_NON_OSI_REPO}"   "${EDK2_NON_OSI_COMMI
 cp -a "${FW_DIR}/uefi-src/"* "${WORK_DIR}/"
 # Copy third_party/arm-trusted-firmware into isolated WORK_DIR so repo working tree stays clean
 cp -a "${FW_DIR}/third_party/arm-trusted-firmware" "${WORK_DIR}/arm-trusted-firmware-src"
+if [ -d "${FW_DIR}/uefi-src/arm-trusted-firmware" ]; then
+    cp -a "${FW_DIR}/uefi-src/arm-trusted-firmware/"* "${WORK_DIR}/arm-trusted-firmware-src/"
+fi
 
 echo "=== [3/5] Compiling TF-A BL31 (with ftpm-el3) + EDK2 RPi5 RELEASE ==="
 pushd "${WORK_DIR}" >/dev/null
