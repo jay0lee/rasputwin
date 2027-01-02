@@ -498,6 +498,9 @@ extern "C" BOOL Vc7UmdRotateResourceBoEx(
         Res->HasOrigBo   = FALSE;
         Res->OrigBoFence = 0ull;
         Res->BoIsPooled  = FALSE;
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncBoPoolHits(Dev);
+        }
     } else if (Res->LastReadFence > 0ull || Res->LastWriteFence > 0ull || BusyFence > doneFence) {
         if (!Res->HasOrigBo && !Res->BoIsPooled) {
             VC7_UMD_BO newBo;

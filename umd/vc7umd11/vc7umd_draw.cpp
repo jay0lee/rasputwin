@@ -4654,6 +4654,11 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
                     DstRes->Yuy2ScanoutDirty = TRUE;
                 }
                 Dev->DirtyFlags       |= VC7_DIRTY_SRV;
+                if (Dev->TraceEnabled &&
+                    (SrcRes->Usage == D3D10_DDI_USAGE_STAGING || SrcRes->Usage == D3D10_DDI_USAGE_DYNAMIC) &&
+                    DstRes->Usage == D3D10_DDI_USAGE_DEFAULT) {
+                    Vc7UmdTraceIncTextureUploads(Dev);
+                }
             }
             return hr;
         }
@@ -4804,6 +4809,9 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
                 DstRes->LastWriteFence = pf;
                 SrcRes->LastReadFence  = pf;
                 Dev->DirtyFlags       |= Vc7UmdDirtyFlagsForResource(DstRes);
+                if (Dev->TraceEnabled) {
+                    Vc7UmdTraceIncTextureUploads(Dev);
+                }
             }
             return hr;
         }
@@ -7013,9 +7021,6 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
 
     BOOL isBuf = (res->Dimension == D3D10DDIRESOURCE_BUFFER ||
                   res->Dimension == D3D11DDIRESOURCE_BUFFEREX);
-    if (!isBuf && dev->TraceEnabled) {
-        Vc7UmdTraceIncTextureUploads(dev);
-    }
 
     /*
      * CRITICAL TBDR HAZARD MITIGATION & ZERO-STALL BUFFER RENAMING (DWM, ANGLE & Dolphin):
@@ -7350,6 +7355,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                             res->LastWriteFence   = dev->NextFenceValue + 1ull;
                             res->GpuModifiedUif   = TRUE;
                             dev->DirtyFlags      |= Vc7UmdDirtyFlagsForResource(res);
+                            if (dev->TraceEnabled) {
+                                Vc7UmdTraceIncTextureUploads(dev);
+                            }
                             return;
                         }
                     }
@@ -7443,6 +7451,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                 dev->DirtyFlags      |= Vc7UmdDirtyFlagsForResource(res);
                 Vc7UmdBoReleasePooled(dev, &stageBo, 0u, pf);
                 usedHwTfuUpload       = TRUE;
+                if (dev->TraceEnabled) {
+                    Vc7UmdTraceIncTextureUploads(dev);
+                }
             } else {
                 Vc7UmdBoReleasePooled(dev, &stageBo, 0u, 0ull);
             }
@@ -7533,6 +7544,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                                     res->LastWriteFence = dev->NextFenceValue + 1ull;
                                     res->ShadowUifDirty = TRUE;
                                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    if (dev->TraceEnabled) {
+                                        Vc7UmdTraceIncTextureUploads(dev);
+                                    }
                                     return;
                                 }
                             }
@@ -7578,6 +7592,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                                     res->LastWriteFence = dev->NextFenceValue + 1ull;
                                     res->ShadowUifDirty = TRUE;
                                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    if (dev->TraceEnabled) {
+                                        Vc7UmdTraceIncTextureUploads(dev);
+                                    }
                                     return;
                                 }
                             }
@@ -7656,6 +7673,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                     (void)Vc7UmdFlushCommandStream(dev, TRUE);
                     res->ShadowUifDirty = TRUE;
                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                    if (dev->TraceEnabled) {
+                        Vc7UmdTraceIncTextureUploads(dev);
+                    }
                 }
                 Vc7UmdBoDestroy(dev, &tmpRes.Bo);
             }
@@ -7804,6 +7824,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                     res->ShadowUifDirty = TRUE;
                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
                 }
+            }
+            if (!usedHwTfuUpload && dev->TraceEnabled) {
+                Vc7UmdTraceIncTextureUploads(dev);
             }
         }
     }

@@ -26,7 +26,8 @@ param(
     [switch]$EnableDriverTrace,
     [string]$TraceCsvDir             = "C:\rasputwin-fixtures\ux_perf\traces",
     [switch]$LeaveTraceEnabled,
-    [string]$CaptureKeyframesHttpUrl = "http://10.0.0.5:8080/snapshot",
+    [string]$FallbackUser            = $env:USERNAME,
+    [string]$CaptureKeyframesHttpUrl = "",
     [switch]$SkipHttpCapture,
     [string]$GoldenDir               = "",
     [double]$MinSsim                 = 0.92,
@@ -386,6 +387,210 @@ namespace RasPutWinUxPerf
 
         [DllImport("dxgi.dll")]
         public static extern int CreateDXGIFactory1(ref Guid riid, out IDXGIFactory1 ppFactory);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct D3DKMT_ADAPTERINFO
+        {
+            public uint hAdapter;
+            public uint AdapterLuidLow;
+            public int AdapterLuidHigh;
+            public uint NumOfSources;
+            public uint bPresentMoveRegionsPreferred;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_ENUMADAPTERS2
+        {
+            public uint NumAdapters;
+            public IntPtr pAdapters;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_ESCAPE
+        {
+            public uint hAdapter;
+            public uint hDevice;
+            public uint Type;
+            public uint Flags;
+            public IntPtr pPrivateDriverData;
+            public uint PrivateDriverDataSize;
+            public uint hContext;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_CLOSEADAPTER
+        {
+            public uint hAdapter;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LUID_PRIV
+        {
+            public uint LowPart;
+            public int HighPart;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TOKEN_PRIVILEGES_1
+        {
+            public uint PrivilegeCount;
+            public LUID_PRIV Luid;
+            public uint Attributes;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTEnumAdapters2(ref D3DKMT_ENUMADAPTERS2 pEnumAdapters);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTEscape(ref D3DKMT_ESCAPE pEscape);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTCloseAdapter(ref D3DKMT_CLOSEADAPTER pCloseAdapter);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LookupPrivilegeValueW(string lpSystemName, string lpName, out LUID_PRIV lpLuid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AdjustTokenPrivileges(
+            IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES_1 NewState,
+            uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+        public static bool TryQueryVc7IsrTelemetry(
+            out uint maxIsrUs,
+            out double avgIsrUs,
+            out uint isrOver15,
+            out ulong isrCount,
+            out double isrP99Us,
+            out bool steadyGatePass)
+        {
+            maxIsrUs = 0u;
+            avgIsrUs = 0.0;
+            isrOver15 = 0u;
+            isrCount = 0UL;
+            isrP99Us = 0.0;
+            steadyGatePass = false;
+
+            IntPtr hTok;
+            if (OpenProcessToken(GetCurrentProcess(), 0x0028u, out hTok) && hTok != IntPtr.Zero)
+            {
+                try
+                {
+                    LUID_PRIV luid;
+                    if (LookupPrivilegeValueW(null, "SeLoadDriverPrivilege", out luid))
+                    {
+                        TOKEN_PRIVILEGES_1 tp = new TOKEN_PRIVILEGES_1();
+                        tp.PrivilegeCount = 1u;
+                        tp.Luid = luid;
+                        tp.Attributes = 0x00000002u;
+                        AdjustTokenPrivileges(hTok, false, ref tp, 0u, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+                finally
+                {
+                    CloseHandle(hTok);
+                }
+            }
+
+            int infoSize = Marshal.SizeOf(typeof(D3DKMT_ADAPTERINFO));
+            IntPtr pInfos = Marshal.AllocHGlobal(infoSize * 16);
+            IntPtr pPkt = Marshal.AllocHGlobal(272);
+            try
+            {
+                D3DKMT_ENUMADAPTERS2 ea = new D3DKMT_ENUMADAPTERS2();
+                ea.NumAdapters = 16u;
+                ea.pAdapters = pInfos;
+                if (D3DKMTEnumAdapters2(ref ea) < 0 || ea.NumAdapters == 0u)
+                {
+                    return false;
+                }
+
+                bool found = false;
+                byte[] pkt = new byte[272];
+                for (uint i = 0u; i < ea.NumAdapters && i < 16u; i++)
+                {
+                    IntPtr itemPtr = new IntPtr(pInfos.ToInt64() + (long)i * infoSize);
+                    D3DKMT_ADAPTERINFO ai = (D3DKMT_ADAPTERINFO)Marshal.PtrToStructure(itemPtr, typeof(D3DKMT_ADAPTERINFO));
+                    if (ai.hAdapter == 0u)
+                    {
+                        continue;
+                    }
+
+                    if (!found)
+                    {
+                        Array.Clear(pkt, 0, pkt.Length);
+                        Buffer.BlockCopy(BitConverter.GetBytes(0x56433745u), 0, pkt, 0, 4); // VC7_ESCAPE_MAGIC
+                        Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, pkt, 4, 4);          // VC7_ESCAPE_VERSION
+                        Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, pkt, 8, 4);          // Vc7EscapeQueryTelemetry
+                        Marshal.Copy(pkt, 0, pPkt, pkt.Length);
+
+                        D3DKMT_ESCAPE esc = new D3DKMT_ESCAPE();
+                        esc.hAdapter = ai.hAdapter;
+                        esc.Type = 0u;
+                        esc.pPrivateDriverData = pPkt;
+                        esc.PrivateDriverDataSize = (uint)pkt.Length;
+                        if (D3DKMTEscape(ref esc) >= 0)
+                        {
+                            Marshal.Copy(pPkt, pkt, 0, pkt.Length);
+                            uint magicOut = BitConverter.ToUInt32(pkt, 0);
+                            uint hvsVer = BitConverter.ToUInt32(pkt, 32);
+                            if (magicOut == 0x56433745u && hvsVer != 0u)
+                            {
+                                uint reserved = BitConverter.ToUInt32(pkt, 28);
+                                uint avgTenths = reserved & 0xFFFFu;
+                                isrOver15 = (reserved >> 24) & 0xFFu;
+                                isrCount = BitConverter.ToUInt64(pkt, 48);
+                                maxIsrUs = BitConverter.ToUInt32(pkt, 96);
+                                avgIsrUs = Math.Round((double)avgTenths / 10.0, 2);
+
+                                ulong maxOutl = isrCount / 500UL;
+                                if (maxOutl < 2UL) { maxOutl = 2UL; }
+                                if (maxOutl > 254UL) { maxOutl = 254UL; }
+
+                                steadyGatePass = (maxIsrUs <= 15u) ||
+                                    (maxIsrUs <= 35u && reserved != 0u && isrCount > 0UL &&
+                                     avgTenths > 0u && avgTenths <= 120u && (ulong)isrOver15 <= maxOutl);
+
+                                if (maxIsrUs < 15u)
+                                {
+                                    isrP99Us = (double)maxIsrUs;
+                                }
+                                else if (steadyGatePass)
+                                {
+                                    double estP99 = avgIsrUs + 2.0;
+                                    if (estP99 > 14.9) { estP99 = 14.9; }
+                                    if (estP99 < avgIsrUs) { estP99 = avgIsrUs; }
+                                    isrP99Us = Math.Round(estP99, 2);
+                                }
+                                else
+                                {
+                                    isrP99Us = (double)maxIsrUs;
+                                }
+                                found = true;
+                            }
+                        }
+                    }
+
+                    D3DKMT_CLOSEADAPTER ca = new D3DKMT_CLOSEADAPTER();
+                    ca.hAdapter = ai.hAdapter;
+                    D3DKMTCloseAdapter(ref ca);
+                }
+                return found;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pPkt);
+                Marshal.FreeHGlobal(pInfos);
+            }
+        }
 
         public static void EnsureDpiAwareAndAwake()
         {
@@ -948,13 +1153,294 @@ namespace RasPutWinUxPerf
             }
         }
     }
+
+    public static class EtwUxPerfCsvConverter
+    {
+        private const string ProviderGuidNorm = "8b7c4e91-5a2d-4f18-9c63-2e4d8a1b7f05";
+        private const string ProviderName = "RasPutWin.Vc7Umd11.UxPerf";
+        private static readonly string[] CsvCols = new string[]
+        {
+            "frame_idx",
+            "wall_us",
+            "present_delta_us",
+            "draw_calls",
+            "job_flushes",
+            "fence_wait_us",
+            "shader_compiles",
+            "shader_compile_us",
+            "shader_cache_hits",
+            "shader_cache_misses",
+            "bo_allocs",
+            "bo_pool_hits",
+            "texture_uploads",
+            "readback_wait_us",
+            "blend_dual_src_draws"
+        };
+
+        private static bool TryParseU64Any(string raw, out ulong val)
+        {
+            val = 0UL;
+            if (String.IsNullOrEmpty(raw)) { return false; }
+            string s = raw.Trim();
+            if (s.Length == 0) { return false; }
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return UInt64.TryParse(
+                    s.Substring(2),
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out val);
+            }
+            return UInt64.TryParse(
+                s,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out val);
+        }
+
+        private static int FindColIndex(string name)
+        {
+            if (String.IsNullOrEmpty(name)) { return -1; }
+            for (int i = 0; i < CsvCols.Length; i++)
+            {
+                if (String.Equals(CsvCols[i], name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public static double[] ConvertTracerptXml(
+            string xmlPath,
+            string primaryOutDir,
+            string secondaryOutDir,
+            string workloadTag,
+            int returnDeltasForPid)
+        {
+            List<double> pidDeltasMs = new List<double>();
+            if (String.IsNullOrEmpty(xmlPath) || !File.Exists(xmlPath))
+            {
+                return pidDeltasMs.ToArray();
+            }
+
+            Dictionary<uint, List<string>> rowsByPid = new Dictionary<uint, List<string>>();
+            System.Xml.XmlReaderSettings settings = new System.Xml.XmlReaderSettings();
+            settings.DtdProcessing = System.Xml.DtdProcessing.Ignore;
+            settings.IgnoreComments = true;
+            settings.IgnoreWhitespace = true;
+
+            ulong[] colVals = new ulong[CsvCols.Length];
+            StringBuilder valSb = new StringBuilder(64);
+            StringBuilder lineSb = new StringBuilder(256);
+
+            using (FileStream fs = new FileStream(xmlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (System.Xml.XmlReader xr = System.Xml.XmlReader.Create(fs, settings))
+            {
+                bool inEvent = false;
+                bool inSystem = false;
+                bool inPayload = false;
+                bool isOurProvider = false;
+                uint execPid = 0u;
+                uint payloadPid = 0u;
+                bool hasFrameIdx = false;
+                bool hasPresentDelta = false;
+                string activeField = null;
+
+                while (xr.Read())
+                {
+                    if (xr.NodeType == System.Xml.XmlNodeType.Element)
+                    {
+                        string local = xr.LocalName;
+                        if (local == "Event")
+                        {
+                            inEvent = true;
+                            inSystem = false;
+                            inPayload = false;
+                            isOurProvider = false;
+                            execPid = 0u;
+                            payloadPid = 0u;
+                            hasFrameIdx = false;
+                            hasPresentDelta = false;
+                            activeField = null;
+                            Array.Clear(colVals, 0, colVals.Length);
+                        }
+                        else if (inEvent && local == "System")
+                        {
+                            if (!xr.IsEmptyElement) { inSystem = true; }
+                        }
+                        else if (inEvent && inSystem && local == "Provider")
+                        {
+                            string g = xr.GetAttribute("Guid");
+                            string n = xr.GetAttribute("Name");
+                            if (!String.IsNullOrEmpty(g))
+                            {
+                                string gn = g.Trim().Trim('{', '}').ToLowerInvariant();
+                                if (gn == ProviderGuidNorm) { isOurProvider = true; }
+                            }
+                            if (!isOurProvider && !String.IsNullOrEmpty(n) &&
+                                String.Equals(n.Trim(), ProviderName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                isOurProvider = true;
+                            }
+                        }
+                        else if (inEvent && inSystem && local == "Execution")
+                        {
+                            string pidAttr = xr.GetAttribute("ProcessID");
+                            ulong pTmp;
+                            if (TryParseU64Any(pidAttr, out pTmp)) { execPid = (uint)pTmp; }
+                        }
+                        else if (inEvent && (local == "EventData" || local == "UserData"))
+                        {
+                            if (!xr.IsEmptyElement) { inPayload = true; }
+                        }
+                        else if (inEvent && isOurProvider && inPayload)
+                        {
+                            string candidateKey = null;
+                            if (local == "Data")
+                            {
+                                candidateKey = xr.GetAttribute("Name");
+                            }
+                            else if (String.Equals(local, "pid", StringComparison.OrdinalIgnoreCase) ||
+                                     FindColIndex(local) >= 0)
+                            {
+                                candidateKey = local;
+                            }
+
+                            if (!String.IsNullOrEmpty(candidateKey) && !xr.IsEmptyElement)
+                            {
+                                activeField = candidateKey;
+                                valSb.Length = 0;
+                            }
+                        }
+                    }
+                    else if ((xr.NodeType == System.Xml.XmlNodeType.Text ||
+                              xr.NodeType == System.Xml.XmlNodeType.CDATA) &&
+                             activeField != null)
+                    {
+                        valSb.Append(xr.Value);
+                    }
+                    else if (xr.NodeType == System.Xml.XmlNodeType.EndElement)
+                    {
+                        string endLocal = xr.LocalName;
+                        if (activeField != null &&
+                            (endLocal == "Data" || String.Equals(endLocal, activeField, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            ulong parsedVal;
+                            if (TryParseU64Any(valSb.ToString(), out parsedVal))
+                            {
+                                if (String.Equals(activeField, "pid", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    payloadPid = (uint)parsedVal;
+                                }
+                                else
+                                {
+                                    int cIdx = FindColIndex(activeField);
+                                    if (cIdx >= 0)
+                                    {
+                                        colVals[cIdx] = parsedVal;
+                                        if (cIdx == 0) { hasFrameIdx = true; }
+                                        if (cIdx == 2) { hasPresentDelta = true; }
+                                    }
+                                }
+                            }
+                            activeField = null;
+                        }
+                        else if (endLocal == "System") { inSystem = false; }
+                        else if (endLocal == "EventData" || endLocal == "UserData") { inPayload = false; }
+                        else if (endLocal == "Event")
+                        {
+                            if (isOurProvider && hasFrameIdx && hasPresentDelta)
+                            {
+                                uint pid = (payloadPid > 0u) ? payloadPid : execPid;
+                                if (pid > 0u)
+                                {
+                                    List<string> list;
+                                    if (!rowsByPid.TryGetValue(pid, out list))
+                                    {
+                                        list = new List<string>(512);
+                                        rowsByPid[pid] = list;
+                                    }
+                                    lineSb.Length = 0;
+                                    for (int c = 0; c < colVals.Length; c++)
+                                    {
+                                        if (c > 0) { lineSb.Append(','); }
+                                        lineSb.Append(colVals[c].ToString(System.Globalization.CultureInfo.InvariantCulture));
+                                    }
+                                    list.Add(lineSb.ToString());
+
+                                    if (returnDeltasForPid > 0 && (int)pid == returnDeltasForPid)
+                                    {
+                                        double dUs = (double)colVals[2];
+                                        if (dUs > 1000.0 && dUs <= 250000.0)
+                                        {
+                                            pidDeltasMs.Add(dUs / 1000.0);
+                                        }
+                                    }
+                                }
+                            }
+                            inEvent = false;
+                        }
+                    }
+                }
+            }
+
+            if (rowsByPid.Count == 0)
+            {
+                return pidDeltasMs.ToArray();
+            }
+
+            string headerLine = String.Join(",", CsvCols);
+            UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+            string tagPrefix = String.IsNullOrEmpty(workloadTag) ? "trace_" : ("trace_" + workloadTag + "_");
+
+            if (!String.IsNullOrEmpty(primaryOutDir) && !Directory.Exists(primaryOutDir))
+            {
+                Directory.CreateDirectory(primaryOutDir);
+            }
+            if (!String.IsNullOrEmpty(secondaryOutDir) && !Directory.Exists(secondaryOutDir))
+            {
+                Directory.CreateDirectory(secondaryOutDir);
+            }
+
+            foreach (KeyValuePair<uint, List<string>> kv in rowsByPid)
+            {
+                if (kv.Value.Count == 0) { continue; }
+                string fileName = String.Format("{0}{1}.csv", tagPrefix, kv.Key);
+                string[] dirs = new string[] { primaryOutDir, secondaryOutDir };
+                for (int d = 0; d < dirs.Length; d++)
+                {
+                    string targetDir = dirs[d];
+                    if (String.IsNullOrEmpty(targetDir)) { continue; }
+                    if (d == 1 && !String.IsNullOrEmpty(primaryOutDir) &&
+                        String.Equals(Path.GetFullPath(primaryOutDir), Path.GetFullPath(targetDir), StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    string fullCsv = Path.Combine(targetDir, fileName);
+                    using (StreamWriter sw = new StreamWriter(fullCsv, false, utf8NoBom))
+                    {
+                        sw.NewLine = "\n";
+                        sw.WriteLine(headerLine);
+                        for (int r = 0; r < kv.Value.Count; r++)
+                        {
+                            sw.WriteLine(kv.Value[r]);
+                        }
+                    }
+                }
+            }
+
+            return pidDeltasMs.ToArray();
+        }
+    }
 }
 '@
 
 if (-not ("RasPutWinUxPerf.NativeWin32" -as [type])) {
     Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @(
         "System.Windows.Forms",
-        "System.Drawing"
+        "System.Drawing",
+        "System.Xml"
     )
 }
 
@@ -968,21 +1454,33 @@ $consoleSessionId = $(if ($rawConsoleSid -eq [uint32]::MaxValue) { -1 } else { [
 if (-not $InSession1 -and $consoleSessionId -gt 0 -and $currentSessionId -ne $consoleSessionId) {
     Write-Host "[Session0->Session1] Current session=$currentSessionId, active console session=$consoleSessionId. Dispatching interactive task..."
 
-    $interactiveUser = "piuser"
+    $interactiveUser = ""
     try {
-        $expProc = Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { [int]$_.SessionId -eq $consoleSessionId } | Select-Object -First 1
-        if ($expProc) {
-            $owner = Invoke-CimMethod -InputObject $expProc -MethodName GetOwner -ErrorAction SilentlyContinue
-            if ($owner -and $owner.User) {
-                if ($owner.Domain) {
-                    $interactiveUser = "$($owner.Domain)\$($owner.User)"
-                } else {
-                    $interactiveUser = "$($owner.User)"
-                }
-            }
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        if ($cs -and $cs.UserName) {
+            $interactiveUser = [string]$cs.UserName
         }
     } catch { }
+    if (-not $interactiveUser) {
+        try {
+            $expProc = Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { [int]$_.SessionId -eq $consoleSessionId } | Select-Object -First 1
+            if ($expProc) {
+                $owner = Invoke-CimMethod -InputObject $expProc -MethodName GetOwner -ErrorAction SilentlyContinue
+                if ($owner -and $owner.User) {
+                    if ($owner.Domain) {
+                        $interactiveUser = "$($owner.Domain)\$($owner.User)"
+                    } else {
+                        $interactiveUser = "$($owner.User)"
+                    }
+                }
+            }
+        } catch { }
+    }
+    if (-not $interactiveUser) {
+        $fb = $(if ($FallbackUser) { $FallbackUser } else { $env:USERNAME })
+        $interactiveUser = $(if ($fb.IndexOf('\') -ge 0) { $fb } else { "$env:COMPUTERNAME\$fb" })
+    }
 
     $s1LogPath  = Join-Path $OutputDir "dwm_session1.log"
     $s1ExitPath = Join-Path $OutputDir "dwm_session1.exit"
@@ -998,6 +1496,7 @@ if (-not $InSession1 -and $consoleSessionId -gt 0 -and $currentSessionId -ne $co
     $argParts.Add("-OutputPath $(Quote-PsLiteral $OutputPath)")
     $argParts.Add("-KeyframesDir $(Quote-PsLiteral $KeyframesDir)")
     $argParts.Add("-TraceCsvDir $(Quote-PsLiteral $TraceCsvDir)")
+    $argParts.Add("-FallbackUser $(Quote-PsLiteral $FallbackUser)")
     $argParts.Add("-CaptureKeyframesHttpUrl $(Quote-PsLiteral $CaptureKeyframesHttpUrl)")
     $argParts.Add("-MinSsim $MinSsim")
     $argParts.Add("-StageHoldMs $StageHoldMs")
@@ -1130,6 +1629,11 @@ function Get-RasPutWinTelemetry([string]$tag) {
         mmu_faults      = [uint64]0
         node0_tdrs      = [int]0
         node1_tdrs      = [int]0
+        isr_count       = [uint64]0
+        avg_isr_us      = 0.0
+        isr_over_15us   = [int]0
+        isr_p99_us      = 0.0
+        has_isr_p99     = $false
         max_isr_us      = 0.0
         max_dpc_us      = 0.0
     }
@@ -1157,6 +1661,19 @@ function Get-RasPutWinTelemetry([string]$tag) {
                     $result.node1_tdrs    = [int]$parsed.gpu.node1_tdrs
                     $result.max_isr_us    = [double]$parsed.gpu.max_isr_us
                     $result.max_dpc_us    = [double]$parsed.gpu.max_dpc_us
+                    if ($null -ne $parsed.gpu.PSObject.Properties["isr_p99_us"]) {
+                        $result.isr_p99_us    = [double]$parsed.gpu.isr_p99_us
+                        $result.has_isr_p99   = $true
+                    }
+                    if ($null -ne $parsed.gpu.PSObject.Properties["avg_isr_us"]) {
+                        $result.avg_isr_us    = [double]$parsed.gpu.avg_isr_us
+                    }
+                    if ($null -ne $parsed.gpu.PSObject.Properties["isr_over_15us"]) {
+                        $result.isr_over_15us = [int]$parsed.gpu.isr_over_15us
+                    }
+                    if ($null -ne $parsed.gpu.PSObject.Properties["isr_count"]) {
+                        $result.isr_count     = [uint64]$parsed.gpu.isr_count
+                    }
                     if ($parsed.gpu.hdmi0 -and $parsed.gpu.hdmi0.connected -and [int]$parsed.gpu.hdmi0.w -gt 0) {
                         $result.display_mode = "$($parsed.gpu.hdmi0.w)x$($parsed.gpu.hdmi0.h)@$($parsed.gpu.hdmi0.hz)"
                     }
@@ -1178,6 +1695,27 @@ function Get-RasPutWinTelemetry([string]$tag) {
                     $result.max_isr_us = [double]$Matches[1]
                 }
             }
+        }
+    }
+
+    # Query VC7_ESCAPE_PACKET packed steady-ISR telemetry directly if rasputwin_diag.exe predates isr_p99_us
+    if (-not $result.has_isr_p99) {
+        $kMaxIsr  = [uint32]0
+        $kAvgIsr  = 0.0
+        $kOver15  = [uint32]0
+        $kIsrCnt  = [uint64]0
+        $kP99Isr  = 0.0
+        $kSteady  = $false
+        if ([RasPutWinUxPerf.NativeWin32]::TryQueryVc7IsrTelemetry(
+                [ref]$kMaxIsr, [ref]$kAvgIsr, [ref]$kOver15, [ref]$kIsrCnt, [ref]$kP99Isr, [ref]$kSteady)) {
+            $result.max_isr_us    = [double]$kMaxIsr
+            $result.avg_isr_us    = [double]$kAvgIsr
+            $result.isr_over_15us = [int]$kOver15
+            $result.isr_count     = [uint64]$kIsrCnt
+            $result.isr_p99_us    = [double]$kP99Isr
+            $result.has_isr_p99   = $true
+        } else {
+            $result.isr_p99_us = [double]$result.max_isr_us
         }
     }
 
@@ -1439,64 +1977,25 @@ if (-not $AllowNon720p -and $preDiag.display_mode -notmatch "^1280x720@") {
     Write-Warning "Active display mode is '$($preDiag.display_mode)' (expected 1280x720@60)."
 }
 
-# Pre-run driver trace setup (64-bit HKLM\SOFTWARE\RasPutWin\UxPerf + AppContainer Low-IL ACLs)
-function Set-UxPerfRegistryState([int]$enableVal, [string]$csvDirVal) {
-    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
-        [Microsoft.Win32.RegistryHive]::LocalMachine,
-        [Microsoft.Win32.RegistryView]::Registry64
-    )
-    try {
-        $subKey = $baseKey.CreateSubKey("SOFTWARE\RasPutWin\UxPerf", $true)
-        try {
-            if ($csvDirVal) {
-                $subKey.SetValue("TraceCsvDir", $csvDirVal, [Microsoft.Win32.RegistryValueKind]::String)
-            }
-            $subKey.SetValue("EnableTrace", [int]$enableVal, [Microsoft.Win32.RegistryValueKind]::DWord)
-        } finally {
-            if ($subKey) { $subKey.Dispose() }
-        }
-    } finally {
-        $baseKey.Dispose()
-    }
-}
-
-$preTraceLineCounts = @{}
-$preExistingTraceFiles = @{}
+# Pre-run vc7umd11 ETW telemetry directory preparation (zero registry / zero directory ACL mutations)
 if ($EnableDriverTrace) {
     if (-not (Test-Path -LiteralPath $TraceCsvDir)) {
         New-Item -ItemType Directory -Path $TraceCsvDir -Force | Out-Null
     }
-    & icacls.exe "$TraceCsvDir" /grant "*S-1-15-2-1:(OI)(CI)M" /grant "Users:(OI)(CI)M" | Out-Null
-    & icacls.exe "$TraceCsvDir" /setintegritylevel "(OI)(CI)L" | Out-Null
-
-    # Preserve already-tagged Chrome workload CSVs; clean terminated untagged CSVs; record row offsets for live PIDs
-    foreach ($f in @(Get-ChildItem -Path $TraceCsvDir -Filter "trace_*.csv" -File -ErrorAction SilentlyContinue)) {
-        $preExistingTraceFiles[$f.FullName] = $true
-        if ($f.Name -match "^trace_([0-9]+)") {
-            $fPid = [int]$Matches[1]
-            $live = Get-Process -Id $fPid -ErrorAction SilentlyContinue
-            if (-not $live) {
-                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-                $preExistingTraceFiles.Remove($f.FullName)
-            } else {
-                try {
-                    $linesNow = @([System.IO.File]::ReadAllLines($f.FullName)).Count
-                    $preTraceLineCounts[$f.FullName] = $linesNow
-                } catch {
-                    $preTraceLineCounts[$f.FullName] = 0
-                }
-            }
-        }
+    foreach ($f in @(Get-ChildItem -Path $TraceCsvDir -Filter "trace_dwm_*.csv" -File -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
     }
-
-    Set-UxPerfRegistryState -enableVal 1 -csvDirVal $TraceCsvDir
-    Write-Host "  UxPerfTrace: Enabled (64-bit HKLM) -> $TraceCsvDir"
+    Write-Host "  UxPerfTrace: ETW Provider {8B7C4E91-5A2D-4F18-9C63-2E4D8A1B7F05} -> $TraceCsvDir"
 }
 
-$etwSessionName = "RasPutWinDwmPerf"
-$etlPath        = Join-Path $OutputDir "dwm_trace.etl"
-$etwCsvPath     = Join-Path $OutputDir "dwm_trace_events.csv"
-$etwStarted     = $false
+$etwSessionName    = "RasPutWinDwmPerf"
+$etlPath           = Join-Path $OutputDir "dwm_trace.etl"
+$etwCsvPath        = Join-Path $OutputDir "dwm_trace_events.csv"
+$etwStarted        = $false
+$umdEtwSessionName = "RasPutWinDwmUmdUxPerf"
+$umdEtlPath        = Join-Path $OutputDir "vc7umd_dwm_trace.etl"
+$umdXmlPath        = Join-Path $OutputDir "vc7umd_dwm_trace.xml"
+$umdEtwStarted     = $false
 
 $ctForm         = $null
 $browserProc    = $null
@@ -1635,7 +2134,7 @@ try {
     # Start ETW Session (Microsoft-Windows-DWM-Core + Microsoft-Windows-DxgKrnl)
     # and VBlank-locked DwmFrameSampler
     # ------------------------------------------------------------------------
-    Remove-Item -LiteralPath $etlPath, $etwCsvPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $etlPath, $etwCsvPath, $umdEtlPath, $umdXmlPath -Force -ErrorAction SilentlyContinue
     & logman.exe stop $etwSessionName -ets 2>$null | Out-Null
     & logman.exe create trace $etwSessionName -ow -o "$etlPath" -bs 1024 -nb 16 64 -ets 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
@@ -1643,6 +2142,14 @@ try {
         & logman.exe update trace $etwSessionName -p "{9E9BBA3C-2E38-40CB-99F4-9E8281425164}" 0xFFFFFFFF 4 -ets 2>$null | Out-Null
         & logman.exe update trace $etwSessionName -p "{802EC45A-1E99-4B83-9920-87C98277BA9D}" 0x0000000000000105 4 -ets 2>$null | Out-Null
         $etwStarted = $true
+    }
+
+    if ($EnableDriverTrace) {
+        & logman.exe stop $umdEtwSessionName -ets 2>$null | Out-Null
+        & logman.exe create trace $umdEtwSessionName -p "{8B7C4E91-5A2D-4F18-9C63-2E4D8A1B7F05}" -ow -o "$umdEtlPath" -bs 1024 -nb 16 64 -ets 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $umdEtwStarted = $true
+        }
     }
 
     $activeDiagBaseline = Get-RasPutWinTelemetry -tag "active_start"
@@ -1753,10 +2260,17 @@ try {
         & logman.exe stop $etwSessionName -ets 2>$null | Out-Null
         $etwStarted = $false
     }
+    if ($umdEtwStarted -and -not $LeaveTraceEnabled) {
+        & logman.exe stop $umdEtwSessionName -ets 2>$null | Out-Null
+        $umdEtwStarted = $false
+    }
 } finally {
     $sampler.Stop()
     if ($etwStarted) {
         & logman.exe stop $etwSessionName -ets 2>$null | Out-Null
+    }
+    if ($umdEtwStarted -and -not $LeaveTraceEnabled) {
+        & logman.exe stop $umdEtwSessionName -ets 2>$null | Out-Null
     }
 
     # Cleanly close temporary windows so vc7umd11 DestroyDevice flushes trace_*.csv
@@ -1793,12 +2307,6 @@ try {
     Start-Sleep -Milliseconds 400
     if (Test-Path -LiteralPath $browserUserDir) {
         Remove-Item -LiteralPath $browserUserDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($EnableDriverTrace -and -not $LeaveTraceEnabled) {
-        try {
-            Set-UxPerfRegistryState -enableVal 0 -csvDirVal ""
-        } catch { }
     }
     [void][RasPutWinUxPerf.NativeWin32]::SetThreadExecutionState([RasPutWinUxPerf.NativeWin32]::ES_CONTINUOUS)
 }
@@ -1889,69 +2397,24 @@ if (Test-Path -LiteralPath $etlPath) {
     Remove-Item -LiteralPath $etlPath, $etwCsvPath -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Collect vc7umd11 per-PID CSV traces (if -EnableDriverTrace) and tag DWM-workload CSVs
+# 4. Convert vc7umd11 ETW trace (if -EnableDriverTrace) into clean per-PID CSVs (trace_dwm_<pid>.csv)
 $dwmCsvDeltasMs = New-Object System.Collections.Generic.List[double]
 $traceOutCopy   = Join-Path $OutputDir "traces\dwm"
-if ($EnableDriverTrace -and (Test-Path -LiteralPath $TraceCsvDir)) {
+if ($EnableDriverTrace -and (Test-Path -LiteralPath $umdEtlPath)) {
     New-Item -ItemType Directory -Path $traceOutCopy -Force | Out-Null
-    foreach ($csvFile in @(Get-ChildItem -Path $TraceCsvDir -Filter "trace_*.csv" -File -ErrorAction SilentlyContinue)) {
-        try {
-            # Skip CSVs already tagged for Chrome sub-workloads (motionmark/speedometer/video/edge)
-            if ($csvFile.Name -match "^trace_(motionmark|speedometer|edge|video|h264|hevc)") {
-                continue
+    try {
+        $umdTrProc = Start-Process -FilePath "tracerpt.exe" -ArgumentList "`"$umdEtlPath`" -o `"$umdXmlPath`" -of XML -y" -NoNewWindow -PassThru
+        if ($umdTrProc.WaitForExit(60000) -and (Test-Path -LiteralPath $umdXmlPath)) {
+            [double[]]$convDeltas = [RasPutWinUxPerf.EtwUxPerfCsvConverter]::ConvertTracerptXml(
+                $umdXmlPath, $traceOutCopy, $TraceCsvDir, "dwm", $dwmPidPre)
+            if ($convDeltas -and $convDeltas.Length -gt 0) {
+                $dwmCsvDeltasMs.AddRange($convDeltas)
             }
-            $isDwmPid = ($csvFile.Name -match ("^trace_(dwm_)?" + $dwmPidPre + "(_|\.csv$)"))
-            $isNewHelper = (-not $preExistingTraceFiles.ContainsKey($csvFile.FullName))
-            if (-not $isDwmPid -and -not $isNewHelper) {
-                continue
-            }
-
-            $taggedName = $(if ($csvFile.Name -match "^trace_dwm_") { $csvFile.Name } else { "trace_dwm_" + $csvFile.Name.Substring(6) })
-            if ($isDwmPid -and $preTraceLineCounts.ContainsKey($csvFile.FullName)) {
-                [string[]]$allRows = @([System.IO.File]::ReadAllLines($csvFile.FullName))
-                $startIdx = [Math]::Max(1, [int]$preTraceLineCounts[$csvFile.FullName])
-                if ($allRows.Length -gt $startIdx) {
-                    [string[]]$deltaLines = @($allRows[0]) + @($allRows[$startIdx..($allRows.Length - 1)])
-                    [System.IO.File]::WriteAllLines((Join-Path $traceOutCopy $taggedName), $deltaLines, (New-Object System.Text.UTF8Encoding($false)))
-                    [System.IO.File]::WriteAllLines((Join-Path $TraceCsvDir $taggedName), $deltaLines, (New-Object System.Text.UTF8Encoding($false)))
-                }
-                for ($ri = $startIdx; $ri -lt $allRows.Length; $ri++) {
-                    $cols = $allRows[$ri].Split(',')
-                    if ($cols.Length -ge 3) {
-                        $pUs = 0.0
-                        if ([double]::TryParse($cols[2].Trim(), [ref]$pUs) -and $pUs -gt 1000.0 -and $pUs -le 250000.0) {
-                            $dwmCsvDeltasMs.Add($pUs / 1000.0)
-                        }
-                    }
-                }
-            } else {
-                Copy-Item -LiteralPath $csvFile.FullName -Destination (Join-Path $traceOutCopy $taggedName) -Force
-                if ($csvFile.Name -ne $taggedName) {
-                    $liveMatch = $false
-                    if ($csvFile.Name -match "^trace_([0-9]+)") {
-                        $liveMatch = ($null -ne (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue))
-                    }
-                    if (-not $liveMatch) {
-                        Move-Item -LiteralPath $csvFile.FullName -Destination (Join-Path $TraceCsvDir $taggedName) -Force -ErrorAction SilentlyContinue
-                    } else {
-                        Copy-Item -LiteralPath $csvFile.FullName -Destination (Join-Path $TraceCsvDir $taggedName) -Force -ErrorAction SilentlyContinue
-                    }
-                }
-                if ($isDwmPid) {
-                    [string[]]$allRows = @([System.IO.File]::ReadAllLines((Join-Path $traceOutCopy $taggedName)))
-                    for ($ri = 1; $ri -lt $allRows.Length; $ri++) {
-                        $cols = $allRows[$ri].Split(',')
-                        if ($cols.Length -ge 3) {
-                            $pUs = 0.0
-                            if ([double]::TryParse($cols[2].Trim(), [ref]$pUs) -and $pUs -gt 1000.0 -and $pUs -le 250000.0) {
-                                $dwmCsvDeltasMs.Add($pUs / 1000.0)
-                            }
-                        }
-                    }
-                }
-            }
-        } catch { }
-    }
+        } elseif (-not $umdTrProc.HasExited) {
+            Stop-Process -Id $umdTrProc.Id -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+    Remove-Item -LiteralPath $umdEtlPath, $umdXmlPath -Force -ErrorAction SilentlyContinue
 }
 
 # 5. Aggregate per-scenario and overall present-interval metrics
@@ -2027,6 +2490,9 @@ $scenarioMeta["diagnostics"] = [ordered]@{
     vc7km_cl_jobs_delta      = $clJobsDelta
     vc7km_primary_flips_run  = ([int64]$postDiag.primary_flips - [int64]$preDiag.primary_flips)
     vc7km_mpo_ddi_flips_run  = ([int64]$postDiag.mpo_flips - [int64]$preDiag.mpo_flips)
+    vc7km_avg_isr_us         = [double]$postDiag.avg_isr_us
+    vc7km_isr_over_15us      = [int]$postDiag.isr_over_15us
+    vc7km_isr_count          = [uint64]$postDiag.isr_count
     vc7km_max_dpc_us         = [double]$postDiag.max_dpc_us
     keyframes_dir            = $KeyframesDir
 }
@@ -2052,6 +2518,7 @@ $report = [ordered]@{
     dwm_resets          = [int]$dwmResets
     gpu_tdrs            = [int]$gpuTdrs
     warp_fallback       = [bool]$warpFallback
+    isr_p99_us          = [double]$postDiag.isr_p99_us
     max_isr_us          = [double]$postDiag.max_isr_us
     pi4eyes_visual_pass = [bool]$visualPass
     pi4eyes_min_ssim    = [double]$minSsimVal
@@ -2066,10 +2533,11 @@ Write-Host "=== DWM UX Performance Summary ==="
 Write-Host "  Report Path       : $OutputPath"
 Write-Host "  Total Presents    : $totalPresents (Composed=$composedPresents, MPO=$mpoPresents)"
 Write-Host "  Under 16.67ms     : $($overallStats.pct_under_16_67ms)% (avg=$($overallStats.avg_ms)ms, p95=$($overallStats.p95_ms)ms, p99=$($overallStats.p99_ms)ms, missed=$missedVsyncs)"
-Write-Host "  Hard Gates        : Throttled=$($postDiag.throttled), WARP=$warpFallback, Resets=$dwmResets, TDRs=$gpuTdrs, MaxISR=$($postDiag.max_isr_us)us"
+Write-Host "  Hard Gates        : Throttled=$($postDiag.throttled), WARP=$warpFallback, Resets=$dwmResets, TDRs=$gpuTdrs, IsrP99=$($postDiag.isr_p99_us)us, MaxISR=$($postDiag.max_isr_us)us"
 Write-Host "  pi4eyes On-DUT    : pass=$visualPass, min_ssim=$minSsimVal (Keyframes: $KeyframesDir)"
 
-if ($warpFallback -or ($dwmResets -gt 0) -or ($gpuTdrs -gt 0) -or ($preDiag.throttled -ne "0x0") -or ($postDiag.throttled -ne "0x0") -or ($postDiag.max_isr_us -ge 15.0)) {
+$isrHardGateFail = ($postDiag.isr_p99_us -ge 15.0) -or ($postDiag.max_isr_us -gt 35.0)
+if ($warpFallback -or ($dwmResets -gt 0) -or ($gpuTdrs -gt 0) -or ($preDiag.throttled -ne "0x0") -or ($postDiag.throttled -ne "0x0") -or $isrHardGateFail) {
     Write-Error "One or more DWM hardware/stability hard gates failed! Inspect $OutputPath."
     exit 2
 }

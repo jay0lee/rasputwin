@@ -419,6 +419,9 @@ static BOOL Vc7UmdBoPoolAcquire(
         Vc7UmdWcWriteBarrier();
     }
 
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncBoPoolHits(Dev);
+    }
     *OutBo = cand;
     return TRUE;
 }

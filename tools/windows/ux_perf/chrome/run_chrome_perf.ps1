@@ -8,8 +8,9 @@
       1. Self-dispatches from OpenSSH Session 0 into interactive Session 1 via Scheduled Task if needed.
       2. Enforces Hardware Acceleration Gate (CDP SystemInfo.getInfo + WebGL UNMASKED_RENDERER_WEBGL on
          ANGLE VideoCore VII Direct3D11; exits non-zero immediately on WARP / Basic Render / SwiftShader).
-      3. Supports opt-in vc7umd11 per-present CSV telemetry (-EnableDriverTrace via HKLM\SOFTWARE\RasPutWin\UxPerf
-         with ALL APPLICATION PACKAGES *S-1-15-2-1 + Low Integrity ACLs on TraceCsvDir).
+      3. Supports zero-I/O opt-in vc7umd11 per-present telemetry (-EnableDriverTrace via ETW TraceLogging
+         provider RasPutWin.Vc7Umd11.UxPerf {8B7C4E91-5A2D-4F18-9C63-2E4D8A1B7F05} -> logman.exe / tracerpt.exe
+         per-PID CSV conversion with zero registry or directory ACL mutations).
       4. Enforces Thermal/Power Gate (pre/post ThrottledFlags == 0x0 and soc_temp_c via rasputwin_diag.exe).
       5. Runs MotionMark 1.3.1 (composite + all 8 subtests), Speedometer 3.0 (composite + 20 suite subtests,
          plus optional Edge Speedometer 3.0), and 60s 1080p60 H.264 + HEVC loopback HTTP playback with 1 Hz
@@ -29,6 +30,8 @@ param(
     [string]$SpeedometerUrl = "https://browserbench.org/Speedometer3.0/",
     [int]$MotionMarkTimeoutSec = 900,
     [int]$SpeedometerTimeoutSec = 900,
+    [string]$FallbackUser = $env:USERNAME,
+    [string]$CaptureKeyframesHttpUrl = "",
     [switch]$EnableDriverTrace,
     [switch]$IncludeEdge,
     [switch]$SkipMotionMark,
@@ -802,9 +805,329 @@ namespace RasPutWinUxChrome
             }
         }
     }
+
+    public static class EtwUxPerfCsvConverter
+    {
+        private const string ProviderGuidNorm = "8b7c4e91-5a2d-4f18-9c63-2e4d8a1b7f05";
+        private const string ProviderName = "RasPutWin.Vc7Umd11.UxPerf";
+        private static readonly string[] CsvCols = new string[]
+        {
+            "frame_idx",
+            "wall_us",
+            "present_delta_us",
+            "draw_calls",
+            "job_flushes",
+            "fence_wait_us",
+            "shader_compiles",
+            "shader_compile_us",
+            "shader_cache_hits",
+            "shader_cache_misses",
+            "bo_allocs",
+            "bo_pool_hits",
+            "texture_uploads",
+            "readback_wait_us",
+            "blend_dual_src_draws"
+        };
+
+        private static bool TryParseU64Any(string raw, out ulong val)
+        {
+            val = 0UL;
+            if (String.IsNullOrEmpty(raw))
+            {
+                return false;
+            }
+            string s = raw.Trim();
+            if (s.Length == 0)
+            {
+                return false;
+            }
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return UInt64.TryParse(
+                    s.Substring(2),
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out val);
+            }
+            return UInt64.TryParse(
+                s,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out val);
+        }
+
+        private static int FindColIndex(string name)
+        {
+            if (String.IsNullOrEmpty(name))
+            {
+                return -1;
+            }
+            for (int i = 0; i < CsvCols.Length; i++)
+            {
+                if (String.Equals(CsvCols[i], name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public static int ConvertTracerptXml(
+            string xmlPath,
+            string primaryOutDir,
+            string secondaryOutDir,
+            string workloadTag,
+            int[] excludePids)
+        {
+            if (String.IsNullOrEmpty(xmlPath) || !File.Exists(xmlPath))
+            {
+                return 0;
+            }
+
+            HashSet<uint> excluded = new HashSet<uint>();
+            if (excludePids != null)
+            {
+                for (int i = 0; i < excludePids.Length; i++)
+                {
+                    if (excludePids[i] > 0)
+                    {
+                        excluded.Add((uint)excludePids[i]);
+                    }
+                }
+            }
+
+            Dictionary<uint, List<string>> rowsByPid = new Dictionary<uint, List<string>>();
+            System.Xml.XmlReaderSettings settings = new System.Xml.XmlReaderSettings();
+            settings.DtdProcessing = System.Xml.DtdProcessing.Ignore;
+            settings.IgnoreComments = true;
+            settings.IgnoreWhitespace = true;
+
+            ulong[] colVals = new ulong[CsvCols.Length];
+            StringBuilder valSb = new StringBuilder(64);
+            StringBuilder lineSb = new StringBuilder(256);
+
+            using (FileStream fs = new FileStream(xmlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (System.Xml.XmlReader xr = System.Xml.XmlReader.Create(fs, settings))
+            {
+                bool inEvent = false;
+                bool inSystem = false;
+                bool inPayload = false;
+                bool isOurProvider = false;
+                uint execPid = 0u;
+                uint payloadPid = 0u;
+                bool hasFrameIdx = false;
+                bool hasPresentDelta = false;
+                string activeField = null;
+
+                while (xr.Read())
+                {
+                    if (xr.NodeType == System.Xml.XmlNodeType.Element)
+                    {
+                        string local = xr.LocalName;
+                        if (local == "Event")
+                        {
+                            inEvent = true;
+                            inSystem = false;
+                            inPayload = false;
+                            isOurProvider = false;
+                            execPid = 0u;
+                            payloadPid = 0u;
+                            hasFrameIdx = false;
+                            hasPresentDelta = false;
+                            activeField = null;
+                            Array.Clear(colVals, 0, colVals.Length);
+                        }
+                        else if (inEvent && local == "System")
+                        {
+                            if (!xr.IsEmptyElement)
+                            {
+                                inSystem = true;
+                            }
+                        }
+                        else if (inEvent && inSystem && local == "Provider")
+                        {
+                            string g = xr.GetAttribute("Guid");
+                            string n = xr.GetAttribute("Name");
+                            if (!String.IsNullOrEmpty(g))
+                            {
+                                string gn = g.Trim().Trim('{', '}').ToLowerInvariant();
+                                if (gn == ProviderGuidNorm)
+                                {
+                                    isOurProvider = true;
+                                }
+                            }
+                            if (!isOurProvider && !String.IsNullOrEmpty(n) &&
+                                String.Equals(n.Trim(), ProviderName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                isOurProvider = true;
+                            }
+                        }
+                        else if (inEvent && inSystem && local == "Execution")
+                        {
+                            string pidAttr = xr.GetAttribute("ProcessID");
+                            ulong pTmp;
+                            if (TryParseU64Any(pidAttr, out pTmp))
+                            {
+                                execPid = (uint)pTmp;
+                            }
+                        }
+                        else if (inEvent && (local == "EventData" || local == "UserData"))
+                        {
+                            if (!xr.IsEmptyElement)
+                            {
+                                inPayload = true;
+                            }
+                        }
+                        else if (inEvent && isOurProvider && inPayload)
+                        {
+                            string candidateKey = null;
+                            if (local == "Data")
+                            {
+                                candidateKey = xr.GetAttribute("Name");
+                            }
+                            else if (String.Equals(local, "pid", StringComparison.OrdinalIgnoreCase) ||
+                                     FindColIndex(local) >= 0)
+                            {
+                                candidateKey = local;
+                            }
+
+                            if (!String.IsNullOrEmpty(candidateKey) && !xr.IsEmptyElement)
+                            {
+                                activeField = candidateKey;
+                                valSb.Length = 0;
+                            }
+                        }
+                    }
+                    else if ((xr.NodeType == System.Xml.XmlNodeType.Text ||
+                              xr.NodeType == System.Xml.XmlNodeType.CDATA) &&
+                             activeField != null)
+                    {
+                        valSb.Append(xr.Value);
+                    }
+                    else if (xr.NodeType == System.Xml.XmlNodeType.EndElement)
+                    {
+                        string endLocal = xr.LocalName;
+                        if (activeField != null &&
+                            (endLocal == "Data" || String.Equals(endLocal, activeField, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            ulong parsedVal;
+                            if (TryParseU64Any(valSb.ToString(), out parsedVal))
+                            {
+                                if (String.Equals(activeField, "pid", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    payloadPid = (uint)parsedVal;
+                                }
+                                else
+                                {
+                                    int cIdx = FindColIndex(activeField);
+                                    if (cIdx >= 0)
+                                    {
+                                        colVals[cIdx] = parsedVal;
+                                        if (cIdx == 0) { hasFrameIdx = true; }
+                                        if (cIdx == 2) { hasPresentDelta = true; }
+                                    }
+                                }
+                            }
+                            activeField = null;
+                        }
+                        else if (endLocal == "System")
+                        {
+                            inSystem = false;
+                        }
+                        else if (endLocal == "EventData" || endLocal == "UserData")
+                        {
+                            inPayload = false;
+                        }
+                        else if (endLocal == "Event")
+                        {
+                            if (isOurProvider && hasFrameIdx && hasPresentDelta)
+                            {
+                                uint pid = (payloadPid > 0u) ? payloadPid : execPid;
+                                if (pid > 0u && !excluded.Contains(pid))
+                                {
+                                    List<string> list;
+                                    if (!rowsByPid.TryGetValue(pid, out list))
+                                    {
+                                        list = new List<string>(512);
+                                        rowsByPid[pid] = list;
+                                    }
+                                    lineSb.Length = 0;
+                                    for (int c = 0; c < colVals.Length; c++)
+                                    {
+                                        if (c > 0)
+                                        {
+                                            lineSb.Append(',');
+                                        }
+                                        lineSb.Append(colVals[c].ToString(System.Globalization.CultureInfo.InvariantCulture));
+                                    }
+                                    list.Add(lineSb.ToString());
+                                }
+                            }
+                            inEvent = false;
+                        }
+                    }
+                }
+            }
+
+            if (rowsByPid.Count == 0)
+            {
+                return 0;
+            }
+
+            string headerLine = String.Join(",", CsvCols);
+            UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+            string tagPrefix = String.IsNullOrEmpty(workloadTag) ? "trace_" : ("trace_" + workloadTag + "_");
+
+            if (!String.IsNullOrEmpty(primaryOutDir) && !Directory.Exists(primaryOutDir))
+            {
+                Directory.CreateDirectory(primaryOutDir);
+            }
+            if (!String.IsNullOrEmpty(secondaryOutDir) && !Directory.Exists(secondaryOutDir))
+            {
+                Directory.CreateDirectory(secondaryOutDir);
+            }
+
+            int filesWritten = 0;
+            foreach (KeyValuePair<uint, List<string>> kv in rowsByPid)
+            {
+                if (kv.Value.Count == 0)
+                {
+                    continue;
+                }
+                string fileName = String.Format("{0}{1}.csv", tagPrefix, kv.Key);
+                string[] dirs = new string[] { primaryOutDir, secondaryOutDir };
+                for (int d = 0; d < dirs.Length; d++)
+                {
+                    string targetDir = dirs[d];
+                    if (String.IsNullOrEmpty(targetDir))
+                    {
+                        continue;
+                    }
+                    if (d == 1 && !String.IsNullOrEmpty(primaryOutDir) &&
+                        String.Equals(Path.GetFullPath(primaryOutDir), Path.GetFullPath(targetDir), StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    string fullCsv = Path.Combine(targetDir, fileName);
+                    using (StreamWriter sw = new StreamWriter(fullCsv, false, utf8NoBom))
+                    {
+                        sw.NewLine = "\n";
+                        sw.WriteLine(headerLine);
+                        for (int r = 0; r < kv.Value.Count; r++)
+                        {
+                            sw.WriteLine(kv.Value[r]);
+                        }
+                    }
+                }
+                filesWritten++;
+            }
+
+            return filesWritten;
+        }
+    }
 }
 '@
-    Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @("System.dll", "System.Core.dll", "System.Web.Extensions.dll")
+    Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @("System.dll", "System.Core.dll", "System.Xml.dll", "System.Web.Extensions.dll")
 }
 
 function Write-Step {
@@ -872,35 +1195,64 @@ function Resolve-InteractiveDesktopUser {
         }
     } catch {}
 
-    return "$env:COMPUTERNAME\piuser"
+    $fb = if ($FallbackUser) { $FallbackUser } else { $env:USERNAME }
+    if ($fb.IndexOf('\') -ge 0) {
+        return $fb
+    }
+    return "$env:COMPUTERNAME\$fb"
 }
 
-function Set-DriverTraceRegistry {
+$script:UmdEtwSessionName = "RasPutWinChromeUmdUxPerf"
+$script:UmdEtwProviderGuid = "{8B7C4E91-5A2D-4F18-9C63-2E4D8A1B7F05}"
+
+function Start-UmdEtwWorkloadSession {
     param(
-        [bool]$Enabled,
-        [string]$CsvDir
+        [string]$CsvDir,
+        [string]$WorkloadTag
     )
-    $dwordVal = if ($Enabled) { "1" } else { "0" }
-    if ($Enabled -and $CsvDir) {
-        if (-not (Test-Path -LiteralPath $CsvDir)) {
-            New-Item -ItemType Directory -Force -Path $CsvDir | Out-Null
-        }
-        & icacls.exe $CsvDir /grant "*S-1-15-2-1:(OI)(CI)M" /grant "Users:(OI)(CI)M" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls.exe /grant failed on $CsvDir (exit $LASTEXITCODE)"
-        }
-        & icacls.exe $CsvDir /setintegritylevel "(OI)(CI)L" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls.exe /setintegritylevel failed on $CsvDir (exit $LASTEXITCODE)"
-        }
-        & reg.exe add "HKLM\SOFTWARE\RasPutWin\UxPerf" /v TraceCsvDir /t REG_SZ /d $CsvDir /f /reg:64 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "reg.exe add TraceCsvDir failed (exit $LASTEXITCODE)"
-        }
+    if (-not $CsvDir) {
+        return ""
     }
-    & reg.exe add "HKLM\SOFTWARE\RasPutWin\UxPerf" /v EnableTrace /t REG_DWORD /d $dwordVal /f /reg:64 | Out-Null
-    if ($LASTEXITCODE -ne 0 -and $Enabled) {
-        throw "reg.exe add EnableTrace=$dwordVal failed (exit $LASTEXITCODE)"
+    if (-not (Test-Path -LiteralPath $CsvDir)) {
+        New-Item -ItemType Directory -Force -Path $CsvDir | Out-Null
+    }
+    $etlPath = Join-Path $CsvDir "etw_${WorkloadTag}.etl"
+    Remove-Item -LiteralPath $etlPath -Force -ErrorAction SilentlyContinue
+    & logman.exe stop $script:UmdEtwSessionName -ets 2>$null | Out-Null
+    & logman.exe create trace $script:UmdEtwSessionName -p $script:UmdEtwProviderGuid -o "$etlPath" -bs 1024 -nb 16 64 -ow -ets 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "logman.exe create trace $($script:UmdEtwSessionName) failed (exit $LASTEXITCODE)"
+    }
+    return $etlPath
+}
+
+function Stop-AndConvertUmdEtwWorkloadSession {
+    param(
+        [string]$EtlPath,
+        [string]$CsvDir,
+        [string]$ReportPath,
+        [string]$WorkloadTag
+    )
+    & logman.exe stop $script:UmdEtwSessionName -ets 2>$null | Out-Null
+    if (-not $EtlPath -or -not (Test-Path -LiteralPath $EtlPath)) {
+        return
+    }
+    $xmlPath = [System.IO.Path]::ChangeExtension($EtlPath, ".xml")
+    Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue
+    try {
+        $trProc = Start-Process -FilePath "tracerpt.exe" -ArgumentList "`"$EtlPath`" -o `"$xmlPath`" -of XML -y" -NoNewWindow -PassThru
+        if ($trProc.WaitForExit(60000) -and (Test-Path -LiteralPath $xmlPath)) {
+            $reportDir = Split-Path -Parent $ReportPath
+            $archiveDir = Join-Path $reportDir "traces"
+            [int[]]$dwmPids = @((Get-Process -Name "dwm" -ErrorAction SilentlyContinue) | ForEach-Object { [int]$_.Id })
+            $written = [RasPutWinUxChrome.EtwUxPerfCsvConverter]::ConvertTracerptXml(
+                $xmlPath, $CsvDir, $archiveDir, $WorkloadTag, $dwmPids)
+            Write-Step "Converted ETW session '$WorkloadTag' -> $written per-PID CSV trace(s)."
+        } elseif (-not $trProc.HasExited) {
+            Stop-Process -Id $trProc.Id -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        Remove-Item -LiteralPath $EtlPath, $xmlPath -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -923,10 +1275,6 @@ if (-not $InSession1Worker -and ($currentSessionId -eq 0 -or $currentSessionId -
     $interactiveUser = Resolve-InteractiveDesktopUser -TargetSessionId $activeConsoleSessionId
     Write-Step "Running in Session $currentSessionId (non-interactive); self-dispatching into Desktop Session $activeConsoleSessionId as '$interactiveUser'..."
 
-    if ($EnableDriverTrace) {
-        Set-DriverTraceRegistry -Enabled $true -CsvDir $TraceCsvDir
-    }
-
     $dispatchDir = Join-Path $FixturesDir "_session1_dispatch"
     New-Item -ItemType Directory -Force -Path $dispatchDir | Out-Null
     $runStamp = [Guid]::NewGuid().ToString("N").Substring(0, 12)
@@ -943,6 +1291,8 @@ if (-not $InSession1Worker -and ($currentSessionId -eq 0 -or $currentSessionId -
     $edgeEsc = $EdgeExe.Replace("'", "''")
     $mmUrlEsc = $MotionMarkUrl.Replace("'", "''")
     $spUrlEsc = $SpeedometerUrl.Replace("'", "''")
+    $fbUserEsc = $FallbackUser.Replace("'", "''")
+    $kfHttpEsc = $CaptureKeyframesHttpUrl.Replace("'", "''")
     $doneEsc = $doneFile.Replace("'", "''")
     $logEsc = $workerLog.Replace("'", "''")
 
@@ -958,7 +1308,7 @@ if (-not $InSession1Worker -and ($currentSessionId -eq 0 -or $currentSessionId -
 `$ErrorActionPreference = 'Continue'
 `$code = 1
 try {
-    & '$scriptPathEsc' -OutJson '$outJsonEsc' -FixturesDir '$fixturesEsc' -TraceCsvDir '$traceDirEsc' -ChromeExe '$chromeEsc' -EdgeExe '$edgeEsc' -CdpPort $CdpPort -HttpPort $HttpPort -VideoDurationSec $VideoDurationSec -MotionMarkUrl '$mmUrlEsc' -SpeedometerUrl '$spUrlEsc' -MotionMarkTimeoutSec $MotionMarkTimeoutSec -SpeedometerTimeoutSec $SpeedometerTimeoutSec $switchesJoined *>> '$logEsc'
+    & '$scriptPathEsc' -OutJson '$outJsonEsc' -FixturesDir '$fixturesEsc' -TraceCsvDir '$traceDirEsc' -ChromeExe '$chromeEsc' -EdgeExe '$edgeEsc' -CdpPort $CdpPort -HttpPort $HttpPort -VideoDurationSec $VideoDurationSec -MotionMarkUrl '$mmUrlEsc' -SpeedometerUrl '$spUrlEsc' -MotionMarkTimeoutSec $MotionMarkTimeoutSec -SpeedometerTimeoutSec $SpeedometerTimeoutSec -FallbackUser '$fbUserEsc' -CaptureKeyframesHttpUrl '$kfHttpEsc' $switchesJoined *>> '$logEsc'
     if (`$null -ne `$LASTEXITCODE) { `$code = [int]`$LASTEXITCODE } else { `$code = 0 }
 } catch {
     (`$_ | Out-String) | Out-File -FilePath '$logEsc' -Append -Encoding utf8
@@ -1035,9 +1385,6 @@ exit `$code
     } finally {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $launcherPs1, $doneFile, $workerLog -Force -ErrorAction SilentlyContinue
-        if ($EnableDriverTrace) {
-            try { Set-DriverTraceRegistry -Enabled $false -CsvDir "" } catch {}
-        }
     }
 
     exit $workerExitCode
@@ -1166,62 +1513,15 @@ function Get-HardwareTelemetrySnapshot {
     return $snap
 }
 
-function Clear-UnlockedTraceCsvs {
+function Clear-PreviousChromeTraceCsvs {
     param([string]$CsvDir)
     if (-not $CsvDir -or -not (Test-Path -LiteralPath $CsvDir)) {
         return
     }
     $files = @(Get-ChildItem -LiteralPath $CsvDir -Filter "trace_*.csv" -File -ErrorAction SilentlyContinue)
     foreach ($f in $files) {
-        try {
-            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
-        } catch {
-            # File is actively held open by a persistent system process such as dwm.exe; leave intact.
-        }
-    }
-}
-
-function Get-TraceCsvSet {
-    param([string]$CsvDir)
-    $map = @{}
-    if ($CsvDir -and (Test-Path -LiteralPath $CsvDir)) {
-        foreach ($f in @(Get-ChildItem -LiteralPath $CsvDir -Filter "trace_*.csv" -File -ErrorAction SilentlyContinue)) {
-            $map[$f.Name] = $f.Length
-        }
-    }
-    return $map
-}
-
-function Archive-WorkloadTraceCsvs {
-    param(
-        [string]$CsvDir,
-        [string]$ReportPath,
-        [string]$WorkloadTag,
-        [hashtable]$BeforeSet
-    )
-    if (-not $CsvDir -or -not (Test-Path -LiteralPath $CsvDir)) {
-        return
-    }
-    $reportDir = Split-Path -Parent $ReportPath
-    $archiveDir = Join-Path $reportDir "traces"
-    New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
-
-    $afterFiles = @(Get-ChildItem -LiteralPath $CsvDir -Filter "trace_*.csv" -File -ErrorAction SilentlyContinue)
-    foreach ($f in $afterFiles) {
-        if ($BeforeSet.ContainsKey($f.Name)) {
-            continue
-        }
-        $baseTail = $f.Name -replace '^trace_', ''
-        $taggedName = "trace_${WorkloadTag}_${baseTail}"
-        $archiveDst = Join-Path $archiveDir $taggedName
-        try {
-            Copy-Item -LiteralPath $f.FullName -Destination $archiveDst -Force -ErrorAction Stop
-        } catch {}
-        $renamedInPlace = Join-Path $CsvDir $taggedName
-        if ($f.FullName -ne $renamedInPlace) {
-            try {
-                Move-Item -LiteralPath $f.FullName -Destination $renamedInPlace -Force -ErrorAction Stop
-            } catch {}
+        if ($f.Name -match '^trace_(motionmark|speedometer|edge|video)_') {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -2163,15 +2463,14 @@ try {
     }
     Write-Step "Pre-run SoC telemetry: temp=$($preHw.temp_c) C, throttled=$($preHw.throttled_hex)"
 
-    # 2. Opt-in vc7umd11 Driver Telemetry Setup
+    # 2. Opt-in vc7umd11 ETW Telemetry Setup (Zero File/Registry/ACL Mutations in UMD)
     if ($EnableDriverTrace) {
-        Write-Step "Enabling vc7umd11 per-present telemetry in $TraceCsvDir..."
-        Set-DriverTraceRegistry -Enabled $true -CsvDir $TraceCsvDir
-        Clear-UnlockedTraceCsvs -CsvDir $TraceCsvDir
+        Write-Step "Preparing vc7umd11 ETW per-present telemetry ($($script:UmdEtwProviderGuid)) -> $TraceCsvDir..."
+        Clear-PreviousChromeTraceCsvs -CsvDir $TraceCsvDir
     }
 
     # 3. Launch Clean Sandboxed Chrome + Verify Hardware Acceleration Gate + MotionMark 1.3.1
-    $traceBeforeMm = if ($EnableDriverTrace) { Get-TraceCsvSet -CsvDir $TraceCsvDir } else { @{} }
+    $etlMm = if ($EnableDriverTrace) { Start-UmdEtwWorkloadSession -CsvDir $TraceCsvDir -WorkloadTag "motionmark" } else { "" }
     $activeBrowser = Start-SandboxedBrowser -ExePath $ChromeExe -ProcessNameNoExt "chrome" -Port $CdpPort -ProfileParentDir $profileRoot
     if ($activeBrowser.BrowserField -match '/(.+)$') {
         $report["browser_version"] = $Matches[1].Trim()
@@ -2219,12 +2518,12 @@ try {
     Stop-SandboxedBrowser -Handle $activeBrowser
     $activeBrowser = $null
     if ($EnableDriverTrace) {
-        Archive-WorkloadTraceCsvs -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "motionmark" -BeforeSet $traceBeforeMm
+        Stop-AndConvertUmdEtwWorkloadSession -EtlPath $etlMm -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "motionmark"
     }
 
     # 4. Speedometer 3.0 (Clean Sandboxed Chrome Instance)
     if (-not $SkipSpeedometer) {
-        $traceBeforeSp = if ($EnableDriverTrace) { Get-TraceCsvSet -CsvDir $TraceCsvDir } else { @{} }
+        $etlSp = if ($EnableDriverTrace) { Start-UmdEtwWorkloadSession -CsvDir $TraceCsvDir -WorkloadTag "speedometer3" } else { "" }
         $activeBrowser = Start-SandboxedBrowser -ExePath $ChromeExe -ProcessNameNoExt "chrome" -Port $CdpPort -ProfileParentDir $profileRoot
         $pageCdp = New-Object RasPutWinUxChrome.CdpSession($activeBrowser.PageWsUrl, 15000)
         try {
@@ -2237,7 +2536,7 @@ try {
         Stop-SandboxedBrowser -Handle $activeBrowser
         $activeBrowser = $null
         if ($EnableDriverTrace) {
-            Archive-WorkloadTraceCsvs -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "speedometer3" -BeforeSet $traceBeforeSp
+            Stop-AndConvertUmdEtwWorkloadSession -EtlPath $etlSp -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "speedometer3"
         }
     }
 
@@ -2256,7 +2555,7 @@ try {
             }
         }
         if ($resolvedEdge -and (Test-Path -LiteralPath $resolvedEdge)) {
-            $traceBeforeEdge = if ($EnableDriverTrace) { Get-TraceCsvSet -CsvDir $TraceCsvDir } else { @{} }
+            $etlEdge = if ($EnableDriverTrace) { Start-UmdEtwWorkloadSession -CsvDir $TraceCsvDir -WorkloadTag "edge_speedometer3" } else { "" }
             $activeBrowser = Start-SandboxedBrowser -ExePath $resolvedEdge -ProcessNameNoExt "msedge" -Port $CdpPort -ProfileParentDir $profileRoot
             $pageCdp = New-Object RasPutWinUxChrome.CdpSession($activeBrowser.PageWsUrl, 15000)
             try {
@@ -2268,7 +2567,7 @@ try {
             Stop-SandboxedBrowser -Handle $activeBrowser
             $activeBrowser = $null
             if ($EnableDriverTrace) {
-                Archive-WorkloadTraceCsvs -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "edge_speedometer3" -BeforeSet $traceBeforeEdge
+                Stop-AndConvertUmdEtwWorkloadSession -EtlPath $etlEdge -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "edge_speedometer3"
             }
         } else {
             Write-Step "[WARN] -IncludeEdge specified, but msedge.exe is not installed on this image; skipping Edge Speedometer 3.0."
@@ -2293,7 +2592,7 @@ try {
         Write-Step "Loopback HTTP video server listening on http://127.0.0.1:$($videoServer.Port)/ (root=$FixturesDir)"
 
         # 6a. H.264 1080p60
-        $traceBeforeH264 = if ($EnableDriverTrace) { Get-TraceCsvSet -CsvDir $TraceCsvDir } else { @{} }
+        $etlH264 = if ($EnableDriverTrace) { Start-UmdEtwWorkloadSession -CsvDir $TraceCsvDir -WorkloadTag "video_h264" } else { "" }
         $activeBrowser = Start-SandboxedBrowser -ExePath $ChromeExe -ProcessNameNoExt "chrome" -Port $CdpPort -ProfileParentDir $profileRoot
         $pageCdp = New-Object RasPutWinUxChrome.CdpSession($activeBrowser.PageWsUrl, 15000)
         try {
@@ -2309,11 +2608,11 @@ try {
         Stop-SandboxedBrowser -Handle $activeBrowser
         $activeBrowser = $null
         if ($EnableDriverTrace) {
-            Archive-WorkloadTraceCsvs -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "video_h264" -BeforeSet $traceBeforeH264
+            Stop-AndConvertUmdEtwWorkloadSession -EtlPath $etlH264 -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "video_h264"
         }
 
         # 6b. HEVC 1080p60
-        $traceBeforeHevc = if ($EnableDriverTrace) { Get-TraceCsvSet -CsvDir $TraceCsvDir } else { @{} }
+        $etlHevc = if ($EnableDriverTrace) { Start-UmdEtwWorkloadSession -CsvDir $TraceCsvDir -WorkloadTag "video_hevc" } else { "" }
         $activeBrowser = Start-SandboxedBrowser -ExePath $ChromeExe -ProcessNameNoExt "chrome" -Port $CdpPort -ProfileParentDir $profileRoot
         $pageCdp = New-Object RasPutWinUxChrome.CdpSession($activeBrowser.PageWsUrl, 15000)
         try {
@@ -2329,7 +2628,7 @@ try {
         Stop-SandboxedBrowser -Handle $activeBrowser
         $activeBrowser = $null
         if ($EnableDriverTrace) {
-            Archive-WorkloadTraceCsvs -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "video_hevc" -BeforeSet $traceBeforeHevc
+            Stop-AndConvertUmdEtwWorkloadSession -EtlPath $etlHevc -CsvDir $TraceCsvDir -ReportPath $OutJson -WorkloadTag "video_hevc"
         }
 
         $videoServer.Dispose()
@@ -2372,11 +2671,8 @@ try {
     }
     if ($EnableDriverTrace) {
         try {
-            Set-DriverTraceRegistry -Enabled $false -CsvDir ""
-            Write-Step "Reset HKLM\SOFTWARE\RasPutWin\UxPerf EnableTrace=0."
-        } catch {
-            Write-Warning "Failed to reset EnableTrace=0: $($_.Exception.Message)"
-        }
+            & logman.exe stop $script:UmdEtwSessionName -ets 2>$null | Out-Null
+        } catch {}
     }
     try { [RasPutWinUxChrome.NativeHelpers]::RestoreSleepPolicy() } catch {}
     if (Test-Path -LiteralPath $profileRoot) {

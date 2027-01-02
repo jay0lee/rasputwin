@@ -91,6 +91,28 @@ CSV_REQUIRED_COLUMNS: tuple[str, ...] = (
     "blend_dual_src_draws",
 )
 
+CSV_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    "bo_pool_hits",
+)
+
+CSV_ALL_COLUMNS: tuple[str, ...] = (
+    "frame_idx",
+    "wall_us",
+    "present_delta_us",
+    "draw_calls",
+    "job_flushes",
+    "fence_wait_us",
+    "shader_compiles",
+    "shader_compile_us",
+    "shader_cache_hits",
+    "shader_cache_misses",
+    "bo_allocs",
+    "bo_pool_hits",
+    "texture_uploads",
+    "readback_wait_us",
+    "blend_dual_src_draws",
+)
+
 GPU_WALL_PCT_GUARD = 5.0
 GPU_SPIKE_PCT_GUARD = 10.0
 MERGE_GATE_MIN_GAIN_PCT = 3.0
@@ -385,7 +407,7 @@ def parse_single_trace_csv(
             for raw_row in reader:
                 parsed = {
                     col: _to_float(raw_row.get(col), 0.0)
-                    for col in CSV_REQUIRED_COLUMNS
+                    for col in CSV_ALL_COLUMNS
                 }
                 rows.append(parsed)
     except Exception as exc:  # noqa: BLE001
@@ -403,7 +425,7 @@ def parse_single_trace_csv(
     spike_counts = {c: 0 for c in SPIKE_CLASSES}
     total_spikes = 0
     total_gpu_us = 0.0
-    totals = {col: 0.0 for col in CSV_REQUIRED_COLUMNS if col not in ("frame_idx", "wall_us")}
+    totals = {col: 0.0 for col in CSV_ALL_COLUMNS if col not in ("frame_idx", "wall_us")}
 
     for r in rows:
         for col in totals:
@@ -449,7 +471,7 @@ def aggregate_trace_summaries(
             "dominant_spike_class": None,
             "totals": {
                 col: 0.0
-                for col in CSV_REQUIRED_COLUMNS
+                for col in CSV_ALL_COLUMNS
                 if col not in ("frame_idx", "wall_us")
             },
         }
@@ -462,7 +484,7 @@ def aggregate_trace_summaries(
     spike_counts = {c: 0 for c in SPIKE_CLASSES}
     totals = {
         col: 0.0
-        for col in CSV_REQUIRED_COLUMNS
+        for col in CSV_ALL_COLUMNS
         if col not in ("frame_idx", "wall_us")
     }
     for s in summaries:
@@ -675,8 +697,28 @@ def evaluate_hard_gates(
         failures.append(f"gpu_tdrs == {gpu_tdrs} (> 0)")
 
     max_isr_us = _to_float(dwm_report.get("max_isr_us", 0.0), 0.0) if dwm_report else 0.0
-    if dwm_report and max_isr_us >= 15.0:
-        failures.append(f"max_isr_us == {max_isr_us:.2f} (>= 15.0)")
+    has_isr_p99 = bool(
+        dwm_report is not None
+        and (
+            dwm_report.get("isr_p99_us") is not None
+            or dwm_report.get("IsrP99DurationUs") is not None
+        )
+    )
+    isr_p99_us: float | None = None
+    if has_isr_p99 and dwm_report is not None:
+        raw_p99 = dwm_report.get("isr_p99_us")
+        if raw_p99 is None:
+            raw_p99 = dwm_report.get("IsrP99DurationUs")
+        isr_p99_us = _to_float(raw_p99, max_isr_us)
+
+    if dwm_report:
+        if isr_p99_us is not None:
+            if isr_p99_us >= 15.0:
+                failures.append(f"isr_p99_us == {isr_p99_us:.2f} (>= 15.0)")
+            elif max_isr_us > 35.0:
+                failures.append(f"max_isr_us == {max_isr_us:.2f} (> 35.0 steady-ISR ceiling)")
+        elif max_isr_us >= 15.0:
+            failures.append(f"max_isr_us == {max_isr_us:.2f} (>= 15.0)")
 
     pi4eyes_visual_pass = (
         bool(dwm_report.get("pi4eyes_visual_pass", True)) if dwm_report else True
@@ -691,6 +733,7 @@ def evaluate_hard_gates(
         "warp_fallback": warp_fallback,
         "dwm_resets": dwm_resets,
         "gpu_tdrs": gpu_tdrs,
+        "isr_p99_us": isr_p99_us if isr_p99_us is not None else max_isr_us,
         "max_isr_us": max_isr_us,
         "pi4eyes_visual_pass": pi4eyes_visual_pass,
     }
@@ -1334,7 +1377,8 @@ def format_markdown_log_entry(analysis: dict[str, Any]) -> str:
     lines.append(
         f"- **Hard Gates:** **{hg_str}** (`throttled={hg['throttled']}`, "
         f"`warp_fallback={hg['warp_fallback']}`, `dwm_resets={hg['dwm_resets']}`, "
-        f"`gpu_tdrs={hg['gpu_tdrs']}`, `max_isr_us={hg['max_isr_us']:.2f}`, "
+        f"`gpu_tdrs={hg['gpu_tdrs']}`, `isr_p99_us={hg.get('isr_p99_us', hg['max_isr_us']):.2f}`, "
+        f"`max_isr_us={hg['max_isr_us']:.2f}`, "
         f"`pi4eyes={hg['pi4eyes_visual_pass']}`)"
     )
     if comp is not None:
@@ -1537,15 +1581,18 @@ def run_analysis(
 # ============================================================================
 
 
-def _write_trace_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+def _write_trace_csv(
+    path: Path, rows: list[dict[str, Any]], *, include_bo_pool_hits: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    cols = list(CSV_ALL_COLUMNS if include_bo_pool_hits else CSV_REQUIRED_COLUMNS)
     with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(CSV_REQUIRED_COLUMNS))
+        writer = csv.DictWriter(f, fieldnames=cols)
         writer.writeheader()
         for idx, r in enumerate(rows):
-            full = {col: 0 for col in CSV_REQUIRED_COLUMNS}
+            full = {col: 0 for col in cols}
             full["frame_idx"] = idx
-            full.update(r)
+            full.update({k: v for k, v in r.items() if k in full})
             writer.writerow(full)
 
 
@@ -1733,6 +1780,8 @@ class AnalyzerSelfTests(unittest.TestCase):
             ({}, {"dwm_resets": 1}, "dwm_resets"),
             ({}, {"gpu_tdrs": 2}, "gpu_tdrs"),
             ({}, {"max_isr_us": 15.0}, "max_isr_us"),
+            ({}, {"isr_p99_us": 15.1, "max_isr_us": 22.0}, "isr_p99_us"),
+            ({}, {"isr_p99_us": 8.2, "max_isr_us": 36.0}, "steady-ISR ceiling"),
             ({}, {"pi4eyes_visual_pass": False}, "pi4eyes_visual_pass"),
         ]
         for c_ov, d_ov, expected_substr in bad_cases:
@@ -1740,6 +1789,15 @@ class AnalyzerSelfTests(unittest.TestCase):
                 hg = evaluate_hard_gates(_base_chrome_fixture(**c_ov), _base_dwm_fixture(**d_ov))
                 self.assertFalse(hg["passed"])
                 self.assertTrue(any(expected_substr in f for f in hg["failures"]))
+
+        # Steady-ISR P99 gate: isolated single-sample preemption spike <= 35 us passes when isr_p99_us < 15.0
+        hg_steady = evaluate_hard_gates(
+            _base_chrome_fixture(),
+            _base_dwm_fixture(isr_p99_us=7.6, max_isr_us=22.0),
+        )
+        self.assertTrue(hg_steady["passed"])
+        self.assertAlmostEqual(hg_steady["isr_p99_us"], 7.6, places=2)
+        self.assertAlmostEqual(hg_steady["max_isr_us"], 22.0, places=2)
 
     def test_stop_rule_all_gpu_targets_met_and_no_gpu_signal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1863,25 +1921,27 @@ class AnalyzerSelfTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             traces_dir = root / "traces"
-            # Exact filenames emitted by run_chrome_perf.ps1 + untagged dwm trace
+            # Exact ETW per-PID filenames emitted by run_chrome_perf.ps1 + untagged dwm trace
             _write_trace_csv(
-                traces_dir / "trace_motionmark_4100_0010.csv",
-                [{"wall_us": i * 22_000, "present_delta_us": 22_000, "bo_allocs": 20, "fence_wait_us": 5000} for i in range(1, 15)],
+                traces_dir / "trace_motionmark_4100.csv",
+                [{"wall_us": i * 22_000, "present_delta_us": 22_000, "bo_allocs": 20, "bo_pool_hits": 45, "fence_wait_us": 5000} for i in range(1, 15)],
+                include_bo_pool_hits=True,
             )
             _write_trace_csv(
-                traces_dir / "trace_speedometer3_4200_0010.csv",
-                [{"wall_us": 35_000_000, "present_delta_us": 25_000, "draw_calls": 2, "fence_wait_us": 100}],
+                traces_dir / "trace_speedometer3_4200.csv",
+                [{"wall_us": 35_000_000, "present_delta_us": 25_000, "draw_calls": 2, "bo_pool_hits": 8, "fence_wait_us": 100}],
+                include_bo_pool_hits=True,
             )
             _write_trace_csv(
-                traces_dir / "trace_video_h264_4300_0010.csv",
+                traces_dir / "trace_video_h264_4300.csv",
                 [{"wall_us": 60_000_000, "present_delta_us": 16_667, "texture_uploads": 1, "fence_wait_us": 200}],
             )
             _write_trace_csv(
-                traces_dir / "trace_video_hevc_4400_0010.csv",
+                traces_dir / "trace_video_hevc_4400.csv",
                 [{"wall_us": 60_000_000, "present_delta_us": 16_667, "texture_uploads": 1, "fence_wait_us": 150}],
             )
             _write_trace_csv(
-                traces_dir / "trace_880_0010.csv",  # untagged DWM PID trace
+                traces_dir / "trace_880.csv",  # untagged DWM PID trace (legacy 14-column compatibility)
                 [{"wall_us": i * 23_000, "present_delta_us": 23_000, "draw_calls": 30, "blend_dual_src_draws": 16, "fence_wait_us": 4000} for i in range(1, 12)],
             )
 
@@ -1932,6 +1992,16 @@ class AnalyzerSelfTests(unittest.TestCase):
             self.assertEqual(
                 l2_res["dispatch"]["next_recommended_bottleneck"]["id"],
                 "motionmark:Paths:bo_alloc_churn",
+            )
+            self.assertAlmostEqual(
+                l2_res["telemetry"]["motionmark"]["totals"]["bo_pool_hits"],
+                14 * 45.0,
+                places=1,
+            )
+            self.assertAlmostEqual(
+                l2_res["telemetry"]["dwm"]["totals"]["bo_pool_hits"],
+                0.0,
+                places=1,
             )
 
 

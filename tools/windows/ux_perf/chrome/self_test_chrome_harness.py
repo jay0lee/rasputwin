@@ -237,9 +237,17 @@ def verify_ps1_script(ps1_text: str) -> None:
             line_no = stripped[: m.start()].count("\n") + 1
             raise AssertionError(f"ConvertTo-Json missing -Depth at line {line_no}")
 
-    # Verify icacls integrity level is quoted "(OI)(CI)L"
-    assert '/setintegritylevel "(OI)(CI)L"' in ps1_text, 'icacls /setintegritylevel "(OI)(CI)L" must be quoted'
-    assert '*S-1-15-2-1:(OI)(CI)M' in ps1_text, "Missing ALL APPLICATION PACKAGES *S-1-15-2-1 ACL grant"
+    # Verify zero filesystem ACL / HKLM registry I/O mutations and ETW TraceLogging integration
+    assert "icacls" not in ps1_text.lower(), "icacls directory ACL mutations must not appear in run_chrome_perf.ps1"
+    assert "*S-1-15-2-1" not in ps1_text, "AppContainer filesystem ACL SID must not appear in run_chrome_perf.ps1"
+    assert "(OI)(CI)L" not in ps1_text, "Low-IL directory ACL mutation must not appear in run_chrome_perf.ps1"
+    assert "SOFTWARE\\RasPutWin\\UxPerf" not in ps1_text, "Legacy HKLM UxPerf registry key must not appear"
+    assert "piuser" not in ps1_text.lower(), "Hardcoded 'piuser' fallback must be parameterized via $FallbackUser"
+    assert "{8b7c4e91-5a2d-4f18-9c63-2e4d8a1b7f05}" in ps1_text.lower(), "Missing ETW provider GUID"
+    assert "logman.exe" in ps1_text, "Missing logman.exe ETW trace session control"
+    assert "tracerpt.exe" in ps1_text, "Missing tracerpt.exe ETL conversion"
+    assert "[string]$FallbackUser = $env:USERNAME" in ps1_text, "Missing parameterized $FallbackUser"
+    assert "[string]$CaptureKeyframesHttpUrl" in ps1_text, "Missing parameterized $CaptureKeyframesHttpUrl"
 
     # Verify browserArgs never passes --no-sandbox or --disable-gpu-sandbox
     m_args = re.search(r"\$browserArgs\s*=\s*@\((.*?)\)", ps1_text, re.S)

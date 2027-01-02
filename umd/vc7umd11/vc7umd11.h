@@ -842,8 +842,12 @@ typedef struct _VC7_UMD_DEVICE {
     BOOL                                  DeviceLost;
     VC7_DRAW_CALL                         ScratchDraw;
 
-    /* Opt-in per-present UX performance telemetry (zero hot-path cost when TraceEnabled == FALSE) */
+    /* Opt-in per-present UX performance telemetry via ETW TraceLogging
+     * Provider: RasPutWin.Vc7Umd11.UxPerf {8B7C4E91-5A2D-4F18-9C63-2E4D8A1B7F05}
+     * Zero I/O and zero hot-path overhead when TraceEnabled == FALSE. */
     BOOL                                  TraceEnabled;
+    BOOL                                  TraceRegistered;
+    DWORD                                 TracePid;
     struct {
         volatile LONG64 DrawCalls;
         volatile LONG64 JobFlushes;
@@ -853,15 +857,11 @@ typedef struct _VC7_UMD_DEVICE {
         volatile LONG64 ShaderCacheHits;
         volatile LONG64 ShaderCacheMisses;
         volatile LONG64 BoAllocs;
+        volatile LONG64 BoPoolHits;
         volatile LONG64 TextureUploads;
         volatile LONG64 ReadbackWaitUs;
         volatile LONG64 BlendDualSrcDraws;
     } TraceCounters;
-    HANDLE                                hTraceFile;
-    CHAR                                 *TraceBuf;
-    UINT32                                TraceBufCap;
-    UINT32                                TraceBufUsed;
-    UINT32                                TraceBufferedFrames;
     UINT64                                TraceFrameIdx;
     LONGLONG                              TraceQpcFreq;
     LONGLONG                              TraceStartQpc;
@@ -957,6 +957,14 @@ HRESULT Vc7UmdWaitFenceValueEx(VC7_UMD_DEVICE *Dev, UINT64 TargetValue, BOOL Cou
 VOID Vc7UmdTraceInit(VC7_UMD_DEVICE *Dev);
 VOID Vc7UmdTraceDestroy(VC7_UMD_DEVICE *Dev);
 VOID Vc7UmdTraceOnPresent(VC7_UMD_DEVICE *Dev);
+BOOL Vc7UmdTraceIsProviderEnabled(void);
+
+static __inline VOID Vc7UmdTracePresentIfEnabled(VC7_UMD_DEVICE *Dev)
+{
+    if (Dev && (Dev->TraceEnabled || Vc7UmdTraceIsProviderEnabled())) {
+        Vc7UmdTraceOnPresent(Dev);
+    }
+}
 
 static __inline UINT64 Vc7UmdTraceTicksToUs(LONGLONG DeltaTicks, LONGLONG Freq)
 {
@@ -1035,6 +1043,11 @@ static __inline VOID Vc7UmdTraceIncShaderCacheMiss(VC7_UMD_DEVICE *Dev)
 static __inline VOID Vc7UmdTraceIncBoAllocs(VC7_UMD_DEVICE *Dev)
 {
     InterlockedIncrement64(&Dev->TraceCounters.BoAllocs);
+}
+
+static __inline VOID Vc7UmdTraceIncBoPoolHits(VC7_UMD_DEVICE *Dev)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.BoPoolHits);
 }
 
 static __inline VOID Vc7UmdTraceIncTextureUploads(VC7_UMD_DEVICE *Dev)
