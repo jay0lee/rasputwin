@@ -2649,6 +2649,11 @@ Vc7Node1PrepareDecodeJob(
         }
         {
             const VC7_CONTIG_SLICE *outSl = &outAlloc->ContigSlices[Pkt->u.HevcDecode.OutputSubslice];
+            Job->OutAllocSlot       = Pkt->u.HevcDecode.OutputAllocSlot;
+            Job->OutSubslice        = Pkt->u.HevcDecode.OutputSubslice;
+            Job->DecodeSeq          = (Pkt->u.HevcDecode.ReservedHevc[3] != 0ULL)
+                                          ? (LONG64)Pkt->u.HevcDecode.ReservedHevc[3]
+                                          : ReadNoFence64(&outSl->QueuedDecodeSeq);
             Job->P2DstYPhys         = (ULONGLONG)outSl->Phys.QuadPart;
             Job->P2DstYStride64B    = outSl->LumaColHeight * 2UL;
             Job->P2DstCPhys         = (ULONGLONG)outSl->ChromaPhys.QuadPart;
@@ -3039,6 +3044,130 @@ Vc7Node1CaptureP2Snap(
     RtlCopyMemory(Snap->P2RefYStride64B, Job->P2RefYStride64B, sizeof(Snap->P2RefYStride64B));
     RtlCopyMemory(Snap->P2RefCPhys, Job->P2RefCPhys, sizeof(Snap->P2RefCPhys));
     RtlCopyMemory(Snap->P2RefCStride64B, Job->P2RefCStride64B, sizeof(Snap->P2RefCStride64B));
+    Snap->OutAllocSlot       = Job->OutAllocSlot;
+    Snap->OutSubslice        = Job->OutSubslice;
+    Snap->DecodeSeq          = Job->DecodeSeq;
+}
+
+static VOID
+Vc7Node1RetireSliceDecode(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG AllocSlot,
+    _In_ ULONG Subslice,
+    _In_ LONG64 DecodeSeq
+)
+{
+    KIRQL oldIrql;
+
+    if (Ext == NULL || AllocSlot == 0UL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
+    {
+        PVC7_ALLOCATION alloc = Vc7Node1FindAllocAnyLocked(Ext, AllocSlot);
+        if (alloc != NULL && Subslice < alloc->ContigSliceCount && alloc->ContigSlices != NULL) {
+            PVC7_CONTIG_SLICE sl = &alloc->ContigSlices[Subslice];
+            LONG64 targetSeq = (DecodeSeq > 0LL) ? DecodeSeq : sl->QueuedDecodeSeq;
+            if (targetSeq > sl->CompletedDecodeSeq) {
+                (VOID)InterlockedExchange64(&sl->CompletedDecodeSeq, targetSeq);
+            }
+        }
+    }
+    KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
+
+    if (InterlockedExchange(&Ext->Node0WaitHevc, 0L) != 0L &&
+        Ext->Node0Ready && Ext->Started && !Ext->Removing) {
+        Vc7Node0RequestKick(Ext);
+    }
+}
+
+static VOID
+Vc7Node1RetireJobDecodes(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ const VC7_NODE1_JOB *Job
+)
+{
+    if (Ext == NULL || Job == NULL) {
+        return;
+    }
+    if (Job->OutAllocSlot != 0UL) {
+        Vc7Node1RetireSliceDecode(Ext, Job->OutAllocSlot, Job->OutSubslice, Job->DecodeSeq);
+    }
+    for (ULONG i = 0UL; i < Job->PacketCount && i < VC7_CMD_MAX_PACKETS; i++) {
+        const VC7_CMD_PACKET *p = &Job->Packets[i];
+        if (p->Opcode == Vc7CmdHevcDecode && p->u.HevcDecode.OutputAllocSlot != 0UL) {
+            Vc7Node1RetireSliceDecode(
+                Ext,
+                p->u.HevcDecode.OutputAllocSlot,
+                p->u.HevcDecode.OutputSubslice,
+                (LONG64)p->u.HevcDecode.ReservedHevc[3]
+            );
+        }
+    }
+}
+
+_Use_decl_annotations_
+BOOLEAN
+Vc7Node1ShouldDeferDetileBind(
+    PVC7_DEVICE_EXTENSION Ext,
+    const VC7_CMD_PACKET *Pkt,
+    PLARGE_INTEGER FirstDeferQpc
+)
+{
+    KIRQL oldIrql;
+    BOOLEAN defer = FALSE;
+    ULONG srcSlot;
+    ULONG srcSub;
+
+    if (Ext == NULL || Pkt == NULL ||
+        (Pkt->u.HevcDetileBind.BindFlags & VC7_HEVC_BIND_FLAG_UNBIND) != 0UL ||
+        !Ext->Node1Ready || !Ext->Started || Ext->Removing ||
+        Ext->PreemptPending ||
+        ReadAcquire(&Ext->Node1InReset) != 0L ||
+        ReadAcquire(&Ext->HevcContextCount) <= 0L) {
+        return FALSE;
+    }
+
+    srcSlot = Pkt->u.HevcDetileBind.SourceAllocSlot;
+    srcSub  = Pkt->u.HevcDetileBind.SourceSubslice;
+    if (srcSlot == 0UL) {
+        return FALSE;
+    }
+
+    if (FirstDeferQpc != NULL && FirstDeferQpc->QuadPart > 0LL) {
+        LARGE_INTEGER freq = { 0 };
+        LARGE_INTEGER now  = KeQueryPerformanceCounter(&freq);
+        if (freq.QuadPart > 0LL && now.QuadPart > FirstDeferQpc->QuadPart &&
+            (now.QuadPart - FirstDeferQpc->QuadPart) >= (freq.QuadPart / 40LL)) {
+            /* 25 ms anti-TDR safety cap measured strictly from when DetileBind first deferred */
+            return FALSE;
+        }
+    }
+
+    KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
+    {
+        PVC7_ALLOCATION alloc = Vc7Node1FindAllocAnyLocked(Ext, srcSlot);
+        if (alloc != NULL && srcSub < alloc->ContigSliceCount && alloc->ContigSlices != NULL) {
+            const VC7_CONTIG_SLICE *sl = &alloc->ContigSlices[srcSub];
+            if (ReadNoFence64(&sl->CompletedDecodeSeq) < ReadNoFence64(&sl->QueuedDecodeSeq)) {
+                (VOID)InterlockedExchange(&Ext->Node0WaitHevc, 1L);
+                if (ReadNoFence64(&sl->CompletedDecodeSeq) < ReadNoFence64(&sl->QueuedDecodeSeq) &&
+                    ReadAcquire(&Ext->Node1InReset) == 0L) {
+                    defer = TRUE;
+                } else {
+                    (VOID)InterlockedExchange(&Ext->Node0WaitHevc, 0L);
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
+
+    if (defer && FirstDeferQpc != NULL && FirstDeferQpc->QuadPart == 0LL) {
+        LARGE_INTEGER startQpc = KeQueryPerformanceCounter(NULL);
+        FirstDeferQpc->QuadPart = (startQpc.QuadPart != 0LL) ? startQpc.QuadPart : 1LL;
+    }
+    return defer;
 }
 
 static VOID
@@ -3304,7 +3433,6 @@ Vc7Node1HandleInterrupt(
 
     /* W1C pending bit(s) while preserving enable bits 0x44 */
     Vc7MmioWrite32NoFence(Ext, Vc7MmioHevcIntc, HEVC_INTC_ICTRL, intc);
-    __dmb(_ARM64_BARRIER_OSH);
 
     (VOID)InterlockedOr(&Ext->PendingHevcIrq, (LONG)pend);
     *OutQueueDpc = TRUE;
@@ -3402,7 +3530,33 @@ Vc7Node1ResolveDeferredJob(
                         Job->DeferredGpuVa + sizeof(VC7_CMD_STREAM_HEADER),
                         Job->Packets,
                         pktBytes))) {
+                    KIRQL seqIrql;
                     Job->PacketCount = hdr.PacketCount;
+                    /* DeferredFetch reads raw user GPU VA where ReservedHevc[3] was never stamped (or
+                     * could hold stale user bytes): sanitize and bind/stamp monotonic QueuedDecodeSeq. */
+                    KeAcquireSpinLock(&Ext->HevcAllocLock, &seqIrql);
+                    for (ULONG pi = 0UL; pi < Job->PacketCount; pi++) {
+                        if (Job->Packets[pi].Opcode == Vc7CmdHevcDecode) {
+                            PVC7_ALLOCATION outA = Vc7Node1FindAllocLocked(
+                                Ext,
+                                Job->Packets[pi].u.HevcDecode.OutputAllocSlot,
+                                Job->OwnerProcess,
+                                Job->OwnerProcessId
+                            );
+                            ULONG sub = Job->Packets[pi].u.HevcDecode.OutputSubslice;
+                            Job->Packets[pi].u.HevcDecode.ReservedHevc[3] = 0ULL;
+                            if (outA != NULL && sub < outA->ContigSliceCount && outA->ContigSlices != NULL) {
+                                PVC7_CONTIG_SLICE sl = &outA->ContigSlices[sub];
+                                LONG64 qSeq = ReadNoFence64(&sl->QueuedDecodeSeq);
+                                if (ReadNoFence64(&sl->CompletedDecodeSeq) >= qSeq) {
+                                    qSeq = InterlockedIncrement64(&Ext->HevcDecodeSeqGen);
+                                    (VOID)InterlockedExchange64(&sl->QueuedDecodeSeq, qSeq);
+                                }
+                                Job->Packets[pi].u.HevcDecode.ReservedHevc[3] = (ULONGLONG)qSeq;
+                            }
+                        }
+                    }
+                    KeReleaseSpinLock(&Ext->HevcAllocLock, seqIrql);
                     return;
                 }
             }
@@ -3454,11 +3608,22 @@ Vc7Node1DpcProcessInner(
         /* 1. Process any pending Phase-2 & Phase-1 IRQ completions (2-stage ping-pong pipeline) */
         irqBits = InterlockedExchange(&Ext->PendingHevcIrq, 0L);
         if (irqBits != 0L) {
+            ULONG p2DoneSlot   = 0UL;
+            ULONG p2DoneSub    = 0UL;
+            LONG64 p2DoneSeq   = 0LL;
+            ULONG p1ErrSlot    = 0UL;
+            ULONG p1ErrSub     = 0UL;
+            LONG64 p1ErrSeq    = 0LL;
+
             /* 1a. Retire Phase-2 reconstruction first so any blocked SignalFence or ready P1 unblocks immediately */
             if ((irqBits & (LONG)HEVC_INTC_P2_PEND) != 0L && Ext->Node1P2Active) {
                 ULONG ctbDone = Vc7MmioRead32NoFence(Ext, Vc7MmioHevcDec, HEVC_P2_STATUS_CTB);
                 Ext->Node1LastCtbCount = ctbDone;
                 Ext->Node1P2Active     = FALSE;
+                p2DoneSlot             = Ext->Node1P2OutSlot;
+                p2DoneSub              = Ext->Node1P2OutSubslice;
+                p2DoneSeq              = Ext->Node1P2DecodeSeq;
+                Ext->Node1P2OutSlot    = 0UL;
                 Vc7Node1SyncActiveHwLocked(Ext);
                 (VOID)InterlockedIncrement64(&Ext->Node1FramesDecoded);
                 if (Ext->Node1JobRunning) {
@@ -3488,6 +3653,9 @@ Vc7Node1DpcProcessInner(
                                 p1Job->RetriedScratchGrow = TRUE;
                                 p1Job->Stage              = Vc7Node1StageWaitWork;
                                 KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+                                if (p2DoneSlot != 0UL) {
+                                    Vc7Node1RetireSliceDecode(Ext, p2DoneSlot, p2DoneSub, p2DoneSeq);
+                                }
                                 Vc7Node1QueueWork(Ext, VC7_HEVC_WORK_GROW_SCRATCH);
                                 return;
                             }
@@ -3498,6 +3666,9 @@ Vc7Node1DpcProcessInner(
                             p1Job->Stage          = Vc7Node1StageIdle;
                         } else {
                             (VOID)InterlockedIncrement64(&Ext->Node1Phase1Errors);
+                            p1ErrSlot = p1Job->OutAllocSlot;
+                            p1ErrSub  = p1Job->OutSubslice;
+                            p1ErrSeq  = p1Job->DecodeSeq;
                             p1Job->CurrentPacketIdx++;
                             p1Job->Stage = Vc7Node1StageIdle;
                         }
@@ -3505,12 +3676,18 @@ Vc7Node1DpcProcessInner(
                         /* Phase-1 succeeded & Phase-2 is free: kick Phase-2 outside Node1Lock, then loop to retire */
                         VC7_NODE1_P2_SNAP p2Snap;
                         Vc7Node1CaptureP2Snap(p1Job, &p2Snap);
-                        Ext->Node1P2Active     = TRUE;
-                        Ext->Node1P2ScratchIdx = p2Snap.ScratchIdx;
+                        Ext->Node1P2Active      = TRUE;
+                        Ext->Node1P2ScratchIdx  = p2Snap.ScratchIdx;
+                        Ext->Node1P2OutSlot     = p2Snap.OutAllocSlot;
+                        Ext->Node1P2OutSubslice = p2Snap.OutSubslice;
+                        Ext->Node1P2DecodeSeq   = p2Snap.DecodeSeq;
                         Vc7Node1SyncActiveHwLocked(Ext);
                         p1Job->CurrentPacketIdx++;
                         p1Job->Stage = Vc7Node1StageIdle;
                         KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+                        if (p2DoneSlot != 0UL) {
+                            Vc7Node1RetireSliceDecode(Ext, p2DoneSlot, p2DoneSub, p2DoneSeq);
+                        }
                         Vc7Node1KickPhase2Hw(Ext, &p2Snap);
                         continue;
                     } else {
@@ -3518,6 +3695,17 @@ Vc7Node1DpcProcessInner(
                         p1Job->Stage = Vc7Node1StageP1DoneWaitP2;
                     }
                 }
+            }
+
+            if (p2DoneSlot != 0UL || p1ErrSlot != 0UL) {
+                KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+                if (p2DoneSlot != 0UL) {
+                    Vc7Node1RetireSliceDecode(Ext, p2DoneSlot, p2DoneSub, p2DoneSeq);
+                }
+                if (p1ErrSlot != 0UL) {
+                    Vc7Node1RetireSliceDecode(Ext, p1ErrSlot, p1ErrSub, p1ErrSeq);
+                }
+                continue;
             }
         }
 
@@ -3702,8 +3890,11 @@ Vc7Node1DpcProcessInner(
                 {
                     VC7_NODE1_P2_SNAP p2Snap;
                     Vc7Node1CaptureP2Snap(cur, &p2Snap);
-                    Ext->Node1P2Active     = TRUE;
-                    Ext->Node1P2ScratchIdx = p2Snap.ScratchIdx;
+                    Ext->Node1P2Active      = TRUE;
+                    Ext->Node1P2ScratchIdx  = p2Snap.ScratchIdx;
+                    Ext->Node1P2OutSlot     = p2Snap.OutAllocSlot;
+                    Ext->Node1P2OutSubslice = p2Snap.OutSubslice;
+                    Ext->Node1P2DecodeSeq   = p2Snap.DecodeSeq;
                     Vc7Node1SyncActiveHwLocked(Ext);
                     cur->CurrentPacketIdx++;
                     cur->Stage = Vc7Node1StageIdle;
@@ -3881,6 +4072,15 @@ Vc7Node1DpcProcessInner(
                     KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
                     continue;
                 }
+                job->Stage = Vc7Node1StagePrep;
+                KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+                Vc7Node1RetireJobDecodes(Ext, job);
+                KeAcquireSpinLock(&Ext->Node1Lock, &oldIrql);
+                if (!job->InUse || job->IsAborted || job->Stage != Vc7Node1StagePrep) {
+                    KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+                    return;
+                }
+                job->Stage = Vc7Node1StageIdle;
                 while (job->CurrentPacketIdx < job->PacketCount) {
                     VC7_CMD_PACKET fpkt = job->Packets[job->CurrentPacketIdx];
                     job->CurrentPacketIdx++;
@@ -4250,7 +4450,12 @@ Vc7Node1ValidateSubmit(
                         BOOLEAN claimedPicScratch = FALSE;
                         BOOLEAN heapPic = FALSE;
 
-                        if (pdBytes < sizeof(VC7_HEVC_PIC_DESC) || (SIZE_T)pdBytes > maxPd ||
+                        /* Sanitize KMD-internal ReservedHevc[3] scratch and reject non-zero ReservedHevc[0..2] */
+                        pkts[i].u.HevcDecode.ReservedHevc[3] = 0ULL;
+                        if (p->u.HevcDecode.ReservedHevc[0] != 0ULL ||
+                            p->u.HevcDecode.ReservedHevc[1] != 0ULL ||
+                            p->u.HevcDecode.ReservedHevc[2] != 0ULL ||
+                            pdBytes < sizeof(VC7_HEVC_PIC_DESC) || (SIZE_T)pdBytes > maxPd ||
                             bsBytes == 0UL || bsBytes > (ULONG)VC7_HEVC_BS_MAX_BYTES ||
                             p->u.HevcDecode.PicDescGpuVa < VC7_USER_GPU_VA_MIN ||
                             p->u.HevcDecode.PicDescGpuVa >= VC7_USER_GPU_VA_LIMIT ||
@@ -4413,17 +4618,48 @@ Vc7Node1ValidateSubmit(
             }
 
             if (NT_SUCCESS(st)) {
-                /* Cache validated packets in ctx->ValidDigests for O(1) SubmitCommandVirtual */
+                /* Stamp monotonic per-slice QueuedDecodeSeq so Node 0 DetileBind awaits Phase-2 without user CPU spin */
+                {
+                    KIRQL seqIrql;
+                    PVC7_PROCESS_CTX seqProc = (ctx->Process != NULL)
+                                                   ? ctx->Process
+                                                   : ((ctx->Device != NULL) ? ctx->Device->Process : NULL);
+                    HANDLE seqPid = PsGetCurrentProcessId();
+                    KeAcquireSpinLock(&Ext->HevcAllocLock, &seqIrql);
+                    for (ULONG pi = 0UL; pi < hdr.PacketCount; pi++) {
+                        if (pkts[pi].Opcode == Vc7CmdHevcDecode) {
+                            PVC7_ALLOCATION outA = Vc7Node1FindAllocLocked(
+                                Ext,
+                                pkts[pi].u.HevcDecode.OutputAllocSlot,
+                                seqProc,
+                                seqPid
+                            );
+                            ULONG sub = pkts[pi].u.HevcDecode.OutputSubslice;
+                            if (outA != NULL && sub < outA->ContigSliceCount && outA->ContigSlices != NULL) {
+                                LONG64 dSeq = InterlockedIncrement64(&Ext->HevcDecodeSeqGen);
+                                (VOID)InterlockedExchange64(&outA->ContigSlices[sub].QueuedDecodeSeq, dSeq);
+                                pkts[pi].u.HevcDecode.ReservedHevc[3] = (ULONGLONG)dSeq;
+                            }
+                        }
+                    }
+                    KeReleaseSpinLock(&Ext->HevcAllocLock, seqIrql);
+                }
+
+                /* Cache validated packets in ctx->ValidDigests for O(1) SubmitCommandVirtual.
+                 * Note: Vc7Node1ValidateSubmit NEVER short-circuits validation on ValidDigests;
+                 * every submission validates afresh and stamps a fresh monotonic QueuedDecodeSeq
+                 * into pkts[pi].u.HevcDecode.ReservedHevc[3], and Vc7Node1SubmitVirtual consumes
+                 * each ValidDigests entry at most once (HasCachedPkts = FALSE) in FIFO Seq order. */
                 ULONGLONG cmdsVa = Args->Commands;
                 ULONG cmdLen     = Args->CommandLength;
-                LONG unmapGenNow = ReadAcquire(&Ext->MmuUnmapGen);
+                LONG unmapGenNow = Vc7Node1ReadContextUnmapGen(Ext, ctx);
                 PVC7_CMD_PACKET heapCopy = NULL;
                 PVC7_CMD_PACKET oldHeapToFree = NULL;
-                if (ctx->Process != NULL) {
-                    unmapGenNow = (LONG)((ULONG)unmapGenNow + (ULONG)ReadAcquire(&ctx->Process->Generation));
-                } else if (ctx->Device != NULL && ctx->Device->Process != NULL) {
-                    unmapGenNow = (LONG)((ULONG)unmapGenNow + (ULONG)ReadAcquire(&ctx->Device->Process->Generation));
-                }
+                ULONG evictedSlot   = 0UL;
+                ULONG evictedSub    = 0UL;
+                LONG64 evictedSeq   = 0LL;
+                BOOLEAN gotDigestLock = FALSE;
+
                 if (hdr.PacketCount > VC7_SUBMIT_INLINE_PKTS) {
                     heapCopy = (PVC7_CMD_PACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, pktBytes, VC7_POOL_TAG);
                     if (heapCopy != NULL) {
@@ -4435,8 +4671,34 @@ Vc7Node1ValidateSubmit(
                     ctx->PktValidCacheRootPd   = rootPdPhys;
                     ctx->PktValidCache         = validCache;
                 }
-                if (InterlockedCompareExchange(&ctx->DigestBusy, 1L, 0L) == 0L) {
+                for (ULONG sp = 0UL; sp < 64UL; sp++) {
+                    if (InterlockedCompareExchange(&ctx->DigestBusy, 1L, 0L) == 0L) {
+                        gotDigestLock = TRUE;
+                        break;
+                    }
+                    YieldProcessor();
+                }
+                if (gotDigestLock) {
                     ULONG slot = ctx->ValidDigestCursor % VC7_VALID_DIGEST_SLOTS;
+                    if (ctx->ValidDigests[slot].HasCachedPkts) {
+                        /* If an older validated submission was aborted before SubmitVirtual consumed it,
+                         * capture its stranded sequence so Node 0 DetileBind cannot stall on it. */
+                        ULONG evCnt = ctx->ValidDigests[slot].CachedPktCount;
+                        const VC7_CMD_PACKET *evPkts = (evCnt <= VC7_SUBMIT_INLINE_PKTS)
+                                                           ? ctx->ValidDigests[slot].CachedPkts
+                                                           : ctx->ValidDigests[slot].HeapPkts;
+                        if (evPkts != NULL && evCnt <= VC7_CMD_MAX_PACKETS) {
+                            for (ULONG ei = 0UL; ei < evCnt; ei++) {
+                                if (evPkts[ei].Opcode == Vc7CmdHevcDecode &&
+                                    evPkts[ei].u.HevcDecode.OutputAllocSlot != 0UL &&
+                                    evPkts[ei].u.HevcDecode.ReservedHevc[3] != 0ULL) {
+                                    evictedSlot = evPkts[ei].u.HevcDecode.OutputAllocSlot;
+                                    evictedSub  = evPkts[ei].u.HevcDecode.OutputSubslice;
+                                    evictedSeq  = (LONG64)evPkts[ei].u.HevcDecode.ReservedHevc[3];
+                                }
+                            }
+                        }
+                    }
                     oldHeapToFree = ctx->ValidDigests[slot].HeapPkts;
                     ctx->ValidDigests[slot].HeapPkts      = NULL;
                     {
@@ -4458,7 +4720,7 @@ Vc7Node1ValidateSubmit(
                     ctx->ValidDigestSeq++;
                     ctx->ValidDigests[slot].CommandsVa    = cmdsVa;
                     ctx->ValidDigests[slot].CommandLength = cmdLen;
-                    ctx->ValidDigests[slot].MmuUnmapGen   = ReadAcquire(&Ext->MmuUnmapGen);
+                    ctx->ValidDigests[slot].MmuUnmapGen   = unmapGenNow;
                     ctx->ValidDigests[slot].Seq           = ctx->ValidDigestSeq;
                     if (hdr.PacketCount <= VC7_SUBMIT_INLINE_PKTS) {
                         RtlCopyMemory(ctx->ValidDigests[slot].CachedPkts, pkts, pktBytes);
@@ -4474,6 +4736,21 @@ Vc7Node1ValidateSubmit(
                         ctx->ValidDigests[slot].HasCachedPkts  = FALSE;
                     }
                     (VOID)InterlockedExchange(&ctx->DigestBusy, 0L);
+                }
+                if (evictedSlot != 0UL && evictedSeq > 0LL) {
+                    KIRQL evIrql;
+                    KeAcquireSpinLock(&Ext->HevcAllocLock, &evIrql);
+                    {
+                        PVC7_ALLOCATION evA = Vc7Node1FindAllocAnyLocked(Ext, evictedSlot);
+                        if (evA != NULL && evictedSub < evA->ContigSliceCount && evA->ContigSlices != NULL) {
+                            PVC7_CONTIG_SLICE evSl = &evA->ContigSlices[evictedSub];
+                            if (ReadNoFence64(&evSl->QueuedDecodeSeq) == evictedSeq &&
+                                evictedSeq > ReadNoFence64(&evSl->CompletedDecodeSeq)) {
+                                (VOID)InterlockedExchange64(&evSl->CompletedDecodeSeq, evictedSeq);
+                            }
+                        }
+                    }
+                    KeReleaseSpinLock(&Ext->HevcAllocLock, evIrql);
                 }
                 if (oldHeapToFree != NULL) {
                     ExFreePoolWithTag(oldHeapToFree, VC7_POOL_TAG);
@@ -4580,6 +4857,9 @@ Vc7Node1SubmitVirtual(
     dstJob->PacketCount        = 0UL;
     dstJob->CurrentPacketIdx   = 0UL;
     dstJob->Stage              = Vc7Node1StageIdle;
+    dstJob->OutAllocSlot       = 0UL;
+    dstJob->OutSubslice        = 0UL;
+    dstJob->DecodeSeq          = 0LL;
 
     if (Submit->DmaBufferSize == 0UL) {
         dstJob->Packets[0].Opcode    = Vc7CmdNop;
@@ -4626,30 +4906,36 @@ Vc7Node1SubmitVirtual(
         }
     } else {
         BOOLEAN hitInline = FALSE;
+        LONG curUnmapGen  = Vc7Node1ReadContextUnmapGen(Ext, ctx);
         if (ctx != NULL && InterlockedCompareExchange(&ctx->DigestBusy, 1L, 0L) == 0L) {
-            VC7_VALID_DIGEST_ENTRY *bestVe = NULL;
-            for (ULONG s = 0UL; s < VC7_VALID_DIGEST_SLOTS; s++) {
-                VC7_VALID_DIGEST_ENTRY *ve = &ctx->ValidDigests[s];
-                if (ve->HasCachedPkts &&
-                    ve->CachedPktCount > 0UL &&
-                    ve->CachedPktCount <= VC7_CMD_MAX_PACKETS &&
-                    (ve->CachedPktCount <= VC7_SUBMIT_INLINE_PKTS || ve->HeapPkts != NULL) &&
-                    ve->CommandsVa == Submit->DmaBufferVirtualAddress &&
-                    ve->CommandLength == Submit->DmaBufferSize) {
-                    if (bestVe == NULL || (LONG)(ve->Seq - bestVe->Seq) < 0L) {
-                        bestVe = ve;
+            if (Vc7Node1ReadContextUnmapGen(Ext, ctx) == curUnmapGen) {
+                VC7_VALID_DIGEST_ENTRY *bestVe = NULL;
+                for (ULONG s = 0UL; s < VC7_VALID_DIGEST_SLOTS; s++) {
+                    VC7_VALID_DIGEST_ENTRY *ve = &ctx->ValidDigests[s];
+                    if (ve->HasCachedPkts &&
+                        ve->CachedPktCount > 0UL &&
+                        ve->CachedPktCount <= VC7_CMD_MAX_PACKETS &&
+                        (ve->CachedPktCount <= VC7_SUBMIT_INLINE_PKTS || ve->HeapPkts != NULL) &&
+                        ve->MmuUnmapGen == curUnmapGen &&
+                        ve->CommandsVa == Submit->DmaBufferVirtualAddress &&
+                        ve->CommandLength == Submit->DmaBufferSize) {
+                        if (bestVe == NULL || (LONG)(ve->Seq - bestVe->Seq) < 0L) {
+                            bestVe = ve;
+                        }
                     }
                 }
-            }
-            if (bestVe != NULL) {
-                ULONG cnt = bestVe->CachedPktCount;
-                const VC7_CMD_PACKET *srcPkts = (cnt <= VC7_SUBMIT_INLINE_PKTS)
-                                                    ? bestVe->CachedPkts
-                                                    : bestVe->HeapPkts;
-                RtlCopyMemory(dstJob->Packets, srcPkts, (SIZE_T)cnt * sizeof(VC7_CMD_PACKET));
-                bestVe->HasCachedPkts = FALSE;
-                dstJob->PacketCount   = cnt;
-                hitInline             = TRUE;
+                if (bestVe != NULL) {
+                    ULONG cnt = bestVe->CachedPktCount;
+                    const VC7_CMD_PACKET *srcPkts = (cnt <= VC7_SUBMIT_INLINE_PKTS)
+                                                        ? bestVe->CachedPkts
+                                                        : bestVe->HeapPkts;
+                    RtlCopyMemory(dstJob->Packets, srcPkts, (SIZE_T)cnt * sizeof(VC7_CMD_PACKET));
+                    bestVe->HasCachedPkts = FALSE;
+                    if (Vc7Node1ReadContextUnmapGen(Ext, ctx) == curUnmapGen) {
+                        dstJob->PacketCount = cnt;
+                        hitInline           = TRUE;
+                    }
+                }
             }
             (VOID)InterlockedExchange(&ctx->DigestBusy, 0L);
         }
@@ -4812,6 +5098,9 @@ Vc7Node1ResetEngine(
     Ext->Node1P1RingSlot              = 0UL;
     Ext->Node1P2ScratchIdx            = 0UL;
     Ext->Node1NextScratchIdx          = 0UL;
+    Ext->Node1P2OutSlot               = 0UL;
+    Ext->Node1P2OutSubslice           = 0UL;
+    Ext->Node1P2DecodeSeq             = 0LL;
     Ext->Node1PendingNotifyCompleted  = FALSE;
     Ext->Node1PendingCompletedFenceId = 0U;
     Ext->Node1PendingNotifyFaulted   = FALSE;
@@ -4829,6 +5118,24 @@ Vc7Node1ResetEngine(
     Ext->Node1LastSubmittedFence = abortedFence;
     Ext->Node1LastCompletedFence = abortedFence;
     KeReleaseSpinLock(&Ext->Node1Lock, oldIrql);
+
+    /* Drain any queued per-slice decode sequence gates so Node 0 DetileBind never stalls across reset */
+    KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
+    if (Ext->HevcAllocList.Flink != NULL) {
+        for (PLIST_ENTRY le = Ext->HevcAllocList.Flink; le != &Ext->HevcAllocList; le = le->Flink) {
+            PVC7_ALLOCATION a = CONTAINING_RECORD(le, VC7_ALLOCATION, HevcAllocLink);
+            if (a->ContigSlices != NULL) {
+                for (ULONG s = 0UL; s < a->ContigSliceCount; s++) {
+                    a->ContigSlices[s].CompletedDecodeSeq = a->ContigSlices[s].QueuedDecodeSeq;
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
+    if (InterlockedExchange(&Ext->Node0WaitHevc, 0L) != 0L &&
+        Ext->Node0Ready && Ext->Started && !Ext->Removing) {
+        Vc7Node0RequestKick(Ext);
+    }
 
     (VOID)InterlockedExchange(&Ext->Node1InReset, 0L);
     if (Ext->Started && !Ext->Removing &&

@@ -73,9 +73,10 @@ Vc7Node0NotifySyncCallback(
     return TRUE;
 }
 
-static VOID
+_Use_decl_annotations_
+VOID
 Vc7Node0RequestKick(
-    _Inout_ PVC7_DEVICE_EXTENSION Ext
+    PVC7_DEVICE_EXTENSION Ext
 )
 {
     if (InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L) {
@@ -231,9 +232,22 @@ Vc7PumpDxgkNotify(
                 LONG bit = (vt == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
                 if ((vsFlags & bit) != 0L &&
                     (InterlockedAnd(&Ext->PendingNotifyFlags, ~bit) & bit) != 0L) {
+                    (VOID)InterlockedExchange(&Ext->Targets[vt].UpdatesSinceVsync, 0L);
                     if (Ext->OsVsyncInterruptEnabled && Ext->DesiredPvVsync[vt]) {
                         if (Ext->PendingVsyncUseMpo2[vt]) {
                             ULONG cnt = Ext->PendingMpoVsyncCount[vt];
+                            ULONGLONG vsyncOsQpc = Ext->PendingVsyncQpc[vt];
+                            if (vsyncOsQpc == 0ULL) {
+                                ULONGLONG isrCnt   = (ULONGLONG)ReadNoFence64(&Ext->PendingVsyncCntpct[vt]);
+                                ULONGLONG curCnt   = Vc7ReadCntpct();
+                                ULONGLONG curOsQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+                                ULONGLONG lag      = (isrCnt != 0ULL && curCnt > isrCnt &&
+                                                      Ext->QpcFrequency > 0ULL &&
+                                                      (curCnt - isrCnt) < Ext->QpcFrequency)
+                                                         ? (curCnt - isrCnt)
+                                                         : 0ULL;
+                                vsyncOsQpc = (curOsQpc > lag) ? (curOsQpc - lag) : curOsQpc;
+                            }
                             if (cnt == 0UL || cnt > VC7_MPO_MAX_PLANES) {
                                 cnt = 1UL;
                                 Ext->ActiveMpoVsyncInfo[vt][0].LayerIndex  = 0UL;
@@ -251,10 +265,7 @@ Vc7PumpDxgkNotify(
                                 &Ext->ActiveMpoVsyncInfo[vt][0];
                             notify.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
                                 (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
-                            notify.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
-                                (Ext->PendingVsyncQpc[vt] != 0ULL)
-                                    ? Ext->PendingVsyncQpc[vt]
-                                    : (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+                            notify.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = vsyncOsQpc;
                             notify.Flags.ValidPhysicalAdapterMask = 1U;
                         } else {
                             notify.InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -855,7 +866,6 @@ Vc7Node0HandleCoreInterrupt(
             *OutQueueDpc = TRUE;
         }
     }
-    __dmb(_ARM64_BARRIER_OSH);
 
     if ((coreSts & (V3D_CTL_INT_FLDONE | V3D_CTL_INT_FRDONE | V3D_CTL_INT_CSDDONE_V71)) != 0) {
         if ((coreSts & V3D_CTL_INT_OUTOMEM) == 0) {
@@ -940,7 +950,6 @@ Vc7Node0HandleHubInterrupt(
         (VOID)InterlockedOr(&Ext->PendingV3dFault, (LONG)hubSts);
         *OutQueueDpc = TRUE;
     }
-    __dmb(_ARM64_BARRIER_OSH);
 
     if ((hubSts & V3D_HUB_INT_TFUC) != 0) {
         (VOID)InterlockedCompareExchange(&Ext->Node0ActiveHw, VC7_NODE0_HW_NONE, VC7_NODE0_HW_HUB);
@@ -1733,6 +1742,14 @@ Vc7Node0DpcProcess(
                 }
 
                 if (pkt.Opcode == Vc7CmdHevcDetileBind) {
+                    if ((pkt.u.HevcDetileBind.BindFlags & VC7_HEVC_BIND_FLAG_UNBIND) == 0UL &&
+                        Vc7Node1ShouldDeferDetileBind(Ext, &pkt, &job->FirstDeferQpc)) {
+                        Ext->Node0JobRunning = FALSE;
+                        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                        yieldedToDpc = TRUE;
+                        break;
+                    }
+                    job->FirstDeferQpc.QuadPart = 0LL;
                     if (rootPd != 0ULL) {
                         const VC7_PROCESS_CTX *ownerProc = job->OwnerProcess;
                         HANDLE ownerPid                  = job->OwnerProcessId;
@@ -2644,9 +2661,9 @@ Vc7Node0SubmitVirtual(
     dstJob->OwnerProcessId      = (dstJob->OwnerProcess != NULL && dstJob->OwnerProcess->ProcessId != NULL)
                                       ? dstJob->OwnerProcess->ProcessId
                                       : (!atDpc ? PsGetCurrentProcessId() : NULL);
-    dstJob->CurrentPacketIdx    = 0;
-    dstJob->Stage               = Vc7StageIdle;
-    dstJob->SubmitQpc.QuadPart  = 0LL;
+    dstJob->CurrentPacketIdx       = 0;
+    dstJob->Stage                  = Vc7StageIdle;
+    dstJob->FirstDeferQpc.QuadPart = 0LL;
 
     if (Submit->DmaBufferSize == 0UL || (isPaging && !isKernelBuf)) {
         dstJob->DeferredFetch        = FALSE;

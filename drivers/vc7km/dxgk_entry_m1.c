@@ -300,6 +300,50 @@ Vc7RecomputeDesiredVsync(
     Ext->OsVsyncInterruptEnabled = (Ext->DesiredPvVsync[0] || Ext->DesiredPvVsync[1]) ? TRUE : FALSE;
 }
 
+static ULONGLONG
+Vc7ResolveTargetPeriodQpc(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG TargetId
+)
+{
+    ULONGLONG qpcFreq;
+    const VC7_DISPLAY_TIMING *tm;
+    ULONGLONG est;
+
+    if (Ext == NULL || TargetId >= VC7_MAX_DISPLAY_TARGETS) {
+        return 0ULL;
+    }
+
+    qpcFreq = (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
+    tm      = &Ext->Targets[TargetId].ActiveTiming;
+    est     = Ext->PvPeriodEstQpc[TargetId];
+
+    if (tm->PixelClockHz > 0UL && tm->HTotal > 0UL && tm->VTotal > 0UL) {
+        ULONGLONG framePixels = (ULONGLONG)tm->HTotal * (ULONGLONG)tm->VTotal;
+        ULONGLONG fromTiming  = (qpcFreq * framePixels) / (ULONGLONG)tm->PixelClockHz;
+        if (fromTiming > 0ULL) {
+            if (est == 0ULL) {
+                Ext->PvPeriodEstQpc[TargetId] = fromTiming;
+            }
+            return fromTiming;
+        }
+    }
+    if (tm->VSyncFreqNum > 0UL && tm->VSyncFreqDen > 0UL) {
+        ULONGLONG fromHz = (qpcFreq * (ULONGLONG)tm->VSyncFreqDen) / (ULONGLONG)tm->VSyncFreqNum;
+        if (fromHz > 0ULL) {
+            if (est == 0ULL) {
+                Ext->PvPeriodEstQpc[TargetId] = fromHz;
+            }
+            return fromHz;
+        }
+    }
+    if (est == 0ULL) {
+        est = qpcFreq / 60ULL;
+        Ext->PvPeriodEstQpc[TargetId] = est;
+    }
+    return est;
+}
+
 _Use_decl_annotations_
 VOID
 Vc7SyncVsyncHwAndTimer(
@@ -317,19 +361,43 @@ Vc7SyncVsyncHwAndTimer(
     KeAcquireSpinLock(&Ext->SynthVsyncLock, &oldIrql);
     Vc7RecomputeDesiredVsync(Ext);
 
-    for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
-        BOOLEAN want = (Ext->Started && !Ext->Removing && Ext->DesiredPvVsync[t]) ? TRUE : FALSE;
-        BOOLEAN hwPv = (want && Ext->Targets[t].PoweredOn) ? TRUE : FALSE;
-        Vc7PvSetVsyncInterrupt(Ext, t, hwPv);
-        if (want && !Ext->Targets[t].PoweredOn) {
-            const VC7_DISPLAY_TIMING *tm = &Ext->Targets[t].ActiveTiming;
-            synthMask |= (LONG)(1UL << t);
-            if (tm->PixelClockHz > 0UL && tm->HTotal > 0UL && tm->VTotal > 0UL) {
-                ULONGLONG framePx = (ULONGLONG)tm->HTotal * (ULONGLONG)tm->VTotal;
-                LONGLONG p = (LONGLONG)((10000000ULL * framePx + (tm->PixelClockHz / 2UL)) /
-                                        (ULONGLONG)tm->PixelClockHz);
-                if (p >= 83333LL && p <= 333333LL && (synthMask == (LONG)(1UL << t) || p < period100ns)) {
-                    period100ns = p;
+    {
+        BOOLEAN want0 = (Ext->Started && !Ext->Removing && Ext->DesiredPvVsync[0]) ? TRUE : FALSE;
+        BOOLEAN want1 = (Ext->Started && !Ext->Removing && Ext->DesiredPvVsync[1]) ? TRUE : FALSE;
+        BOOLEAN hwPv0 = (want0 && Ext->Targets[0].PoweredOn) ? TRUE : FALSE;
+        BOOLEAN hwPv1 = (want1 && Ext->Targets[1].PoweredOn) ? TRUE : FALSE;
+        ULONGLONG per0 = Vc7ResolveTargetPeriodQpc(Ext, 0UL);
+        ULONGLONG per1 = Vc7ResolveTargetPeriodQpc(Ext, 1UL);
+
+        /* Unmask HVS6 DISP_INTC ch0-eof (Target 0) and ch1-eof (Target 1) independently per active
+         * target: a single 0.35 us 32-bit AXI read of L2_2711_CPU_STATUS covers both bits without
+         * coupling independent dual-60Hz or 59.94/60 Hz extended-desktop refresh phases. */
+        Vc7PvSetVsyncInterrupt(Ext, 0UL, hwPv0);
+        Vc7PvSetVsyncInterrupt(Ext, 1UL, hwPv1);
+        if (hwPv0 && hwPv1) {
+            ULONGLONG b0 = (Ext->PvRawVsyncQpc[0] != 0ULL) ? Ext->PvRawVsyncQpc[0] : Ext->PvLastVsyncQpc[0];
+            ULONGLONG b1 = (Ext->PvRawVsyncQpc[1] != 0ULL) ? Ext->PvRawVsyncQpc[1] : Ext->PvLastVsyncQpc[1];
+            if (b0 != 0ULL && b1 != 0ULL && per0 > 0ULL && per1 > 0ULL) {
+                Ext->PvNextTargetHint = ((b1 + per1) < (b0 + per0)) ? 1UL : 0UL;
+            }
+        } else if (hwPv1) {
+            Ext->PvNextTargetHint = 1UL;
+        } else {
+            Ext->PvNextTargetHint = 0UL;
+        }
+
+        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+            BOOLEAN want = (t == 0UL) ? want0 : want1;
+            if (want && !Ext->Targets[t].PoweredOn) {
+                const VC7_DISPLAY_TIMING *tm = &Ext->Targets[t].ActiveTiming;
+                synthMask |= (LONG)(1UL << t);
+                if (tm->PixelClockHz > 0UL && tm->HTotal > 0UL && tm->VTotal > 0UL) {
+                    ULONGLONG framePx = (ULONGLONG)tm->HTotal * (ULONGLONG)tm->VTotal;
+                    LONGLONG p = (LONGLONG)((10000000ULL * framePx + (tm->PixelClockHz / 2UL)) /
+                                            (ULONGLONG)tm->PixelClockHz);
+                    if (p >= 83333LL && p <= 333333LL && (synthMask == (LONG)(1UL << t) || p < period100ns)) {
+                        period100ns = p;
+                    }
                 }
             }
         }
@@ -988,7 +1056,9 @@ Vc7AddDevice(
     {
         LARGE_INTEGER qpcFreq = { 0 };
         (VOID)KeQueryPerformanceCounter(&qpcFreq);
-        ext->QpcFrequency = (qpcFreq.QuadPart > 0) ? (ULONGLONG)qpcFreq.QuadPart : 54000000ULL;
+        ext->QpcFrequency   = (qpcFreq.QuadPart > 0) ? (ULONGLONG)qpcFreq.QuadPart : 54000000ULL;
+        ext->PvPeriodMinQpc = ext->QpcFrequency / 130ULL;
+        ext->PvPeriodMaxQpc = ext->QpcFrequency / 20ULL;
         for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
             ext->PvPeriodEstQpc[t] = ext->QpcFrequency / 60ULL;
         }
@@ -1151,10 +1221,9 @@ Vc7StartDevice(
         RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
         RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
         RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
-        ext->Targets[s].HwPostedValid       = FALSE;
-        ext->Targets[s].HwPostedMpoFlipMode = FALSE;
-        RtlZeroMemory(ext->Targets[s].HwPostedPresentId, sizeof(ext->Targets[s].HwPostedPresentId));
-        RtlZeroMemory(ext->Targets[s].HwPostedLayerSeen, sizeof(ext->Targets[s].HwPostedLayerSeen));
+        RtlZeroMemory(&ext->TargetHwPosted[s], sizeof(ext->TargetHwPosted[s]));
+        WriteNoFence64(&ext->PendingVsyncCntpct[s], 0LL);
+        ext->PendingVsyncQpc[s]      = 0ULL;
         ext->PendingVsyncUseMpo2[s]  = FALSE;
         ext->PendingMpoVsyncCount[s] = 0UL;
     }
@@ -1205,9 +1274,14 @@ Vc7StartDevice(
     /* Ensure VPU display & M2MC clocks are ungated before reading HVS6/PV registers (safe on 0-HDMI cold boot) */
     (VOID)Vc7MboxConfigureDisplayClocks(ext, 148500000UL, &ext->HsmClockHz);
 
-    /* Re-verify display L2 interrupt masks after mapping */
+    /* Re-verify display L2 interrupt masks after mapping; keep 27 MHz PV0/PV1 IRQs permanently masked */
+    (VOID)InterlockedExchange(&ext->DispEofUnmaskedBits, 0L);
     Vc7MmioWrite32(ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_SET, 0xFFFFFFFFUL);
     Vc7MmioWrite32(ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, 0xFFFFFFFFUL);
+    Vc7MmioWrite32(ext, Vc7MmioPv0, PV_INTEN, 0);
+    Vc7MmioWrite32(ext, Vc7MmioPv0, PV_INTSTAT, 0xFFFFFFFFUL);
+    Vc7MmioWrite32(ext, Vc7MmioPv1, PV_INTEN, 0);
+    Vc7MmioWrite32(ext, Vc7MmioPv1, PV_INTSTAT, 0xFFFFFFFFUL);
     Vc7PvSetVsyncInterrupt(ext, 0, FALSE);
     Vc7PvSetVsyncInterrupt(ext, 1, FALSE);
     Vc7AonSetHpdInterrupt(ext, FALSE);
@@ -1473,7 +1547,7 @@ Vc7StopDevice(
             (VOID)KeDeregisterBugCheckCallback(&ext->BugCheckRecord);
             ext->BugCheckRegistered = FALSE;
         }
-        if (hadMmio && ext->Mmio[Vc7MmioPv0].Virt != NULL) {
+        if (hadMmio && ext->Mmio[Vc7MmioDispIntc].Virt != NULL) {
             Vc7PvSetVsyncInterrupt(ext, 0, FALSE);
             Vc7PvSetVsyncInterrupt(ext, 1, FALSE);
             Vc7AonSetHpdInterrupt(ext, FALSE);
@@ -1550,175 +1624,266 @@ Vc7DispatchIoRequest(
     return STATUS_NOT_IMPLEMENTED;
 }
 
+static LONG
+Vc7StagePendingVsyncTarget(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG TargetId,
+    _In_ ULONG SourceId,
+    _In_ LONG UnpostedFlipMask,
+    _In_ ULONGLONG NowCntpct
+)
+{
+    const VC7_VSYNC_HW_POSTED *hp;
+    const VC7_SOURCE_STATE *src;
+    BOOLEAN flipUnposted;
+    PHYSICAL_ADDRESS repPhys;
+    BOOLEAN repMpoMode;
+
+    if (TargetId >= VC7_MAX_DISPLAY_TARGETS || SourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return 0L;
+    }
+
+    hp  = &Ext->TargetHwPosted[TargetId];
+    src = &Ext->Sources[SourceId];
+    flipUnposted = ((UnpostedFlipMask & (LONG)(1UL << SourceId)) != 0L && hp->Valid)
+                       ? TRUE
+                       : FALSE;
+    repPhys = flipUnposted
+                  ? hp->PrimarySegOffset
+                  : src->CurrentPrimarySegOffset;
+    repMpoMode = flipUnposted
+                     ? hp->MpoFlipMode
+                     : src->MpoFlipMode;
+
+    Ext->PendingVsyncPhys[TargetId] = repPhys;
+    Ext->PendingVsyncQpc[TargetId]  = 0ULL; /* Resolved from PendingVsyncCntpct in DxgkNotifyDpc */
+    WriteNoFence64(&Ext->PendingVsyncCntpct[TargetId], (LONG64)NowCntpct);
+    if (repMpoMode) {
+        ULONG n = 0UL;
+        for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+            BOOLEAN seen = flipUnposted
+                               ? hp->LayerSeen[l]
+                               : (src->MpoLayerSeen[l] || src->MpoPlanes[l].Enabled);
+            if (seen) {
+                Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
+                Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   =
+                    flipUnposted ? hp->PresentId[l]
+                                 : src->MpoLastPresentId[l];
+                Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                n++;
+            }
+        }
+        if (n == 0UL) {
+            Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
+            Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   =
+                flipUnposted ? hp->PresentId[0]
+                             : src->MpoLastPresentId[0];
+            Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+            n = 1UL;
+        }
+        Ext->PendingMpoVsyncCount[TargetId] = n;
+        Ext->PendingVsyncUseMpo2[TargetId]  = TRUE;
+    } else {
+        Ext->PendingVsyncUseMpo2[TargetId] = FALSE;
+    }
+
+    return (TargetId == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
+}
+
+static VOID
+Vc7UpdateTargetVsyncClockIsr(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG TargetId,
+    _In_ ULONGLONG NowQpc
+)
+{
+    ULONGLONG prev    = Ext->PvLastVsyncQpc[TargetId];
+    ULONGLONG rawPrev = Ext->PvRawVsyncQpc[TargetId];
+    ULONGLONG period  = Ext->PvPeriodEstQpc[TargetId];
+
+    Ext->PvRawVsyncQpc[TargetId] = NowQpc;
+    if (rawPrev != 0ULL && NowQpc > rawPrev) {
+        ULONGLONG delta = NowQpc - rawPrev;
+        if (delta >= Ext->PvPeriodMinQpc && delta <= Ext->PvPeriodMaxQpc) {
+            if (period == 0ULL) {
+                period = delta;
+            } else {
+                ULONGLONG diff = (delta > period) ? (delta - period) : (period - delta);
+                if (diff <= (period >> 3)) {
+                    period = ((period * 15ULL) + delta + 8ULL) >> 4;
+                }
+            }
+            Ext->PvPeriodEstQpc[TargetId] = period;
+        }
+    }
+    if (prev != 0ULL && period > 0ULL && NowQpc > prev &&
+        (NowQpc - prev) <= (period + (period >> 2))) {
+        ULONGLONG gridNext = prev + period;
+        if (NowQpc <= gridNext) {
+            Ext->PvLastVsyncQpc[TargetId] = NowQpc;
+        } else {
+            Ext->PvLastVsyncQpc[TargetId] = gridNext + ((NowQpc - gridNext) >> 5);
+        }
+    } else {
+        Ext->PvLastVsyncQpc[TargetId] = NowQpc;
+    }
+    (VOID)InterlockedIncrement64(&Ext->VsyncCount[TargetId]);
+}
+
 _Success_(return != FALSE)
 _On_failure_(_Post_satisfies_(*OutHasNotify == FALSE && *OutQueueNotifyDpc == FALSE))
 static BOOLEAN
-Vc7PollPvTargetVsyncIsr(
+Vc7PollDispEofVsyncIsr(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
-    _In_ ULONG TargetId,
     _In_ ULONGLONG NowQpc,
     _When_(*OutHasNotify != FALSE, _Out_) DXGKARGCB_NOTIFY_INTERRUPT_DATA *OutNotify,
     _Out_ PBOOLEAN OutHasNotify,
     _Out_ PBOOLEAN OutQueueNotifyDpc
 )
 {
-    VC7_MMIO_SLOT pv = (TargetId == 0UL) ? Vc7MmioPv0 : Vc7MmioPv1;
+    ULONG unmasked;
     ULONG stat;
+    ULONG targetId;
 
     *OutHasNotify      = FALSE;
     *OutQueueNotifyDpc = FALSE;
 
-    stat = Vc7MmioRead32NoFence(Ext, pv, PV_INTSTAT);
-    if ((stat & PV_INT_VFP_START) == 0) {
+    unmasked = (ULONG)ReadNoFence(&Ext->DispEofUnmaskedBits) & VC7_DISP_IRQ_HVS_EOF_MASK;
+    if (unmasked == 0UL || Ext->Mmio[Vc7MmioDispIntc].Virt == NULL) {
         return FALSE;
     }
 
-    Vc7MmioWrite32NoFence(Ext, pv, PV_INTSTAT, PV_INT_VFP_START);
-    __dmb(_ARM64_BARRIER_OSH);
-    Ext->PvNextTargetHint = Ext->PvVsyncEnabled[TargetId ^ 1UL] ? (TargetId ^ 1UL) : TargetId;
-    (VOID)InterlockedExchange(&Ext->Targets[TargetId].UpdatesSinceVsync, 0L);
-    {
-        ULONGLONG prev    = Ext->PvLastVsyncQpc[TargetId];
-        ULONGLONG rawPrev = Ext->PvRawVsyncQpc[TargetId];
-        ULONGLONG period  = Ext->PvPeriodEstQpc[TargetId];
-        Ext->PvRawVsyncQpc[TargetId] = NowQpc;
-        if (rawPrev != 0ULL && NowQpc > rawPrev && Ext->QpcFrequency > 0ULL) {
-            ULONGLONG delta = NowQpc - rawPrev;
-            if (delta >= (Ext->QpcFrequency / 130ULL) && delta <= (Ext->QpcFrequency / 20ULL)) {
-                if (period == 0ULL) {
-                    period = delta;
-                } else {
-                    ULONGLONG diff = (delta > period) ? (delta - period) : (period - delta);
-                    if (diff <= (period >> 3)) {
-                        period = ((period * 15ULL) + delta + 8ULL) >> 4;
-                    }
-                }
-                Ext->PvPeriodEstQpc[TargetId] = period;
-            }
-        }
-        if (prev != 0ULL && period > 0ULL && NowQpc > prev &&
-            (NowQpc - prev) <= (period + (period >> 2))) {
-            ULONGLONG gridNext = prev + period;
-            if (NowQpc <= gridNext) {
-                Ext->PvLastVsyncQpc[TargetId] = NowQpc;
-            } else {
-                Ext->PvLastVsyncQpc[TargetId] = gridNext + ((NowQpc - gridNext) >> 5);
-            }
-        } else {
-            Ext->PvLastVsyncQpc[TargetId] = NowQpc;
-        }
+    __prefetch((const void *)&Ext->PendingNotifyFlags);
+    __prefetch((const void *)&Ext->TargetHwPosted[0]);
+    __prefetch((const void *)&Ext->PendingMpoVsyncInfo[0][0]);
+    __prefetch((const void *)&Ext->Sources[0]);
+
+    /* Single 0.35 us 648 MHz HVS AXI read covers both ch0-eof (bit 2) and ch1-eof (bit 9) */
+    stat = Vc7MmioRead32NoFence(Ext, Vc7MmioDispIntc, L2_2711_CPU_STATUS) & unmasked;
+    if (stat == 0UL) {
+        return FALSE;
     }
-    (VOID)InterlockedIncrement64(&Ext->VsyncCount[TargetId]);
+
+    if (Ext->FullWddmMode && Ext->Node0Ready) {
+        BOOLEAN hit0 = ((stat & VC7_DISP_IRQ_HVS_CH0_EOF) != 0UL) ? TRUE : FALSE;
+        BOOLEAN hit1 = ((stat & VC7_DISP_IRQ_HVS_CH1_EOF) != 0UL) ? TRUE : FALSE;
+        LONG vsMask  = 0L;
+
+        Vc7MmioWrite32NoFence(Ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, stat);
+
+        if (hit0) {
+            Vc7UpdateTargetVsyncClockIsr(Ext, 0UL, NowQpc);
+        }
+        if (hit1) {
+            Vc7UpdateTargetVsyncClockIsr(Ext, 1UL, NowQpc);
+        }
+
+        if (Ext->OsVsyncInterruptEnabled) {
+            LONG unpostedMask = ReadNoFence(&Ext->PendingHvsFlipMask);
+            ULONG mask0       = Ext->Sources[0].AttachedTargetMask;
+            ULONG mask1       = Ext->Sources[1].AttachedTargetMask;
+            if (hit0 && Ext->DesiredPvVsync[0]) {
+                ULONG sid0 = ((mask0 & 1UL) != 0UL)
+                                 ? 0UL
+                                 : (((mask1 & 1UL) != 0UL) ? 1UL : VC7_MAX_DISPLAY_TARGETS);
+                if (sid0 < VC7_MAX_DISPLAY_TARGETS) {
+                    vsMask |= Vc7StagePendingVsyncTarget(Ext, 0UL, sid0, unpostedMask, NowQpc);
+                }
+            }
+            if (hit1 && Ext->DesiredPvVsync[1]) {
+                ULONG sid1 = ((mask0 & 2UL) != 0UL)
+                                 ? 0UL
+                                 : (((mask1 & 2UL) != 0UL) ? 1UL : VC7_MAX_DISPLAY_TARGETS);
+                if (sid1 < VC7_MAX_DISPLAY_TARGETS) {
+                    vsMask |= Vc7StagePendingVsyncTarget(Ext, 1UL, sid1, unpostedMask, NowQpc);
+                }
+            }
+        }
+
+        __dmb(_ARM64_BARRIER_ISHST);
+        if (vsMask != 0L) {
+            (VOID)InterlockedOr(&Ext->PendingNotifyFlags, vsMask);
+            *OutQueueNotifyDpc = TRUE;
+        }
+        return TRUE;
+    }
+
+    targetId = ((stat & VC7_DISP_IRQ_HVS_CH0_EOF) != 0UL) ? 0UL : 1UL;
+    Vc7MmioWrite32NoFence(
+        Ext,
+        Vc7MmioDispIntc,
+        L2_2711_CPU_CLEAR,
+        (targetId == 0UL) ? VC7_DISP_IRQ_HVS_CH0_EOF : VC7_DISP_IRQ_HVS_CH1_EOF
+    );
+    Vc7UpdateTargetVsyncClockIsr(Ext, targetId, NowQpc);
+    __dmb(_ARM64_BARRIER_ISHST);
 
     if (Ext->FullWddmMode) {
         ULONGLONG vsyncOsQpc;
         ULONG sid = 0UL;
-        if ((Ext->Sources[0].AttachedTargetMask & (1UL << TargetId)) != 0) {
+        if ((Ext->Sources[0].AttachedTargetMask & (1UL << targetId)) != 0) {
             sid = 0UL;
-        } else if ((Ext->Sources[1].AttachedTargetMask & (1UL << TargetId)) != 0) {
+        } else if ((Ext->Sources[1].AttachedTargetMask & (1UL << targetId)) != 0) {
             sid = 1UL;
         } else {
             return TRUE;
         }
-        if (!Ext->OsVsyncInterruptEnabled || !Ext->DesiredPvVsync[TargetId]) {
+        if (!Ext->OsVsyncInterruptEnabled || !Ext->DesiredPvVsync[targetId]) {
             return TRUE;
         }
-        /* Stamp MPO2 GpuClockCounter in the exact OS QPC domain calibrated by Vc7CalibrateGpuClock.
-         * If a deferred flip is still sitting in PendingHvsFlipMask (not yet written to HVS6 LPTRS),
-         * report the HwPosted PresentId/PrimarySegOffset currently latched in LPTRS so VidSch never
-         * retires a front buffer before HVS6 actually switches away from it! */
         vsyncOsQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
         {
-            const VC7_TARGET_STATE *tgt = &Ext->Targets[TargetId];
+            const VC7_VSYNC_HW_POSTED *hp = &Ext->TargetHwPosted[targetId];
             BOOLEAN flipUnposted = ((InterlockedCompareExchange(&Ext->PendingHvsFlipMask, 0L, 0L) &
                                      (LONG)(1UL << sid)) != 0L &&
-                                    tgt->HwPostedValid)
+                                    hp->Valid)
                                        ? TRUE
                                        : FALSE;
             PHYSICAL_ADDRESS repPhys = flipUnposted
-                                           ? tgt->HwPostedPrimarySegOffset
+                                           ? hp->PrimarySegOffset
                                            : Ext->Sources[sid].CurrentPrimarySegOffset;
             BOOLEAN repMpoMode = flipUnposted
-                                     ? tgt->HwPostedMpoFlipMode
+                                     ? hp->MpoFlipMode
                                      : Ext->Sources[sid].MpoFlipMode;
 
-            if (Ext->Node0Ready) {
-                /* Hand off CRTC_VSYNC (or CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) to DxgkNotifyDpc on CPU 3 */
-                LONG vsBit = (TargetId == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
-                Ext->PendingVsyncPhys[TargetId] = repPhys;
-                Ext->PendingVsyncQpc[TargetId]  = vsyncOsQpc;
-                if (repMpoMode) {
-                    ULONG n = 0UL;
-                    for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
-                        BOOLEAN seen = flipUnposted
-                                           ? tgt->HwPostedLayerSeen[l]
-                                           : (Ext->Sources[sid].MpoLayerSeen[l] ||
-                                              Ext->Sources[sid].MpoPlanes[l].Enabled);
-                        if (seen) {
-                            Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
-                            Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   =
-                                flipUnposted ? tgt->HwPostedPresentId[l]
-                                             : Ext->Sources[sid].MpoLastPresentId[l];
-                            Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
-                            n++;
-                        }
-                    }
-                    if (n == 0UL) {
-                        Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
-                        Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   =
-                            flipUnposted ? tgt->HwPostedPresentId[0]
-                                         : Ext->Sources[sid].MpoLastPresentId[0];
-                        Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
-                        n = 1UL;
-                    }
-                    Ext->PendingMpoVsyncCount[TargetId] = n;
-                    Ext->PendingVsyncUseMpo2[TargetId]  = TRUE;
-                } else {
-                    Ext->PendingVsyncUseMpo2[TargetId] = FALSE;
-                }
-                __dmb(_ARM64_BARRIER_ISHST);
-                (VOID)InterlockedOr(&Ext->PendingNotifyFlags, vsBit);
-                *OutQueueNotifyDpc = TRUE;
-                return TRUE;
-            }
             RtlZeroMemory(OutNotify, sizeof(*OutNotify));
             if (repMpoMode) {
                 ULONG n = 0UL;
                 for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
                     BOOLEAN seen = flipUnposted
-                                       ? tgt->HwPostedLayerSeen[l]
+                                       ? hp->LayerSeen[l]
                                        : (Ext->Sources[sid].MpoLayerSeen[l] ||
                                           Ext->Sources[sid].MpoPlanes[l].Enabled);
                     if (seen) {
-                        Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
-                        Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   =
-                            flipUnposted ? tgt->HwPostedPresentId[l]
+                        Ext->PendingMpoVsyncInfo[targetId][n].LayerIndex  = l;
+                        Ext->PendingMpoVsyncInfo[targetId][n].PresentId   =
+                            flipUnposted ? hp->PresentId[l]
                                          : Ext->Sources[sid].MpoLastPresentId[l];
-                        Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                        Ext->PendingMpoVsyncInfo[targetId][n].Flags.Value = 0U;
                         n++;
                     }
                 }
                 if (n == 0UL) {
-                    Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
-                    Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   =
-                        flipUnposted ? tgt->HwPostedPresentId[0]
+                    Ext->PendingMpoVsyncInfo[targetId][0].LayerIndex  = 0UL;
+                    Ext->PendingMpoVsyncInfo[targetId][0].PresentId   =
+                        flipUnposted ? hp->PresentId[0]
                                      : Ext->Sources[sid].MpoLastPresentId[0];
-                    Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+                    Ext->PendingMpoVsyncInfo[targetId][0].Flags.Value = 0U;
                     n = 1UL;
                 }
                 OutNotify->InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-                OutNotify->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = TargetId;
+                OutNotify->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = targetId;
                 OutNotify->CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1UL;
                 OutNotify->CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = n;
                 OutNotify->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo =
-                    &Ext->PendingMpoVsyncInfo[TargetId][0];
+                    &Ext->PendingMpoVsyncInfo[targetId][0];
                 OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
                     (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
                 OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = vsyncOsQpc;
                 OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
             } else {
                 OutNotify->InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
-                OutNotify->CrtcVsync.VidPnTargetId        = TargetId;
+                OutNotify->CrtcVsync.VidPnTargetId        = targetId;
                 OutNotify->CrtcVsync.PhysicalAddress      = repPhys;
                 OutNotify->CrtcVsync.PhysicalAdapterMask  = 1UL;
                 OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
@@ -1727,7 +1892,7 @@ Vc7PollPvTargetVsyncIsr(
     } else {
         RtlZeroMemory(OutNotify, sizeof(*OutNotify));
         OutNotify->InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-        OutNotify->DisplayOnlyVsync.VidPnTargetId = TargetId;
+        OutNotify->DisplayOnlyVsync.VidPnTargetId = targetId;
     }
     *OutHasNotify = TRUE;
     return TRUE;
@@ -1760,9 +1925,9 @@ Vc7PollAonHpdIsr(
         return FALSE;
     }
 
+    /* Level-sensitive L2 INTC: masking alone deasserts GIC 271 immediately; Vc7AonSetHpdInterrupt
+     * clears L2_2711_CPU_CLEAR at PASSIVE_LEVEL before re-arming, saving a second 27 MHz APB write. */
     Vc7MmioWrite32NoFence(Ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_SET, aonStat);
-    Vc7MmioWrite32NoFence(Ext, Vc7MmioAonIntc, L2_2711_CPU_CLEAR, aonStat);
-    __dmb(_ARM64_BARRIER_OSH);
     (VOID)InterlockedAnd(&Ext->AonHpdUnmaskedBits, ~(LONG)aonStat);
     (VOID)InterlockedOr(&Ext->PendingHpdWork, (LONG)aonStat);
     *OutQueueHpdDpc = TRUE;
@@ -1796,26 +1961,11 @@ Vc7InterruptRoutine(
     nowQpc   = cntStart;
 
     {
-        ULONG firstT     = ext->PvNextTargetHint & 1UL;
-        BOOLEAN polledPv[VC7_MAX_DISPLAY_TARGETS] = { FALSE, FALSE };
         BOOLEAN polledCore = FALSE;
         BOOLEAN polledHub  = FALSE;
         BOOLEAN polledHevc = FALSE;
-        BOOLEAN polledAon  = FALSE;
 
-        /* Predict the firing PixelValve on dual-HDMI across refresh beat-slips so Step 2
-         * avoids a wasted ~9 us 27 MHz APB PV_INTSTAT miss when WDDM passes MessageNumber==0. */
-        if (ext->PvVsyncEnabled[0] && ext->PvVsyncEnabled[1] &&
-            ext->PvPeriodEstQpc[0] > 0ULL && ext->PvPeriodEstQpc[1] > 0ULL &&
-            ext->PvLastVsyncQpc[0] > 0ULL && ext->PvLastVsyncQpc[1] > 0ULL) {
-            ULONGLONG due0  = ext->PvLastVsyncQpc[0] + ext->PvPeriodEstQpc[0];
-            ULONGLONG due1  = ext->PvLastVsyncQpc[1] + ext->PvPeriodEstQpc[1];
-            ULONGLONG dist0 = (nowQpc >= due0) ? (nowQpc - due0) : (due0 - nowQpc);
-            ULONGLONG dist1 = (nowQpc >= due1) ? (nowQpc - due1) : (due1 - nowQpc);
-            firstT = (dist1 < dist0) ? 1UL : 0UL;
-        }
-
-        /* 0. Direct O(1) dispatch by WDDM interrupt resource index (Vc7Irq* 0..7) when provided */
+        /* 0. Direct O(1) dispatch by non-zero WDDM interrupt resource index when provided */
         if (ext->FullWddmMode) {
             if (MessageNumber == (ULONG)Vc7IrqV3dCore0 && ext->Node0Ready) {
                 BOOLEAN n0QueueDpc = FALSE;
@@ -1838,26 +1988,10 @@ Vc7InterruptRoutine(
                     handled       = TRUE;
                     queueNode1Dpc = n1QueueDpc;
                 }
-            } else if (MessageNumber == (ULONG)Vc7IrqPv0 && ext->PvVsyncEnabled[0]) {
-                polledPv[0] = TRUE;
-                if (Vc7PollPvTargetVsyncIsr(ext, 0UL, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
-                    handled = TRUE;
-                }
-            } else if (MessageNumber == (ULONG)Vc7IrqPv1 && ext->PvVsyncEnabled[1]) {
-                polledPv[1] = TRUE;
-                if (Vc7PollPvTargetVsyncIsr(ext, 1UL, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
-                    handled = TRUE;
-                }
-            } else if (MessageNumber == (ULONG)Vc7IrqAonL2) {
-                polledAon = TRUE;
-                if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
-                    handled = TRUE;
-                }
             }
         }
 
-        /* 1. Check all fast 500-960 MHz AXI engine interrupt status registers (~0.35 us each)
-         *    unconditionally BEFORE touching slow 27 MHz Display APB PixelValve bridges (~8-12 us). */
+        /* 1. Check all fast 500-960 MHz AXI engine interrupt status registers (~0.35-2.0 us each) */
         if (!handled && ext->FullWddmMode) {
             if (ext->Node0Ready && !polledCore) {
                 BOOLEAN n0QueueDpc = FALSE;
@@ -1885,29 +2019,24 @@ Vc7InterruptRoutine(
             }
         }
 
-        /* 2. Poll enabled PixelValve VSync targets only when no fast AXI engine asserted */
-        if (!handled) {
-            for (ULONG step = 0; step < VC7_MAX_DISPLAY_TARGETS; step++) {
-                ULONG t = firstT ^ step;
-                if (ext->PvVsyncEnabled[t] && !polledPv[t]) {
-                    polledPv[t] = TRUE;
-                    if (Vc7PollPvTargetVsyncIsr(ext, t, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
-                        handled = TRUE;
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* 3. Slow 27 MHz AON APB HPD check strictly last when no AXI or PV source asserted */
-        if (!handled && !polledAon) {
-            if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
+        /* 2. Poll 648 MHz HVS6 DISP_INTC EOF (~0.35 us single AXI read for ch0-eof & ch1-eof;
+         *    27 MHz PV0/PV1 APB registers stay permanently masked and are never touched at DIRQL) */
+        if (!handled && MessageNumber != (ULONG)Vc7IrqAonL2) {
+            if (Vc7PollDispEofVsyncIsr(ext, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
                 handled = TRUE;
             }
         }
     }
 
     cntEnd = Vc7ReadCntpct();
+
+    /* 3. Rare 27 MHz AON APB HPD check runs only when no AXI source asserted */
+    if (!handled) {
+        if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
+            handled = TRUE;
+            cntEnd  = Vc7ReadCntpct();
+        }
+    }
 
     if (handled) {
         ULONG curCpu = KeGetCurrentProcessorNumberEx(NULL);
@@ -2634,6 +2763,18 @@ Vc7Escape(
         if (stEsc.Magic == VC7_ESCAPE_MAGIC &&
             stEsc.Version == VC7_ESCAPE_VERSION &&
             stEsc.Op == Vc7EscapeQuerySeg1SandTag) {
+            if (stEsc.Reserved == VC7_SEG1_ESC_QUERY_KMD_CAPS &&
+                stEsc.MetaGpuVa == 0ULL) {
+                RtlZeroMemory(stEsc.TagWords, sizeof(stEsc.TagWords));
+                if (ext->FullWddmMode && ext->Node1Ready) {
+                    stEsc.TagWords[0] |= VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE;
+                }
+#ifdef VC7_DRIVER_BUILD_HEX
+                stEsc.TagWords[1] = VC7_DRIVER_BUILD_HEX;
+#endif
+                RtlCopyMemory(pEscape->pPrivateDriverData, &stEsc, sizeof(stEsc));
+                return STATUS_SUCCESS;
+            }
             ULONGLONG callerPd = 0ULL;
             HANDLE curPid      = PsGetCurrentProcessId();
             KIRQL mIrql;
@@ -3096,10 +3237,9 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
         RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
         RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
         RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
-        ext->Targets[s].HwPostedValid       = FALSE;
-        ext->Targets[s].HwPostedMpoFlipMode = FALSE;
-        RtlZeroMemory(ext->Targets[s].HwPostedPresentId, sizeof(ext->Targets[s].HwPostedPresentId));
-        RtlZeroMemory(ext->Targets[s].HwPostedLayerSeen, sizeof(ext->Targets[s].HwPostedLayerSeen));
+        RtlZeroMemory(&ext->TargetHwPosted[s], sizeof(ext->TargetHwPosted[s]));
+        WriteNoFence64(&ext->PendingVsyncCntpct[s], 0LL);
+        ext->PendingVsyncQpc[s]      = 0ULL;
         ext->PendingVsyncUseMpo2[s]  = FALSE;
         ext->PendingMpoVsyncCount[s] = 0UL;
     }

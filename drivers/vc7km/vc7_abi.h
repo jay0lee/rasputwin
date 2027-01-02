@@ -313,7 +313,7 @@ typedef struct _VC7_CMD_PACKET {
             ULONG     PicDescBytes;     /* +0x14: Byte length of VC7_HEVC_PIC_DESC (header + slices) */
             ULONG     OutputAllocSlot;  /* +0x18: Process-scoped contiguous SAND128 DPB allocation slot */
             ULONG     OutputSubslice;   /* +0x1C: Subslice index (< Alloc->ArraySize) */
-            ULONGLONG ReservedHevc[4];  /* +0x20..+0x3F: Reserved 0 (total 64B <= 80B union) */
+            ULONGLONG ReservedHevc[4];  /* +0x20..+0x3F: Must be 0 from user mode; ReservedHevc[3] is KMD-internal scratch for monotonic QueuedDecodeSeq */
         } HevcDecode;
 
         struct {

@@ -101,6 +101,11 @@ typedef enum _VC7_IRQ_SLOT {
 #define L2_7271_CPU_MASK_SET          0x08UL
 #define L2_7271_CPU_MASK_CLEAR        0x0CUL
 
+/* Display L2 INTC bits from bcm2712.dtsi (hvs@107c580000: ch0-eof=2, ch1-eof=9, ch2-eof=16) */
+#define VC7_DISP_IRQ_HVS_CH0_EOF      (1UL << 2)
+#define VC7_DISP_IRQ_HVS_CH1_EOF      (1UL << 9)
+#define VC7_DISP_IRQ_HVS_EOF_MASK     (VC7_DISP_IRQ_HVS_CH0_EOF | VC7_DISP_IRQ_HVS_CH1_EOF)
+
 /* AON INTC bits from bcm2712.dtsi */
 #define VC7_AON_IRQ_HDMI0_HPD_CONN    (1UL << 7)
 #define VC7_AON_IRQ_HDMI0_HPD_REM     (1UL << 8)
