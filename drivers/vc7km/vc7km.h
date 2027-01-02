@@ -441,6 +441,8 @@ typedef struct _VC7_CONTIG_SLICE {
     ULONG            ChromaColHeight;
     ULONG            ColMvStride64B;
     BOOLEAN          Allocated;
+    volatile LONG64  QueuedDecodeSeq;
+    volatile LONG64  CompletedDecodeSeq;
 } VC7_CONTIG_SLICE, *PVC7_CONTIG_SLICE;
 
 static __forceinline ULONGLONG
@@ -583,6 +585,9 @@ typedef struct _VC7_NODE1_P2_SNAP {
     ULONG     P2RefYStride64B[VC7_HEVC_MAX_DPB_REFS];
     ULONGLONG P2RefCPhys[VC7_HEVC_MAX_DPB_REFS];
     ULONG     P2RefCStride64B[VC7_HEVC_MAX_DPB_REFS];
+    ULONG     OutAllocSlot;
+    ULONG     OutSubslice;
+    LONG64    DecodeSeq;
 } VC7_NODE1_P2_SNAP, *PVC7_NODE1_P2_SNAP;
 
 typedef struct _VC7_NODE1_JOB {
@@ -630,6 +635,9 @@ typedef struct _VC7_NODE1_JOB {
     ULONGLONG      P2RefCPhys[VC7_HEVC_MAX_DPB_REFS];
     ULONG          P2RefCStride64B[VC7_HEVC_MAX_DPB_REFS];
     ULONG          P1CmdCount;
+    ULONG          OutAllocSlot;
+    ULONG          OutSubslice;
+    LONG64         DecodeSeq;
 } VC7_NODE1_JOB, *PVC7_NODE1_JOB;
 
 typedef struct _VC7_VSYNC_HW_POSTED {
@@ -945,6 +953,11 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     Node1P1RingSlot;
     ULONG                     Node1P2ScratchIdx;
     ULONG                     Node1NextScratchIdx;
+    ULONG                     Node1P2OutSlot;
+    ULONG                     Node1P2OutSubslice;
+    LONG64                    Node1P2DecodeSeq;
+    volatile LONG64           HevcDecodeSeqGen;
+    volatile LONG             Node0WaitHevc;
     volatile LONG             Node1ActiveHw;
     volatile LONG             PendingHevcIrq;
     volatile LONG             DeferNode1Kick;
@@ -2009,7 +2022,17 @@ BOOLEAN Vc7Node1HandleInterrupt(
 VOID Vc7Node1DpcProcess(_Inout_ PVC7_DEVICE_EXTENSION Ext);
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
+VOID Vc7Node0RequestKick(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
 VOID Vc7Node1RequestKick(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN Vc7Node1ShouldDeferDetileBind(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ const VC7_CMD_PACKET *Pkt,
+    _In_ LARGE_INTEGER SubmitQpc
+);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS Vc7Node1ValidateSubmit(
