@@ -908,8 +908,9 @@ function Set-DriverTraceRegistry {
 # Session 0 -> Interactive Desktop Session 1 Self-Dispatch
 # =========================================================================
 $currentSessionId = (Get-Process -Id $PID).SessionId
-$activeConsoleSessionId = [int][RasPutWinUxChrome.NativeHelpers]::WTSGetActiveConsoleSessionId()
-if ($activeConsoleSessionId -le 0 -or $activeConsoleSessionId -eq 0xFFFFFFFF) {
+$rawConsoleSid = [uint32][RasPutWinUxChrome.NativeHelpers]::WTSGetActiveConsoleSessionId()
+$activeConsoleSessionId = if ($rawConsoleSid -eq [uint32]::MaxValue -or $rawConsoleSid -eq [uint32]0) { 0 } else { [int]$rawConsoleSid }
+if ($activeConsoleSessionId -le 0) {
     $dwmProc = Get-Process -Name dwm -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 } | Select-Object -First 1
     if ($dwmProc) {
         $activeConsoleSessionId = [int]$dwmProc.SessionId
@@ -1490,8 +1491,8 @@ function Test-BrowserSandboxIntegrity {
         if ($p.SessionId -ne $ExpectedSessionId -or $p.SessionId -le 0) {
             return $false
         }
-        $isAc = $false
-        $rid = [uint32]0xFFFFFFFF
+        $isAc = [bool]$false
+        $rid = [uint32]::MaxValue
         if ([RasPutWinUxChrome.NativeHelpers]::InspectProcessSandbox($p.Id, [ref]$isAc, [ref]$rid)) {
             $sandboxedChildCount++
         }
@@ -2058,7 +2059,7 @@ function Invoke-Video1080p60Workload {
         $cdpEvents = $PageCdp.GetCapturedEvents()
         $cdpHwOk = Test-CdpMediaHwDecode -CdpEvents $cdpEvents
 
-        $node1Delta = -1L
+        $node1Delta = [int64]-1
         $node1Ready = $false
         try {
             $postSnap = Get-HardwareTelemetrySnapshot
