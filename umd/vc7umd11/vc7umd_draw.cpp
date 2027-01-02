@@ -4391,6 +4391,9 @@ static BOOL TryCpuNeonUploadStagingToUif(
     BOOL srcWasLocked = SrcRes->Bo.Locked;
     BOOL dstWasLocked = DstRes->Bo.Locked;
     if (SUCCEEDED(LockBoLocal(Dev, &SrcRes->Bo)) && SUCCEEDED(LockBoLocal(Dev, &DstRes->Bo))) {
+        Vc7UmdDropUifShadow(
+            Dev, DstRes,
+            !(Dx0 == 0u && Dy0 == 0u && CopyW == DstFullW && CopyH == DstFullH));
         if (ClearPendingColorOnSuccess && DstRes->PendingColorClear) {
             DstRes->PendingColorClear = FALSE;
             UntrackPendingClear(Dev, DstRes);
@@ -5442,6 +5445,10 @@ extern "C" VOID APIENTRY Vc7Dispatch(
         VC7_UMD_UAV *uav = dev->State.CsUavs[i];
         if (uav && uav->Magic == VC7_UMD_UAV_MAGIC && uav->Resource) {
             VC7_UMD_RESOURCE *ures = uav->Resource;
+            ures->GpuModifiedUif = TRUE;
+            if (ures->UifShadow || ures->InDirtyUifShadowList) {
+                Vc7UmdDropUifShadow(dev, ures, FALSE);
+            }
             BOOL isTexUav = (uav->Dimension != D3D10DDIRESOURCE_BUFFER &&
                              uav->Dimension != D3D11DDIRESOURCE_BUFFEREX);
             if (ures->Bo.Tier == Vc7TierCachedReadback) {
@@ -5611,6 +5618,9 @@ extern "C" VOID APIENTRY Vc7ClearRenderTargetView(
         (res->PendingClearColorMip != rtv->MipSlice ||
          res->PendingClearColorLayer != rtv->FirstArraySlice)) {
         Vc7UmdMaterializePendingClear(dev, res);
+    }
+    if (res->UifShadow || res->InDirtyUifShadowList) {
+        Vc7UmdDropUifShadow(dev, res, FALSE);
     }
 
     res->PendingColorClear      = TRUE;
@@ -5854,6 +5864,13 @@ extern "C" VOID APIENTRY Vc7ClearView(
     }
 
     /* Standalone fallback pass(es) when rtv is not the sole bound OM render target (chunked 64 rects/pass) */
+    if (dev->DirtyUifShadowHead != NULL) {
+        Vc7UmdFlushDirtyUifShadows(dev);
+    }
+    res->GpuModifiedUif = TRUE;
+    if (res->UifShadow || res->InDirtyUifShadowList) {
+        Vc7UmdDropUifShadow(dev, res, FALSE);
+    }
     Vc7UmdMaterializePendingClear(dev, res);
     (void)Vc7UmdEndPass(dev);
 
@@ -7205,6 +7222,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                 syncFence = 0ull;
             }
         }
+    } else if (res->UifShadow || res->InDirtyUifShadowList) {
+        Vc7UmdDropUifShadow(dev, res, TRUE);
+        res->HasUnshadowedCpuData = TRUE;
     }
 
     /* Zero-Stall Hardware TFU RASTER -> UIF Fallback for GPU-busy full-mip 32bpp 2D UIF textures

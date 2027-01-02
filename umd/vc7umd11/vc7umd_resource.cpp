@@ -461,11 +461,12 @@ static VOID DestroyResourceAllocation(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res
     memset(bo, 0, sizeof(*bo));
 }
 
-extern "C" BOOL Vc7UmdRotateResourceBo(
+extern "C" BOOL Vc7UmdRotateResourceBoEx(
     VC7_UMD_DEVICE *Dev,
     VC7_UMD_RESOURCE *Res,
     UINT64 BusyFence,
-    BOOL KeepLocked)
+    BOOL KeepLocked,
+    BOOL DoNotWait)
 {
     const UINT32 kNonPoolFlags =
         VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
@@ -477,11 +478,21 @@ extern "C" BOOL Vc7UmdRotateResourceBo(
         return FALSE;
     }
 
-    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    if (DoNotWait) {
+        UINT32 neededFree = 1u + (Res->ShadowUifValid ? 1u : 0u);
+        if (!Vc7UmdBoPoolCanReleaseNonBlocking(Dev, neededFree)) {
+            return FALSE;
+        }
+    }
+
+    UINT64 doneFence    = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    UINT64 alignedBytes = AlignUp64(Res->Bo.SizeBytes, 4096ull);
     if (Res->HasOrigBo && Res->BoIsPooled && Res->OrigBoFence <= doneFence &&
         Res->OrigBo.hAllocation != 0 && Res->OrigBo.SizeBytes == Res->Bo.SizeBytes &&
         Res->OrigBo.Tier == Res->Bo.Tier &&
-        (!KeepLocked || SUCCEEDED(LockResourceBo(Dev, &Res->OrigBo, FALSE)))) {
+        (!KeepLocked ||
+         (DoNotWait ? (Res->OrigBo.Locked && Res->OrigBo.CpuPtr != NULL)
+                    : SUCCEEDED(LockResourceBo(Dev, &Res->OrigBo, FALSE))))) {
         Vc7UmdBoReleasePooled(Dev, &Res->Bo, Res->AllocPriv.Flags, BusyFence);
         Res->Bo          = Res->OrigBo;
         Res->HasOrigBo   = FALSE;
@@ -490,9 +501,14 @@ extern "C" BOOL Vc7UmdRotateResourceBo(
     } else if (Res->LastReadFence > 0ull || Res->LastWriteFence > 0ull || BusyFence > doneFence) {
         if (!Res->HasOrigBo && !Res->BoIsPooled) {
             VC7_UMD_BO newBo;
-            if (FAILED(Vc7UmdBoCreate(
-                    Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
-                    KeepLocked, FALSE, &newBo))) {
+            memset(&newBo, 0, sizeof(newBo));
+            BOOL gotBo = DoNotWait
+                ? Vc7UmdBoPoolAcquireNonBlocking(
+                      Dev, alignedBytes, Res->Bo.Tier, Res->AllocPriv.Flags, KeepLocked, &newBo)
+                : SUCCEEDED(Vc7UmdBoCreate(
+                      Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
+                      KeepLocked, FALSE, &newBo));
+            if (!gotBo) {
                 return FALSE;
             }
             Res->OrigBo      = Res->Bo;
@@ -502,9 +518,14 @@ extern "C" BOOL Vc7UmdRotateResourceBo(
             Res->BoIsPooled  = TRUE;
         } else if (Res->BoIsPooled) {
             VC7_UMD_BO newBo;
-            if (FAILED(Vc7UmdBoCreate(
-                    Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
-                    KeepLocked, FALSE, &newBo))) {
+            memset(&newBo, 0, sizeof(newBo));
+            BOOL gotBo = DoNotWait
+                ? Vc7UmdBoPoolAcquireNonBlocking(
+                      Dev, alignedBytes, Res->Bo.Tier, Res->AllocPriv.Flags, KeepLocked, &newBo)
+                : SUCCEEDED(Vc7UmdBoCreate(
+                      Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
+                      KeepLocked, FALSE, &newBo));
+            if (!gotBo) {
                 return FALSE;
             }
             Vc7UmdBoReleasePooled(Dev, &Res->Bo, Res->AllocPriv.Flags, BusyFence);
@@ -545,6 +566,15 @@ extern "C" BOOL Vc7UmdRotateResourceBo(
     Res->DirtySubresource       = 0xFFFFFFFFu;
     Dev->DirtyFlags            |= Vc7UmdDirtyFlagsForResource(Res);
     return TRUE;
+}
+
+extern "C" BOOL Vc7UmdRotateResourceBo(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res,
+    UINT64 BusyFence,
+    BOOL KeepLocked)
+{
+    return Vc7UmdRotateResourceBoEx(Dev, Res, BusyFence, KeepLocked, FALSE);
 }
 
 static volatile LONG s_NextUmdHevcSlotId = 0x40000000L;
@@ -3702,7 +3732,12 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
             if (freeSlot < 0 && res->DynBoCount < VC7_UMD_DYN_BO_RING) {
                 UINT32 newIdx = res->DynBoCount;
                 UINT64 alignedBytes = AlignUp64(res->SizeBytes, 4096ull);
-                if (SUCCEEDED(Vc7UmdBoCreate(dev, alignedBytes, res->Bo.Tier, res->AllocPriv.Flags, TRUE, FALSE, &res->DynBoRing[newIdx]))) {
+                BOOL gotSlotBo = doNotWait
+                    ? Vc7UmdBoPoolAcquireNonBlocking(
+                          dev, alignedBytes, res->Bo.Tier, res->AllocPriv.Flags, TRUE, &res->DynBoRing[newIdx])
+                    : SUCCEEDED(Vc7UmdBoCreate(
+                          dev, alignedBytes, res->Bo.Tier, res->AllocPriv.Flags, TRUE, FALSE, &res->DynBoRing[newIdx]));
+                if (gotSlotBo) {
                     res->DynBoFence[newIdx] = 0ull;
                     res->DynBoCount++;
                     freeSlot = (INT32)newIdx;
@@ -3985,6 +4020,7 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
         res->HasUnshadowedCpuData = TRUE;
     }
     Vc7UmdEndPassIfReferencing(dev, res);
+    BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
     if (MapType == D3D10_DDI_MAP_WRITE_DISCARD && !isBuffer &&
         totalMips == 1u && totalLayers == 1u && res->Dimension != D3D10DDIRESOURCE_TEXTURE3D &&
         res->MapRefCount == 0u) {
@@ -3992,12 +4028,11 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
             ? res->LastWriteFence : res->LastReadFence;
         if (busyFence > 0ull &&
             (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < busyFence)) {
-            (void)Vc7UmdRotateResourceBo(dev, res, busyFence, TRUE);
+            (void)Vc7UmdRotateResourceBoEx(dev, res, busyFence, TRUE, doNotWait);
         }
     }
 
     /* Wait for in-flight GPU writes (or reads on non-NOOVERWRITE writes) */
-    BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
     UINT64 syncFence = 0ull;
     if (MapType == D3D10_DDI_MAP_READ || MapType == D3D10_DDI_MAP_READWRITE) {
         syncFence = res->LastWriteFence;

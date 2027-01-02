@@ -323,6 +323,7 @@ static BOOL Vc7UmdBoPoolAcquire(
     UINT32 AllocFlags,
     BOOL KeepLocked,
     BOOL ZeroInit,
+    BOOL NonBlockingOnly,
     VC7_UMD_BO *OutBo)
 {
     if (!Dev || !OutBo || Dev->BoPoolCount == 0u ||
@@ -337,7 +338,8 @@ static BOOL Vc7UmdBoPoolAcquire(
         if (e->Bo.SizeBytes == AlignedBytes &&
             e->Bo.Tier == Tier &&
             e->AllocFlags == AllocFlags &&
-            e->RetireFence <= doneFence) {
+            e->RetireFence <= doneFence &&
+            (!NonBlockingOnly || !KeepLocked || (e->Bo.Locked && e->Bo.CpuPtr != NULL))) {
             if (bestIdx < 0 ||
                 (KeepLocked && e->Bo.Locked && !Dev->BoPool[bestIdx].Bo.Locked) ||
                 (((KeepLocked && e->Bo.Locked) == (KeepLocked && Dev->BoPool[bestIdx].Bo.Locked)) &&
@@ -359,7 +361,7 @@ static BOOL Vc7UmdBoPoolAcquire(
     memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
 
     if ((KeepLocked || ZeroInit) && (!cand.Locked || !cand.CpuPtr)) {
-        if (!Dev->KTCallbacks.pfnLock2Cb) {
+        if (NonBlockingOnly || !Dev->KTCallbacks.pfnLock2Cb) {
             Vc7UmdBoDestroyRaw(Dev, &cand);
             return FALSE;
         }
@@ -381,6 +383,44 @@ static BOOL Vc7UmdBoPoolAcquire(
 
     *OutBo = cand;
     return TRUE;
+}
+
+extern "C" BOOL Vc7UmdBoPoolCanReleaseNonBlocking(const VC7_UMD_DEVICE *Dev, UINT32 NeededFreeSlots)
+{
+    if (!Dev) {
+        return FALSE;
+    }
+    if (NeededFreeSlots == 0u) {
+        NeededFreeSlots = 1u;
+    }
+    UINT32 freeSlots = (Dev->BoPoolCount < VC7_UMD_BO_POOL_SLOTS)
+        ? (VC7_UMD_BO_POOL_SLOTS - Dev->BoPoolCount)
+        : 0u;
+    if (freeSlots >= NeededFreeSlots) {
+        return TRUE;
+    }
+    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    UINT32 retiredCount = 0u;
+    for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+        if (Dev->BoPool[i].RetireFence <= doneFence) {
+            retiredCount++;
+            if (freeSlots + retiredCount >= NeededFreeSlots) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+extern "C" BOOL Vc7UmdBoPoolAcquireNonBlocking(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 AlignedBytes,
+    VC7_ALLOC_TIER Tier,
+    UINT32 AllocFlags,
+    BOOL KeepLocked,
+    VC7_UMD_BO *OutBo)
+{
+    return Vc7UmdBoPoolAcquire(Dev, AlignedBytes, Tier, AllocFlags, KeepLocked, FALSE, TRUE, OutBo);
 }
 
 extern "C" VOID Vc7UmdBoReleasePooled(
@@ -432,7 +472,7 @@ extern "C" VOID Vc7UmdBoReleasePooled(
         memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
     }
 
-    /* If all 64 slots are simultaneously in flight, retire the oldest single slot */
+    /* If all 256 slots are simultaneously in flight, retire the oldest single slot */
     if (Dev->BoPoolCount >= VC7_UMD_BO_POOL_SLOTS) {
         UINT32 oldest = 0u;
         for (UINT32 i = 1u; i < Dev->BoPoolCount; ++i) {
@@ -483,7 +523,7 @@ extern "C" HRESULT Vc7UmdBoCreate(
     memset(OutBo, 0, sizeof(*OutBo));
     UINT64 alignedBytes = AlignUp64(SizeBytes, 4096ull);
 
-    if (Vc7UmdBoPoolAcquire(Dev, alignedBytes, Tier, AllocFlags, KeepLocked, ZeroInit, OutBo)) {
+    if (Vc7UmdBoPoolAcquire(Dev, alignedBytes, Tier, AllocFlags, KeepLocked, ZeroInit, FALSE, OutBo)) {
         return S_OK;
     }
 
@@ -2615,6 +2655,43 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
         }
         Vc7UmdWcWriteBarrier();
     }
+
+    /* Query KMD async HEVC per-slice DetileBind gate capability once per adapter (Low-IL / AppContainer safe) */
+    if (!adapter->KmdAsyncHevcGateProbed) {
+        BOOL hasAsyncSliceGate = FALSE;
+        if (adapter->HasV2Info &&
+            (adapter->Info.FeatureFlags & VC7_FEAT_HEVC_NODE1) != 0u &&
+            dev->KTCallbacks.pfnEscapeCb != NULL) {
+            struct {
+                UINT32 Magic;
+                UINT32 Version;
+                UINT32 Op;
+                UINT32 Reserved;
+                UINT64 MetaGpuVa;
+                UINT32 TagWords[4];
+            } capPkt;
+            static_assert(sizeof(capPkt) == 40, "capPkt must match VC7_SEG1_SAND_TAG_ESCAPE");
+            memset(&capPkt, 0, sizeof(capPkt));
+            capPkt.Magic     = 0x56433745u; /* VC7_ESCAPE_MAGIC */
+            capPkt.Version   = 1u;          /* VC7_ESCAPE_VERSION */
+            capPkt.Op        = 13u;         /* Vc7EscapeQuerySeg1SandTag */
+            capPkt.Reserved  = 4u;          /* VC7_SEG1_ESC_QUERY_KMD_CAPS */
+            capPkt.MetaGpuVa = 0ull;
+
+            D3DDDICB_ESCAPE esc;
+            memset(&esc, 0, sizeof(esc));
+            esc.hDevice               = dev->hRTDevice.handle;
+            esc.pPrivateDriverData    = &capPkt;
+            esc.PrivateDriverDataSize = sizeof(capPkt);
+            if (SUCCEEDED(dev->KTCallbacks.pfnEscapeCb(adapter->hRTAdapter.handle, &esc)) &&
+                (capPkt.TagWords[0] & 0x1u /* VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE */) != 0u) {
+                hasAsyncSliceGate = TRUE;
+            }
+        }
+        adapter->KmdHasAsyncHevcSliceGate = hasAsyncSliceGate;
+        adapter->KmdAsyncHevcGateProbed   = TRUE;
+    }
+    dev->KmdHasAsyncHevcSliceGate = adapter->KmdHasAsyncHevcSliceGate;
 
     dev->CurRingSlot     = 0;
     dev->ArenaEpoch      = 1ull;

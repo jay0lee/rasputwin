@@ -1791,7 +1791,14 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
     UINT32 dstMip   = (vpov->MipSlice < dstRes->MipLevels) ? vpov->MipSlice : 0u;
     UINT32 dstSlice = (vpov->FirstArraySlice < dstRes->ArraySize) ? vpov->FirstArraySlice : 0u;
 
-    /* Flush any open 3D TBDR pass or pending clear on output before VP pass */
+    /* Flush any open 3D TBDR pass, dirty UifShadows, or pending clear on output before VP pass */
+    if (dev->DirtyUifShadowHead != NULL) {
+        Vc7UmdFlushDirtyUifShadows(dev);
+    }
+    dstRes->GpuModifiedUif = TRUE;
+    if (dstRes->UifShadow || dstRes->InDirtyUifShadowList) {
+        Vc7UmdDropUifShadow(dev, dstRes, FALSE);
+    }
     if (vp->TargetRectEnabled) {
         Vc7UmdMaterializePendingClear(dev, dstRes);
     } else {

@@ -1232,12 +1232,21 @@ extern "C" HRESULT Vc7UmdWaitHevcFenceOnNode0(
     VC7_UMD_RESOURCE *Res,
     UINT32 SliceIndex)
 {
-    /* KMD Vc7CmdHevcDetileBind gates Node 0 execution on per-slice QueuedDecodeSeq
-     * completion in Node1Dpc -> Node0Dpc with 0 user-mode CPU spin or timer waits. */
-    (void)Dev;
-    (void)Res;
-    (void)SliceIndex;
-    return S_OK;
+    if (!Dev || !Res || Res->LastHevcFence == 0) {
+        return S_OK;
+    }
+    if (Dev->KmdHasAsyncHevcSliceGate) {
+        /* KMD >= 0.4.12.0 (VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE): Vc7CmdHevcDetileBind
+         * gates Node 0 execution on per-slice QueuedDecodeSeq completion in DPC. */
+        return S_OK;
+    }
+    UINT64 targetVal = (SliceIndex < VC7_UMD_MAX_HEVC_DPB_SLICES)
+        ? Res->SliceHevcFence[SliceIndex]
+        : Res->LastHevcWriteFence;
+    if (targetVal == 0ull) {
+        return S_OK;
+    }
+    return WaitHevcFenceValueCpu(Dev, Res->LastHevcFence, Res->LastHevcFenceCpuVa, targetVal);
 }
 
 extern "C" HRESULT Vc7UmdWaitHevcFenceCpu(
@@ -2065,4 +2074,14 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     dev->DirtyFlags |= VC7_DIRTY_SRV;
 
     dec->CurSlot = (dec->CurSlot + 1u) & (VC7_UMD_HEVC_RING_SLOTS - 1u);
+
+    if (!dev->KmdHasAsyncHevcSliceGate) {
+        /* Fallback when loaded against <= 0.4.11.0 vc7km.sys without QueuedDecodeSeq gating:
+         * retire Phase-2 DRAM reconstruction on cross-process shared surfaces before returning. */
+        const UINT kCrossProcShareMask =
+            D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
+        if ((outRes->MiscFlags & kCrossProcShareMask) != 0u) {
+            (void)WaitHevcFenceValueCpu(dev, dec->hHevcFence, dec->pHevcFenceCpuVa, fenceVal);
+        }
+    }
 }

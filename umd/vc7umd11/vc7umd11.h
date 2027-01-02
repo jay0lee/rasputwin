@@ -44,6 +44,9 @@ typedef LONG NTSTATUS;
 #ifndef DXGI_DDI_ERR_WASSTILLDRAWING
 #define DXGI_DDI_ERR_WASSTILLDRAWING ((HRESULT)0x887A000AL)
 #endif
+#ifndef D3DDDIERR_WASSTILLDRAWING
+#define D3DDDIERR_WASSTILLDRAWING ((HRESULT)0x8876021CL)
+#endif
 
 #include "vc7_abi.h"
 #include "vc7v3d.h"
@@ -285,6 +288,8 @@ typedef struct _VC7_UMD_ADAPTER {
     UINT                     Version;
     VC7_UMD_ADAPTER_INFO     Info;
     BOOL                     HasV2Info;
+    BOOL                     KmdAsyncHevcGateProbed;
+    BOOL                     KmdHasAsyncHevcSliceGate;
     SRWLOCK                  CompilerLock;
     PVC7_V3D_COMPILER        Compiler;
     BOOL                     ProgCacheEnabled;
@@ -817,6 +822,7 @@ typedef struct _VC7_UMD_DEVICE {
     HANDLE                                hHiWaitTimer;
     BOOL                                  HiWaitTimerTried;
     BOOL                                  HasHevcDecoder;
+    BOOL                                  KmdHasAsyncHevcSliceGate;
 
     /* D3D11 pipeline state, lazy TBDR render pass & pending clears */
     VC7_UMD_PIPELINE_STATE                State;
@@ -881,7 +887,17 @@ HRESULT Vc7UmdBoCreate(
 VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
 VOID Vc7UmdBoReleasePooled(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, UINT32 AllocFlags, UINT64 RetireFence);
 VOID Vc7UmdBoPoolTrim(VC7_UMD_DEVICE *Dev, BOOL DrainAll);
+BOOL Vc7UmdBoPoolCanReleaseNonBlocking(const VC7_UMD_DEVICE *Dev, UINT32 NeededFreeSlots);
+BOOL Vc7UmdBoPoolAcquireNonBlocking(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 AlignedBytes,
+    VC7_ALLOC_TIER Tier,
+    UINT32 AllocFlags,
+    BOOL KeepLocked,
+    VC7_UMD_BO *OutBo
+);
 BOOL Vc7UmdRotateResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 BusyFence, BOOL KeepLocked);
+BOOL Vc7UmdRotateResourceBoEx(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 BusyFence, BOOL KeepLocked, BOOL DoNotWait);
 VOID Vc7UmdLinkDirtyUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
 VOID Vc7UmdUnlinkDirtyUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
 VOID Vc7UmdDropUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, BOOL FlushPendingFirst);
@@ -1087,7 +1103,10 @@ static inline HRESULT Vc7UmdNormalizeDdiError(VC7_UMD_DEVICE *Dev, HRESULT Hr)
     if (Dev && Dev->DeviceLost) {
         return D3DDDIERR_DEVICEREMOVED;
     }
-    if (Hr == DXGI_DDI_ERR_WASSTILLDRAWING || Hr == E_OUTOFMEMORY) {
+    if (Hr == DXGI_DDI_ERR_WASSTILLDRAWING || Hr == D3DDDIERR_WASSTILLDRAWING) {
+        return DXGI_DDI_ERR_WASSTILLDRAWING;
+    }
+    if (Hr == E_OUTOFMEMORY) {
         return Hr;
     }
     return E_OUTOFMEMORY;
