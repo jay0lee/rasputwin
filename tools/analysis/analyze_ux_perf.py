@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -530,10 +531,16 @@ def load_traces_by_workload(
     all_summaries: list[dict[str, Any]] = []
 
     dwm_pid: int | None = None
-    if dwm_report and "dwm_pid" in dwm_report:
-        dwm_pid = _to_int(dwm_report.get("dwm_pid"), -1)
-        if dwm_pid <= 0:
-            dwm_pid = None
+    if dwm_report:
+        raw_pid = dwm_report.get("dwm_pid")
+        if raw_pid is None and isinstance(dwm_report.get("scenarios"), dict):
+            diag = dwm_report["scenarios"].get("diagnostics")
+            if isinstance(diag, dict):
+                raw_pid = diag.get("dwm_pid")
+        if raw_pid is not None:
+            dwm_pid = _to_int(raw_pid, -1)
+            if dwm_pid <= 0:
+                dwm_pid = None
 
     if traces_dir is not None:
         if not traces_dir.is_dir():
@@ -541,12 +548,28 @@ def load_traces_by_workload(
             print(f"WARNING: {msg}", file=sys.stderr)
             warnings.append(msg)
         else:
-            csv_files = sorted(
+            raw_csv_files = [
                 p
                 for p in traces_dir.rglob("*.csv")
                 if p.is_file() and "trace" in p.name.lower()
+            ]
+            # Prefer workload-tagged paths before untagged copies when deduplicating identical files
+            csv_files = sorted(
+                raw_csv_files,
+                key=lambda p: (
+                    1 if infer_trace_workload(p, traces_dir, dwm_pid) == "untagged" else 0,
+                    str(p),
+                ),
             )
+            seen_hashes: set[str] = set()
             for csv_path in csv_files:
+                try:
+                    digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+                if digest in seen_hashes:
+                    continue
+                seen_hashes.add(digest)
                 summary = parse_single_trace_csv(csv_path, warnings)
                 if summary is None:
                     continue
