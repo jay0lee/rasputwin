@@ -223,6 +223,8 @@ def verify_ps1_script(ps1_text: str) -> None:
         (r"\?\.", "PS7 null-conditional ?."),
         (r"&&", "PS7 pipeline chain &&"),
         (r"\|\|", "PS7 pipeline chain ||"),
+        (r"\b0x[89A-Fa-f][0-9A-Fa-f]{7}\b", "Signed-negative 32-bit hex literal in PS 5.1 (use [uint32]::MaxValue or [Convert]::ToUInt32)"),
+        (r"\b\d+[lLuU]\b", "Ambiguous numeric literal suffix in PS 5.1 (use explicit [int64]/[uint32] cast)"),
     ]:
         m = re.search(bad_op, stripped)
         if m:
