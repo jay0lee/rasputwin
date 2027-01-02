@@ -760,7 +760,8 @@ static void CreateResourceCommon(
 
     BOOL wantHevcDpb = (isPlanarYuv &&
                         (BindFlags & D3D11_DDI_BIND_DECODER) != 0u &&
-                        Usage != D3D10_DDI_USAGE_STAGING &&
+                        Usage == D3D10_DDI_USAGE_DEFAULT &&
+                        (MapFlags & (D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE)) == 0u &&
                         res->Width >= 16u && res->Width <= 4096u &&
                         res->Height >= 16u && res->Height <= 4096u &&
                         (res->Width & 1u) == 0u && (res->Height & 1u) == 0u &&
@@ -4096,7 +4097,8 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     res->ActiveGpuVa      = res->Bo.GpuVa;
     res->ActiveCpuPtr     = res->Bo.CpuPtr;
     if (!res->IsPrimary && !res->IsShared &&
-        res->Usage == D3D10_DDI_USAGE_STAGING &&
+        (res->Usage == D3D10_DDI_USAGE_STAGING ||
+         (res->Usage == D3D10_DDI_USAGE_DYNAMIC && res->IsLinear)) &&
         res->Bo.SizeBytes <= (16ull * 1024ull * 1024ull)) {
         res->KeepBoLocked = TRUE;
     }

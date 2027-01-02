@@ -105,6 +105,11 @@ typedef struct _RASPUTWIN_DIAG_JSON_SNAPSHOT {
     ULONGLONG TfuJobs;
     ULONG     PrimaryFlips;
     ULONG     MpoFlips;
+    ULONG     MpoActivePlanes;
+    ULONG     MpoPeakPlanes;
+    ULONG     MpoChecks;
+    ULONG     MpoRejected;
+    ULONG     MpoLastRejectInfo;
     ULONG     MpoScalerBadMask;
     ULONGLONG MmuFaults;
     ULONG     Node0Tdrs;
@@ -590,13 +595,18 @@ static int CheckVc7Gpu(void)
         }
         if (NT_SUCCESS(mpoSt)) {
             ULONG scalerBad = mpoPkt.BadCob | mpoPkt.BadLbm | mpoPkt.BadUpm | mpoPkt.BadAxi | mpoPkt.HandleError;
-            printf("       HVS6 MPO3 Health : Planes=%lu (Peak=%lu, FlipMode=%lu) MpoFlips=%lu Checks=%lu (Rej=%lu) LBM=%luB UBM=%luB ScalerBad=%s(0x%lX)\n",
+            printf("       HVS6 MPO3 Health : Planes=%lu (Peak=%lu, FlipMode=%lu) MpoFlips=%lu Checks=%lu (Rej=%lu, LastRej=0x%lX) LBM=%luB UBM=%luB ScalerBad=%s(0x%lX)\n",
                    mpoPkt.HvsMpoActivePlanes, mpoPkt.HvsMpoPeakPlanes, mpoPkt.MpoFlipModeActive,
-                   mpoPkt.MpoFlips, mpoPkt.MpoCheckCalls, mpoPkt.MpoCheckRejected,
+                   mpoPkt.MpoFlips, mpoPkt.MpoCheckCalls, mpoPkt.MpoCheckRejected, mpoPkt.TestFailingPlane,
                    mpoPkt.HvsLbmSize, mpoPkt.HvsUbmSize,
                    (scalerBad == 0UL) ? "NONE" : "WARN", scalerBad);
-            g_Snap.MpoFlips         = mpoPkt.MpoFlips;
-            g_Snap.MpoScalerBadMask = scalerBad;
+            g_Snap.MpoFlips          = mpoPkt.MpoFlips;
+            g_Snap.MpoActivePlanes   = mpoPkt.HvsMpoActivePlanes;
+            g_Snap.MpoPeakPlanes     = mpoPkt.HvsMpoPeakPlanes;
+            g_Snap.MpoChecks         = mpoPkt.MpoCheckCalls;
+            g_Snap.MpoRejected       = mpoPkt.MpoCheckRejected;
+            g_Snap.MpoLastRejectInfo = mpoPkt.TestFailingPlane;
+            g_Snap.MpoScalerBadMask  = scalerBad;
         }
         if (n1Pkt != NULL && NT_SUCCESS(n1St)) {
             printf("       HEVC Node 1      : Ready=%s (%lu MHz) Frames=%llu Slices=%lu Ctx=%lu Fence=%lu/%lu Alloc=%llu KB P1Err=%llu TDRs=%lu\n",
@@ -1040,6 +1050,11 @@ static BOOL WriteJsonSummaryFile(const char *jsonPath, int failures)
     fprintf(fp, "    \"tfu_jobs\": %llu,\n", g_Snap.TfuJobs);
     fprintf(fp, "    \"primary_flips\": %lu,\n", g_Snap.PrimaryFlips);
     fprintf(fp, "    \"mpo_flips\": %lu,\n", g_Snap.MpoFlips);
+    fprintf(fp, "    \"mpo_active_planes\": %lu,\n", g_Snap.MpoActivePlanes);
+    fprintf(fp, "    \"mpo_peak_planes\": %lu,\n", g_Snap.MpoPeakPlanes);
+    fprintf(fp, "    \"mpo_checks\": %lu,\n", g_Snap.MpoChecks);
+    fprintf(fp, "    \"mpo_rejected\": %lu,\n", g_Snap.MpoRejected);
+    fprintf(fp, "    \"mpo_last_reject_hex\": \"0x%08lX\",\n", g_Snap.MpoLastRejectInfo);
     fprintf(fp, "    \"mpo_scaler_bad_mask\": %lu,\n", g_Snap.MpoScalerBadMask);
     fprintf(fp, "    \"mmu_faults\": %llu,\n", g_Snap.MmuFaults);
     fprintf(fp, "    \"node0_tdrs\": %lu,\n", g_Snap.Node0Tdrs);

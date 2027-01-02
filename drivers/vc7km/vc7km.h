@@ -192,6 +192,7 @@ typedef struct _VC7_TARGET_STATE {
     ULONG              ActiveUpmHandles;
     ULONG              ActiveUpmWords;
     ULONG              ActiveLbmWords;
+    ULONG              ActiveContentPlanes;
     volatile LONG      DlistSlotIndex;
     ULONG              LastLptrsSlot;
     volatile LONG      UpdatesSinceVsync;
