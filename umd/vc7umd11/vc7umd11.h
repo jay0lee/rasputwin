@@ -160,6 +160,7 @@ typedef struct _VC7_RING_SLOT {
     VC7_UMD_BO                ArenaBo;
     VC7_GPU_ARENA             Arena;
     UINT32                    PacketCount;
+    UINT32                    JobPacketCount;
     UINT64                    RetireFenceValue;
     struct _VC7_UMD_RESOURCE *RenamedHead;
 } VC7_RING_SLOT;
@@ -765,7 +766,33 @@ typedef struct _VC7_UMD_DEVICE {
 
     BOOL                                  RingInitialized;
     BOOL                                  DeviceLost;
+    BOOL                                  TraceEnabled;
     VC7_DRAW_CALL                         ScratchDraw;
+
+    /* Opt-in per-present UX performance telemetry (zero hot-path cost when TraceEnabled == FALSE) */
+    struct {
+        volatile LONG64 DrawCalls;
+        volatile LONG64 JobFlushes;
+        volatile LONG64 FenceWaitUs;
+        volatile LONG64 ShaderCompiles;
+        volatile LONG64 ShaderCompileUs;
+        volatile LONG64 ShaderCacheHits;
+        volatile LONG64 ShaderCacheMisses;
+        volatile LONG64 BoAllocs;
+        volatile LONG64 TextureUploads;
+        volatile LONG64 ReadbackWaitUs;
+        volatile LONG64 BlendDualSrcDraws;
+    } TraceCounters;
+    HANDLE                                hTraceFile;
+    CHAR                                 *TraceBuf;
+    UINT32                                TraceBufCap;
+    UINT32                                TraceBufUsed;
+    UINT32                                TraceBufferedFrames;
+    UINT64                                TraceFrameIdx;
+    LONGLONG                              TraceQpcFreq;
+    LONGLONG                              TraceStartQpc;
+    LONGLONG                              TraceLastPresentQpc;
+    SRWLOCK                               TraceLock;
 } VC7_UMD_DEVICE;
 
 /* =========================================================================
@@ -815,7 +842,97 @@ HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
 
 HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
 HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
+HRESULT Vc7UmdWaitFenceValueEx(VC7_UMD_DEVICE *Dev, UINT64 TargetValue, BOOL CountAsReadback);
 VOID    Vc7UmdYieldShortWait(VC7_UMD_DEVICE *Dev);
+
+/* Opt-in per-present UX telemetry lifecycle & zero-overhead inline counters (vc7umd_telemetry.cpp) */
+VOID Vc7UmdTraceInit(VC7_UMD_DEVICE *Dev);
+VOID Vc7UmdTraceDestroy(VC7_UMD_DEVICE *Dev);
+VOID Vc7UmdTraceOnPresent(VC7_UMD_DEVICE *Dev);
+
+static __inline UINT64 Vc7UmdTraceTicksToUs(LONGLONG DeltaTicks, LONGLONG Freq)
+{
+    UINT64 ticks;
+    UINT64 f;
+    if (DeltaTicks <= 0LL || Freq <= 0LL) {
+        return 0ULL;
+    }
+    ticks = (UINT64)DeltaTicks;
+    f     = (UINT64)Freq;
+    return (ticks / f) * 1000000ULL + ((ticks % f) * 1000000ULL) / f;
+}
+
+static __inline LONGLONG Vc7UmdTraceQpcNow(void)
+{
+    LARGE_INTEGER li;
+    if (QueryPerformanceCounter(&li)) {
+        return li.QuadPart;
+    }
+    return 0LL;
+}
+
+static __inline VOID Vc7UmdTraceRecordDraw(VC7_UMD_DEVICE *Dev, BOOL DualSrcBlend)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.DrawCalls);
+    if (DualSrcBlend) {
+        InterlockedIncrement64(&Dev->TraceCounters.BlendDualSrcDraws);
+    }
+}
+
+static __inline VOID Vc7UmdTraceAddJobFlushes(VC7_UMD_DEVICE *Dev, UINT32 Count)
+{
+    if (Count > 0u) {
+        InterlockedExchangeAdd64(&Dev->TraceCounters.JobFlushes, (LONG64)Count);
+    }
+}
+
+static __inline VOID Vc7UmdTraceAddFenceWaitTicks(VC7_UMD_DEVICE *Dev, LONGLONG DeltaTicks)
+{
+    UINT64 us = Vc7UmdTraceTicksToUs(DeltaTicks, Dev->TraceQpcFreq);
+    if (us > 0ULL) {
+        InterlockedExchangeAdd64(&Dev->TraceCounters.FenceWaitUs, (LONG64)us);
+    }
+}
+
+static __inline VOID Vc7UmdTraceAddReadbackWaitTicks(VC7_UMD_DEVICE *Dev, LONGLONG DeltaTicks)
+{
+    UINT64 us = Vc7UmdTraceTicksToUs(DeltaTicks, Dev->TraceQpcFreq);
+    if (us > 0ULL) {
+        InterlockedExchangeAdd64(&Dev->TraceCounters.ReadbackWaitUs, (LONG64)us);
+    }
+}
+
+static __inline VOID Vc7UmdTraceAddShaderCompileTicks(
+    VC7_UMD_DEVICE *Dev, LONGLONG DeltaTicks, BOOL CountCompile)
+{
+    UINT64 us = Vc7UmdTraceTicksToUs(DeltaTicks, Dev->TraceQpcFreq);
+    if (CountCompile) {
+        InterlockedIncrement64(&Dev->TraceCounters.ShaderCompiles);
+    }
+    if (us > 0ULL) {
+        InterlockedExchangeAdd64(&Dev->TraceCounters.ShaderCompileUs, (LONG64)us);
+    }
+}
+
+static __inline VOID Vc7UmdTraceIncShaderCacheHit(VC7_UMD_DEVICE *Dev)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.ShaderCacheHits);
+}
+
+static __inline VOID Vc7UmdTraceIncShaderCacheMiss(VC7_UMD_DEVICE *Dev)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.ShaderCacheMisses);
+}
+
+static __inline VOID Vc7UmdTraceIncBoAllocs(VC7_UMD_DEVICE *Dev)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.BoAllocs);
+}
+
+static __inline VOID Vc7UmdTraceIncTextureUploads(VC7_UMD_DEVICE *Dev)
+{
+    InterlockedIncrement64(&Dev->TraceCounters.TextureUploads);
+}
 
 HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET *Packet);
 HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdle);

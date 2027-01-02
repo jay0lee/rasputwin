@@ -1560,6 +1560,9 @@ static void CreateResourceCommon(
     }
 
     res->ActiveGpuVa = res->Bo.GpuVa;
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncBoAllocs(Dev);
+    }
     if (tier == Vc7TierCachedReadback) {
         res->CpuCacheDirty = TRUE;
     }
@@ -1765,6 +1768,9 @@ static void CreateResourceCommon(
         }
         if (res->InternalFormat == VC7_FMT_D24_UNORM_S8_UINT || res->HasSeparateStencil) {
             res->StencilNonZero = TRUE;
+        }
+        if (!isBuffer && Dev->TraceEnabled) {
+            Vc7UmdTraceIncTextureUploads(Dev);
         }
     }
 }
@@ -3776,9 +3782,10 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     Vc7UmdEndPassIfReferencing(dev, res);
 
     /* Wait for in-flight GPU writes (or reads on non-NOOVERWRITE writes) */
-    BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
+    BOOL doNotWait  = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
+    BOOL isReadback = (MapType == D3D10_DDI_MAP_READ || MapType == D3D10_DDI_MAP_READWRITE);
     UINT64 syncFence = 0ull;
-    if (MapType == D3D10_DDI_MAP_READ || MapType == D3D10_DDI_MAP_READWRITE) {
+    if (isReadback) {
         syncFence = res->LastWriteFence;
     } else if (MapType != D3D10_DDI_MAP_WRITE_NOOVERWRITE) {
         syncFence = (res->LastWriteFence > res->LastReadFence)
@@ -3798,7 +3805,7 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
                     Vc7UmdSetError(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
                     return;
                 }
-                HRESULT hrWait = Vc7UmdWaitFenceValue(dev, syncFence);
+                HRESULT hrWait = Vc7UmdWaitFenceValueEx(dev, syncFence, isReadback);
                 if (FAILED(hrWait)) {
                     Vc7UmdSetError(dev, hrWait);
                     return;
@@ -3814,8 +3821,12 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     }
 
     if (res->Bo.Tier == Vc7TierCachedReadback && res->GpuWroteNeedsCacheInval) {
+        const LONGLONG tCache0 = dev->TraceEnabled ? Vc7UmdTraceQpcNow() : 0LL;
         if (SUCCEEDED(Vc7UmdMaintainStagingCache(dev, res))) {
             res->GpuWroteNeedsCacheInval = FALSE;
+        }
+        if (dev->TraceEnabled) {
+            Vc7UmdTraceAddReadbackWaitTicks(dev, Vc7UmdTraceQpcNow() - tCache0);
         }
     }
 

@@ -840,6 +840,9 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphicsPreh
         if (!e->IsCompute && HashEqual(&e->Key, &progKey)) {
             ReleaseSRWLockShared(&cache->Lock);
             InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMemHits);
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
             return e;
         }
     }
@@ -880,6 +883,8 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphicsPreh
     }
 
     /* Cold miss: L1 DXBC->SPIR-V + Mesa V3D 7.1 compile + serialize to runtime/adapter caches */
+    const BOOL traceCompile = (!fromRuntimeCache && !fromAdapterCache && Dev->TraceEnabled) ? TRUE : FALSE;
+    const LONGLONG tComp0   = traceCompile ? Vc7UmdTraceQpcNow() : 0LL;
     if (!fromRuntimeCache && !fromAdapterCache) {
         const UINT32 *vsSpirv = (VsSpirv && VsSpirvWords > 0u) ? VsSpirv : NULL;
         UINT32 vsWords        = vsSpirv ? VsSpirvWords : 0u;
@@ -954,6 +959,9 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphicsPreh
             Vc7V3dFreeGraphics(&newEntry->Graphics);
             HeapFree(GetProcessHeap(), 0, newEntry);
             InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMemHits);
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
             return e;
         }
     }
@@ -970,10 +978,20 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphicsPreh
 
     if (fromRuntimeCache) {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgRuntimeHits);
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncShaderCacheHit(Dev);
+        }
     } else if (fromAdapterCache) {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.AdapterHits);
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncShaderCacheHit(Dev);
+        }
     } else {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMisses);
+        if (traceCompile) {
+            Vc7UmdTraceIncShaderCacheMiss(Dev);
+            Vc7UmdTraceAddShaderCompileTicks(Dev, Vc7UmdTraceQpcNow() - tComp0, TRUE);
+        }
     }
     return newEntry;
 }
@@ -1059,6 +1077,9 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
         if (e->IsCompute && HashEqual(&e->Key, &progKey)) {
             ReleaseSRWLockShared(&cache->Lock);
             InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMemHits);
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
             return e;
         }
     }
@@ -1097,6 +1118,8 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
         }
     }
 
+    const BOOL traceCompile = (!fromRuntimeCache && !fromAdapterCache && Dev->TraceEnabled) ? TRUE : FALSE;
+    const LONGLONG tComp0   = traceCompile ? Vc7UmdTraceQpcNow() : 0LL;
     if (!fromRuntimeCache && !fromAdapterCache) {
         const UINT32 *csSpirv = (CsSpirv && CsSpirvWords > 0u) ? CsSpirv : NULL;
         UINT32 csWords        = csSpirv ? CsSpirvWords : 0u;
@@ -1149,6 +1172,9 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
             Vc7V3dFreeCompute(&newEntry->Compute);
             HeapFree(GetProcessHeap(), 0, newEntry);
             InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMemHits);
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
             return e;
         }
     }
@@ -1165,10 +1191,20 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
 
     if (fromRuntimeCache) {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgRuntimeHits);
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncShaderCacheHit(Dev);
+        }
     } else if (fromAdapterCache) {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.AdapterHits);
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncShaderCacheHit(Dev);
+        }
     } else {
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMisses);
+        if (traceCompile) {
+            Vc7UmdTraceIncShaderCacheMiss(Dev);
+            Vc7UmdTraceAddShaderCompileTicks(Dev, Vc7UmdTraceQpcNow() - tComp0, TRUE);
+        }
     }
     return newEntry;
 }

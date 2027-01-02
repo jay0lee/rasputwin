@@ -242,6 +242,9 @@ static void CreateGraphicsShaderCommon(
     const UINT32 *spirvWords = NULL;
     UINT32 wordCount = 0u;
     char errBuf[256] = { 0 };
+    const BOOL traceStage   = Dev->TraceEnabled;
+    const UINT64 prevMisses = traceStage ? Dev->ShaderCache.Stats.StageMisses : 0ull;
+    const LONGLONG tStage0  = traceStage ? Vc7UmdTraceQpcNow() : 0LL;
     if (!Vc7UmdShaderCacheGetOrTranslateDxbc(
             &Dev->ShaderCache, stageTag,
             sh->DxbcBytes, sh->DxbcSize,
@@ -263,6 +266,9 @@ static void CreateGraphicsShaderCommon(
             Vc7UmdSetError(Dev, E_INVALIDARG);
             return;
         }
+    }
+    if (traceStage && Dev->ShaderCache.Stats.StageMisses > prevMisses) {
+        Vc7UmdTraceAddShaderCompileTicks(Dev, Vc7UmdTraceQpcNow() - tStage0, FALSE);
     }
 
     sh->SpirvWords         = spirvWords;
@@ -727,6 +733,9 @@ extern "C" VOID APIENTRY Vc7CreateComputeShader(
     }
 
     char errBuf[256] = { 0 };
+    const BOOL traceStage   = dev->TraceEnabled;
+    const UINT64 prevMisses = traceStage ? dev->ShaderCache.Stats.StageMisses : 0ull;
+    const LONGLONG tStage0  = traceStage ? Vc7UmdTraceQpcNow() : 0LL;
     if (!Vc7UmdShaderCacheGetOrTranslateDxbc(
             &dev->ShaderCache, 0x53433756u,
             sh->DxbcBytes, sh->DxbcSize,
@@ -737,6 +746,9 @@ extern "C" VOID APIENTRY Vc7CreateComputeShader(
         sh->DxbcSize  = 0u;
         Vc7UmdSetError(dev, E_INVALIDARG);
         return;
+    }
+    if (traceStage && dev->ShaderCache.Stats.StageMisses > prevMisses) {
+        Vc7UmdTraceAddShaderCompileTicks(dev, Vc7UmdTraceQpcNow() - tStage0, FALSE);
     }
     sh->StageKeyValid      = TRUE;
     sh->UsesTypedUavImages = Vc7V3dSpirvUsesStorageImages(sh->SpirvWords, sh->SpirvWordCount)
@@ -1420,7 +1432,11 @@ extern "C" VOID APIENTRY Vc7QueryGetData(
         ready = (q->TargetFenceValue == 0ull) ||
                 (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
         if (!ready && polls >= 16u) {
+            const LONGLONG tYield0 = dev->TraceEnabled ? Vc7UmdTraceQpcNow() : 0LL;
             Vc7UmdYieldShortWait(dev);
+            if (dev->TraceEnabled) {
+                Vc7UmdTraceAddReadbackWaitTicks(dev, Vc7UmdTraceQpcNow() - tYield0);
+            }
             ready = (q->TargetFenceValue == 0ull) ||
                     (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
         }

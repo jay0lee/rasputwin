@@ -1256,6 +1256,9 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
         Vc7UmdBoDestroy(Dev, &tmpCached);
     }
 
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncTextureUploads(Dev);
+    }
     Res->ShadowUifDirty        = FALSE;
     Res->ShadowUifRefreshedSeq = Dev->NextFenceValue + 1ull;
     return TRUE;
@@ -2736,6 +2739,10 @@ static void EmitDrawCommon(
                             }
                         }
                         hotAp->DrawCount++;
+                        if (Dev->TraceEnabled) {
+                            Vc7UmdTraceIncShaderCacheHit(Dev);
+                            Vc7UmdTraceRecordDraw(Dev, Dev->LastCompiledFsKey.SoftwareBlend ? TRUE : FALSE);
+                        }
                         RecordOcclusionDraw(Dev);
                         Dev->DirtyFlags = 0u;
                         return;
@@ -2856,6 +2863,9 @@ static void EmitDrawCommon(
         Dev->LastCompiledPs == ps &&
         memcmp(&Dev->LastCompiledFsKey, &fsKey, sizeof(fsKey)) == 0) {
         prog = Dev->LastCompiledProg;
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncShaderCacheHit(Dev);
+        }
     } else {
         /* 2-way 64-entry zero-lock shader-variant cache (eliminates BLAKE3 & SRWLOCK on shader switches) */
         UINT32 vIdx = HashVariantSlotIndex(vs, gsKeyPtr, ps, &fsKey);
@@ -2866,11 +2876,19 @@ static void EmitDrawCommon(
             s0->Vs == vs && s0->Gs == gsKeyPtr && s0->Ps == ps &&
             memcmp(&s0->FsKey, &fsKey, sizeof(fsKey)) == 0) {
             prog = s0->Prog;
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
         } else if (s1->Prog != NULL &&
                    s1->Vs == vs && s1->Gs == gsKeyPtr && s1->Ps == ps &&
                    memcmp(&s1->FsKey, &fsKey, sizeof(fsKey)) == 0) {
             prog = s1->Prog;
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(Dev);
+            }
         } else {
+            BOOL variantEvict = (s0->Prog != NULL && s1->Prog != NULL) ? TRUE : FALSE;
+            LONG64 prevCompiles = Dev->TraceEnabled ? Dev->TraceCounters.ShaderCompiles : 0LL;
             BOOL useCustomPs = (ps && ps->Valid && ps->DxbcBytes);
             const VOID *psDxbc = useCustomPs ? ps->DxbcBytes : g_Vc7BuiltinClearPsDxbc;
             UINT32 psDxbcSize  = useCustomPs ? ps->DxbcSize  : (UINT32)sizeof(g_Vc7BuiltinClearPsDxbc);
@@ -2894,6 +2912,9 @@ static void EmitDrawCommon(
                 &fsKey, errBuf, sizeof(errBuf));
             if (!prog || !prog->Uploaded) {
                 return;
+            }
+            if (Dev->TraceEnabled && variantEvict && Dev->TraceCounters.ShaderCompiles == prevCompiles) {
+                Vc7UmdTraceIncShaderCacheMiss(Dev);
             }
             VC7_SHADER_VARIANT_SLOT *dstSlot = (s0->Prog == NULL) ? s0
                                              : (s1->Prog == NULL) ? s1
@@ -3213,6 +3234,9 @@ static void EmitDrawCommon(
                 }
             }
             ap->DrawCount++;
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceRecordDraw(Dev, fsKey.SoftwareBlend ? TRUE : FALSE);
+            }
             RecordOcclusionDraw(Dev);
             ap->ScratchDrawValid = TRUE;
             Dev->DirtyFlags      = 0u;
@@ -3737,6 +3761,11 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
                     DstRes->Yuy2ScanoutDirty = TRUE;
                 }
                 Dev->DirtyFlags       |= VC7_DIRTY_SRV;
+                if (Dev->TraceEnabled &&
+                    (SrcRes->Usage == D3D10_DDI_USAGE_STAGING || SrcRes->Usage == D3D10_DDI_USAGE_DYNAMIC) &&
+                    DstRes->Usage == D3D10_DDI_USAGE_DEFAULT) {
+                    Vc7UmdTraceIncTextureUploads(Dev);
+                }
             }
             return hr;
         }
@@ -3799,6 +3828,9 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
                 }
             }
             DrawWcBarrier();
+            if (Dev->TraceEnabled) {
+                Vc7UmdTraceIncTextureUploads(Dev);
+            }
             if (!dstWasLocked && !DstRes->KeepBoLocked && DstRes->MapRefCount == 0u) {
                 UnlockBoLocal(Dev, &DstRes->Bo);
             }
@@ -4145,6 +4177,9 @@ extern "C" VOID APIENTRY Vc7Dispatch(
         if (cs->LastCompiledCompute != NULL &&
             memcmp(&cs->LastCsKey, &csKey, sizeof(csKey)) == 0) {
             csProg = cs->LastCompiledCompute;
+            if (dev->TraceEnabled) {
+                Vc7UmdTraceIncShaderCacheHit(dev);
+            }
         } else {
             char errBuf[256] = { 0 };
             csProg = Vc7UmdShaderCacheGetOrCompileComputeEx(
@@ -4159,6 +4194,8 @@ extern "C" VOID APIENTRY Vc7Dispatch(
             cs->LastCsKey           = csKey;
             cs->LastCompiledCompute = csProg;
         }
+    } else if (dev->TraceEnabled) {
+        Vc7UmdTraceIncShaderCacheHit(dev);
     }
 
     (void)Vc7UmdEndPass(dev);
@@ -4244,6 +4281,9 @@ extern "C" VOID APIENTRY Vc7Dispatch(
             outGpuVa, outBytes, outIsCached ? true : false,
             &pkt)) {
         if (SUCCEEDED(Vc7UmdAppendPacket(dev, &pkt))) {
+            if (dev->TraceEnabled) {
+                Vc7UmdTraceRecordDraw(dev, FALSE);
+            }
             for (UINT32 li = 0u; li < linearTexUavCount; ++li) {
                 VC7_UMD_UAV *lu = linearTexUavs[li];
                 (void)SyncLinearRgbFromShadowUif(
@@ -5833,6 +5873,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                                     res->LastWriteFence = dev->NextFenceValue + 1ull;
                                     res->ShadowUifDirty = TRUE;
                                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    if (dev->TraceEnabled) {
+                                        Vc7UmdTraceIncTextureUploads(dev);
+                                    }
                                     return;
                                 }
                             }
@@ -5877,6 +5920,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                                     res->LastWriteFence = dev->NextFenceValue + 1ull;
                                     res->ShadowUifDirty = TRUE;
                                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    if (dev->TraceEnabled) {
+                                        Vc7UmdTraceIncTextureUploads(dev);
+                                    }
                                     return;
                                 }
                             }
@@ -5955,6 +6001,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                     (void)Vc7UmdFlushCommandStream(dev, TRUE);
                     res->ShadowUifDirty = TRUE;
                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                    if (dev->TraceEnabled) {
+                        Vc7UmdTraceIncTextureUploads(dev);
+                    }
                 }
                 Vc7UmdBoDestroy(dev, &tmpRes.Bo);
             }
@@ -6095,6 +6144,9 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
                     res->ShadowUifDirty = TRUE;
                     dev->DirtyFlags    |= VC7_DIRTY_SRV;
                 }
+            }
+            if (dev->TraceEnabled) {
+                Vc7UmdTraceIncTextureUploads(dev);
             }
         }
     }

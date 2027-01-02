@@ -281,6 +281,9 @@ static HRESULT PresentCommon(
     }
 
     if (!Dev->HasDXGICallbacks || !Dev->DXGICallbacks.pfnPresentCb) {
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceOnPresent(Dev);
+        }
         return S_OK;
     }
 
@@ -291,7 +294,11 @@ static HRESULT PresentCommon(
     cb.pDXGIContext   = pDXGIContext;
     cb.hContext       = Dev->hContext;
 
-    return Dev->DXGICallbacks.pfnPresentCb(Dev->hRTDevice.handle, &cb);
+    HRESULT hrPres = Dev->DXGICallbacks.pfnPresentCb(Dev->hRTDevice.handle, &cb);
+    if (SUCCEEDED(hrPres) && Dev->TraceEnabled) {
+        Vc7UmdTraceOnPresent(Dev);
+    }
+    return hrPres;
 }
 
 static HRESULT __stdcall Vc7DxgiPresent(DXGI_DDI_ARG_PRESENT *p)
@@ -1017,9 +1024,16 @@ static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY
     }
 
     if (!dev->HasDXGICallbacks || !dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb) {
+        if (dev->TraceEnabled) {
+            Vc7UmdTraceOnPresent(dev);
+        }
         return S_OK;
     }
-    return dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(dev->hRTDevice.handle, &cb);
+    HRESULT hrMpo = dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(dev->hRTDevice.handle, &cb);
+    if (SUCCEEDED(hrMpo) && dev->TraceEnabled) {
+        Vc7UmdTraceOnPresent(dev);
+    }
+    return hrMpo;
 }
 
 static HRESULT PresentMpo1Common(
@@ -1110,6 +1124,9 @@ static HRESULT PresentMpo1Common(
     }
 
     if (!Dev->HasDXGICallbacks) {
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceOnPresent(Dev);
+        }
         return S_OK;
     }
 
@@ -1120,7 +1137,11 @@ static HRESULT PresentMpo1Common(
         cb1.pDXGIContext      = pDXGIContext;
         cb1.PresentPlaneCount = (DWORD)PresentPlaneCount;
         cb1.ppPresentPlanes   = (PresentPlaneCount > 0u) ? pPlaneInfos : NULL;
-        return Dev->DXGICallbacks.pfnPresentMultiplaneOverlay1Cb(Dev->hRTDevice.handle, &cb1);
+        HRESULT hrMpo1 = Dev->DXGICallbacks.pfnPresentMultiplaneOverlay1Cb(Dev->hRTDevice.handle, &cb1);
+        if (SUCCEEDED(hrMpo1) && Dev->TraceEnabled) {
+            Vc7UmdTraceOnPresent(Dev);
+        }
+        return hrMpo1;
     }
 
     if (Dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb != NULL) {
@@ -1135,9 +1156,16 @@ static HRESULT PresentMpo1Common(
                 cb.AllocationInfoCount++;
             }
         }
-        return Dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(Dev->hRTDevice.handle, &cb);
+        HRESULT hrMpo0 = Dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(Dev->hRTDevice.handle, &cb);
+        if (SUCCEEDED(hrMpo0) && Dev->TraceEnabled) {
+            Vc7UmdTraceOnPresent(Dev);
+        }
+        return hrMpo0;
     }
 
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceOnPresent(Dev);
+    }
     return S_OK;
 }
 
