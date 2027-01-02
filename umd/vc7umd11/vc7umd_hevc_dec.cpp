@@ -132,6 +132,8 @@ typedef struct _VC7_UMD_HEVC_DECODER {
     UINT32                        StageBsBytes;
     const UINT8                  *DirectBsPtr;
     UINT32                        DirectBsBytes;
+    VC7_HEVC_PIC_DESC            *PicDescBuf;
+    UINT32                        PicDescCap;
 } VC7_UMD_HEVC_DECODER;
 
 static inline UINT32 AlignUp32(UINT32 Val, UINT32 Align)
@@ -1149,6 +1151,11 @@ static VOID DestroyHevcDecoderInternal(VC7_UMD_DEVICE *Dev, VC7_UMD_HEVC_DECODER
         Dec->StageBs    = NULL;
         Dec->StageBsCap = 0u;
     }
+    if (Dec->PicDescBuf) {
+        HeapFree(GetProcessHeap(), 0, Dec->PicDescBuf);
+        Dec->PicDescBuf = NULL;
+        Dec->PicDescCap = 0u;
+    }
 
     if (Dev) {
         for (UINT32 i = 0u; i < VC7_UMD_HEVC_RING_SLOTS; ++i) {
@@ -1204,23 +1211,12 @@ extern "C" HRESULT Vc7UmdWaitHevcFenceOnNode0(
     VC7_UMD_RESOURCE *Res,
     UINT32 SliceIndex)
 {
-    if (!Dev || !Res || Res->LastHevcFence == 0) {
-        return S_OK;
-    }
-    UINT64 targetVal = (SliceIndex < VC7_UMD_MAX_HEVC_DPB_SLICES)
-        ? Res->SliceHevcFence[SliceIndex]
-        : Res->LastHevcWriteFence;
-    if (targetVal == 0ull) {
-        return S_OK;
-    }
-    /* In WDDM software scheduling (HwSchMode = 0) with Node 1's direct monitored-fence
-     * write in Node1Dpc, WaitForSynchronizationObjectFromGpuCb (EngineAffinity = 0) can
-     * release Node 0 before Phase-2 DRAM retirement on Frame 0 AND registers a VidSch
-     * cross-context wait block that spikes Vc7DpcRoutine (CPU 3) to >150 us.
-     * Spin-polling *LastHevcFenceCpuVa in user mode returns in 0 syscalls when steady-state
-     * B-frame reorder has already retired the frame, and guarantees Phase-2 DRAM visibility
-     * before Node 0 detile submission with zero kernel DPC wait-block overhead. */
-    return WaitHevcFenceValueCpu(Dev, Res->LastHevcFence, Res->LastHevcFenceCpuVa, targetVal);
+    /* KMD Vc7CmdHevcDetileBind gates Node 0 execution on per-slice QueuedDecodeSeq
+     * completion in Node1Dpc -> Node0Dpc with 0 user-mode CPU spin or timer waits. */
+    (void)Dev;
+    (void)Res;
+    (void)SliceIndex;
+    return S_OK;
 }
 
 extern "C" HRESULT Vc7UmdWaitHevcFenceCpu(
@@ -1534,6 +1530,7 @@ extern "C" HRESULT APIENTRY Vc7HevcCreateVideoDecoder(
         if (FAILED(hr)) { DestroyHevcDecoderInternal(dev, dec); return hr; }
     }
 
+    dev->HasHevcDecoder = TRUE;
     return S_OK;
 }
 
@@ -1713,13 +1710,22 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
         return;
     }
 
-    /* Build PicDesc in cached heap/stack first (zero WC reads while parsing slices!) */
-    VC7_HEVC_PIC_DESC *pic = (VC7_HEVC_PIC_DESC *)HeapAlloc(
-        GetProcessHeap(), HEAP_ZERO_MEMORY, picDescBytes);
-    if (!pic) {
-        Vc7UmdSetError(dev, E_OUTOFMEMORY);
-        return;
+    /* Build PicDesc in persistent cached decoder buffer (zero HeapAlloc/HeapFree per frame, zero WC reads!) */
+    if (!dec->PicDescBuf || dec->PicDescCap < picDescBytes) {
+        UINT32 newCap = (picDescBytes > 65536u) ? AlignUp32(picDescBytes, 65536u) : 65536u;
+        VC7_HEVC_PIC_DESC *newBuf = (VC7_HEVC_PIC_DESC *)HeapAlloc(GetProcessHeap(), 0, newCap);
+        if (!newBuf) {
+            Vc7UmdSetError(dev, E_OUTOFMEMORY);
+            return;
+        }
+        if (dec->PicDescBuf) {
+            HeapFree(GetProcessHeap(), 0, dec->PicDescBuf);
+        }
+        dec->PicDescBuf = newBuf;
+        dec->PicDescCap = newCap;
     }
+    VC7_HEVC_PIC_DESC *pic = dec->PicDescBuf;
+    memset(pic, 0, picDescBytes);
 
     pic->Magic     = VC7_HEVC_PIC_DESC_MAGIC;
     pic->Version   = VC7_HEVC_PIC_DESC_VERSION;
@@ -1877,7 +1883,6 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
         VC7_HEVC_SLICE_DESC *dstSl = &pic->Slices[validSlices];
         HEVC_PARSED_SLICE_OUT meta;
         if (!ParseHevcSliceHeader(pp, nalPtr, rawLen, picCtbW, picCtbH, lastIndep, dstSl, &meta)) {
-            HeapFree(GetProcessHeap(), 0, pic);
             Vc7UmdSetError(dev, E_FAIL);
             return;
         }
@@ -1906,7 +1911,6 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
          * (cabacPhys & 63ULL) in HEVC_P1_BS_CTRL[5:0] (0x0048), so pass full CabacByteOffset >= 2 intact. */
         bsWritePos = AlignUp32(bsWritePos, 64u);
         if ((UINT64)bsWritePos + (UINT64)rawLen + 64ull > slot->BitstreamBo.SizeBytes) {
-            HeapFree(GetProcessHeap(), 0, pic);
             Vc7UmdSetError(dev, E_OUTOFMEMORY);
             return;
         }
@@ -1933,7 +1937,6 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     }
 
     if (validSlices == 0u) {
-        HeapFree(GetProcessHeap(), 0, pic);
         return;
     }
 
@@ -1954,7 +1957,6 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     pic->TotalBytes = finalPicDescBytes;
 
     memcpy(slot->PicDescBo.CpuPtr, pic, finalPicDescBytes);
-    HeapFree(GetProcessHeap(), 0, pic);
 
     /* 8. Emit Vc7CmdHevcDecode on Node 1 & signal per-decoder monitored fence */
     VC7_CMD_STREAM_HEADER *hdr = (VC7_CMD_STREAM_HEADER *)slot->CmdBo.CpuPtr;
@@ -2034,13 +2036,4 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     dev->DirtyFlags |= VC7_DIRTY_SRV;
 
     dec->CurSlot = (dec->CurSlot + 1u) & (VC7_UMD_HEVC_RING_SLOTS - 1u);
-
-    /* When decoding directly into a cross-process shared surface (e.g. Chrome zero-copy
-     * SHARED_NTHANDLE DirectComposition), retire Phase-2 DRAM reconstruction before returning
-     * so dwm.exe's Node 0 VideoProcessorBlt never races an in-flight Node 1 decode. */
-    const UINT kCrossProcShareMask =
-        D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
-    if ((outRes->MiscFlags & kCrossProcShareMask) != 0u) {
-        (void)WaitHevcFenceValueCpu(dev, dec->hHevcFence, dec->pHevcFenceCpuVa, fenceVal);
-    }
 }

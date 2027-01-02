@@ -87,10 +87,10 @@ extern "C" {
 #define VC7_UMD_QUERY_POOL_BYTES    (64u * 1024u)              /* 64 KB cached query pool (1024 x 64B slots) */
 #define VC7_UMD_QUERY_SLOT_BYTES    64u
 #define VC7_UMD_QUERY_SLOT_COUNT    (VC7_UMD_QUERY_POOL_BYTES / VC7_UMD_QUERY_SLOT_BYTES)
-#define VC7_UMD_DYNAMIC_DISCARD_MAX     (64u * 1024u)              /* 64 KB CB arena sub-alloc threshold */
-#define VC7_UMD_DYN_ARENA_NON_CB_MAX    (16u * 1024u)              /* <= 16 KB non-CB dynamic buffers use CbShadow+Arena */
-#define VC7_UMD_DYN_BO_RING             16u                        /* 16-slot persistent BO ring for > 16 KB streaming VB/IBs */
-#define VC7_UMD_BO_POOL_SLOTS           64u                        /* Per-device Segment-2 standalone BO recycle pool */
+#define VC7_UMD_DYNAMIC_DISCARD_MAX     (256u * 1024u)             /* 256 KB CB arena sub-alloc threshold */
+#define VC7_UMD_DYN_ARENA_NON_CB_MAX    (64u * 1024u)              /* <= 64 KB non-CB dynamic buffers use CbShadow+Arena */
+#define VC7_UMD_DYN_BO_RING             16u                        /* 16-slot persistent BO ring for > 64 KB streaming VB/IBs */
+#define VC7_UMD_BO_POOL_SLOTS           256u                       /* Per-device Segment-2 standalone BO recycle pool */
 #define VC7_UMD_BO_POOL_MAX_BYTES       (64ull * 1024ull * 1024ull)
 #define VC7_UMD_BO_POOL_ITEM_MAX        (16ull * 1024ull * 1024ull)
 #define VC7_UMD_UIF_SHADOW_MAX_BYTES    (8u * 1024u * 1024u)
@@ -778,6 +778,7 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_UMD_RESOURCE                     *MpoResListTail;
     HANDLE                                hHiWaitTimer;
     BOOL                                  HiWaitTimerTried;
+    BOOL                                  HasHevcDecoder;
 
     /* D3D11 pipeline state, lazy TBDR render pass & pending clears */
     VC7_UMD_PIPELINE_STATE                State;

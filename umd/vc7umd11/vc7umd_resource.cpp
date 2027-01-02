@@ -741,24 +741,32 @@ static void CreateResourceCommon(
     /* Keep windowed/XAML/AppContainer RGB8 flip swapchains (StartMenuExperienceHost, Explorer,
      * Chrome UI) in Segment 2 native UIF tiling (CpuVisible=1, zero ShadowUifBo TFU blits in DWM),
      * while promoting <=4K planar YUV (NV12/P010), YUY2, and displayable RGB10A2 swapchains to Segment 1 MPO3. */
-    BOOL wantDwmRgbMpo  = (!isBuffer &&
-                           isDwmProcess &&
-                           isMpoRgbFmt &&
-                           !isExactModePrimary &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantRgb10Mpo   = (!isBuffer &&
-                           Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantYuy2Mpo    = (isYuy2 &&
-                           (res->Width & 1u) == 0u &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
-                            (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantMpoOverlay = (!isBuffer &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           ((isPlanarYuv && !isPrivateNonMpoYuv) || wantRgb10Mpo || wantYuy2Mpo || wantDwmRgbMpo) &&
+    BOOL wantDwmRgbMpo   = (!isBuffer &&
+                            isDwmProcess &&
+                            isMpoRgbFmt &&
+                            !isExactModePrimary &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantVideoRgbMpo = (!isBuffer &&
+                            Dev->HasHevcDecoder &&
+                            isMpoRgbFmt &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            isOptFlipPrimary &&
+                            res->Width >= 640u &&
+                            res->Height >= 360u);
+    BOOL wantRgb10Mpo    = (!isBuffer &&
+                            Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantYuy2Mpo     = (isYuy2 &&
+                            (res->Width & 1u) == 0u &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
+                             (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantMpoOverlay  = (!isBuffer &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            ((isPlanarYuv && !isPrivateNonMpoYuv) || wantRgb10Mpo || wantYuy2Mpo ||
+                             wantDwmRgbMpo || wantVideoRgbMpo) &&
                            Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
                            !res->IsCube &&
                            !wantHevcDpb &&
