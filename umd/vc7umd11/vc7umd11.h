@@ -76,7 +76,7 @@ extern "C" {
 
 #define VC7_UMD_RING_SLOTS          8u
 #define VC7_UMD_CMD_BO_BYTES        (64u * 1024u)              /* 64 KB command stream BO per slot */
-#define VC7_UMD_ARENA_INIT_BYTES    (512u * 1024u)             /* 512 KB initial WC arena BO per slot (4 MB/device) */
+#define VC7_UMD_ARENA_INIT_BYTES    (2u * 1024u * 1024u)       /* 2 MB initial WC arena BO per slot (avoids startup pass splits) */
 #define VC7_UMD_ARENA_MID_BYTES     (4u * 1024u * 1024u)       /* 4 MB mid-tier WC arena on first overflow */
 #define VC7_UMD_ARENA_MAX_BYTES     (24u * 1024u * 1024u)      /* 24 MB max WC arena (zero mid-frame flush on 1000+ fish) */
 #define VC7_UMD_ARENA_BO_BYTES      VC7_UMD_ARENA_INIT_BYTES
