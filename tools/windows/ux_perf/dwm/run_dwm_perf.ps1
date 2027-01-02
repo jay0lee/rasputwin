@@ -962,7 +962,8 @@ if (-not ("RasPutWinUxPerf.NativeWin32" -as [type])) {
 # Session 0 -> Interactive Console Session 1 Self-Dispatch
 # ============================================================================
 $currentSessionId = (Get-Process -Id $PID).SessionId
-$consoleSessionId = [int][RasPutWinUxPerf.NativeWin32]::WTSGetActiveConsoleSessionId()
+$rawConsoleSid    = [uint32][RasPutWinUxPerf.NativeWin32]::WTSGetActiveConsoleSessionId()
+$consoleSessionId = $(if ($rawConsoleSid -eq [uint32]::MaxValue) { -1 } else { [int]$rawConsoleSid })
 
 if (-not $InSession1 -and $consoleSessionId -gt 0 -and $currentSessionId -ne $consoleSessionId) {
     Write-Host "[Session0->Session1] Current session=$currentSessionId, active console session=$consoleSessionId. Dispatching interactive task..."
@@ -1040,12 +1041,12 @@ exit `$rc
         while ($swWait.Elapsed.TotalSeconds -lt 300) {
             Start-Sleep -Milliseconds 500
             if (Test-Path -LiteralPath $s1LogPath) {
-                $lines = @(Get-Content -LiteralPath $s1LogPath -ErrorAction SilentlyContinue)
-                if ($lines.Count -gt $printedLines) {
-                    for ($li = $printedLines; $li -lt $lines.Count; $li++) {
+                [string[]]$lines = @(Get-Content -LiteralPath $s1LogPath -ErrorAction SilentlyContinue | ForEach-Object { [string]$_ })
+                if ($lines.Length -gt $printedLines) {
+                    for ($li = $printedLines; $li -lt $lines.Length; $li++) {
                         Write-Host $lines[$li]
                     }
-                    $printedLines = $lines.Count
+                    $printedLines = $lines.Length
                 }
             }
             if (Test-Path -LiteralPath $s1ExitPath) {
@@ -1134,7 +1135,7 @@ function Get-RasPutWinTelemetry([string]$tag) {
     }
 
     if ($diagExe) {
-        $stdoutLines = @(& $diagExe --json $jsonFile 2>&1)
+        [string[]]$stdoutLines = @(& $diagExe --json $jsonFile 2>&1 | ForEach-Object { [string]$_ })
         if (Test-Path -LiteralPath $jsonFile) {
             try {
                 $parsed = Get-Content -LiteralPath $jsonFile -Raw | ConvertFrom-Json
@@ -1162,7 +1163,7 @@ function Get-RasPutWinTelemetry([string]$tag) {
                 }
             } catch { }
         }
-        if (-not $result.ok -and $stdoutLines.Count -gt 0) {
+        if (-not $result.ok -and $stdoutLines.Length -gt 0) {
             foreach ($ln in $stdoutLines) {
                 $s = [string]$ln
                 if ($s -match "SoC Temperature\s*:\s*([0-9.]+)\s*C") {
@@ -1293,7 +1294,7 @@ function Save-KeyframeAndMarker(
 }
 
 function Get-IntervalStats([double[]]$deltasMs) {
-    if (-not $deltasMs -or $deltasMs.Count -eq 0) {
+    if ($null -eq $deltasMs -or $deltasMs.Length -eq 0) {
         return @{
             count             = 0
             avg_ms            = 0.0
@@ -1503,11 +1504,16 @@ $browserUserDir = Join-Path $env:TEMP ("rpw_dwm_chrome_" + [Guid]::NewGuid().ToS
 $notepadProc    = $null
 $explorerHwnd   = [IntPtr]::Zero
 $settingsHwnd   = [IntPtr]::Zero
-$preSettingsPids = @((Get-Process -Name "SystemSettings" -ErrorAction SilentlyContinue) | ForEach-Object { $_.Id })
+[int[]]$preSettingsPids = @((Get-Process -Name "SystemSettings" -ErrorAction SilentlyContinue) | ForEach-Object { [int]$_.Id })
 
-$sampler        = New-Object RasPutWinUxPerf.DwmFrameSampler
-$scenarioMeta   = [ordered]@{}
-$keyframeChecks = @()
+$sampler            = New-Object RasPutWinUxPerf.DwmFrameSampler
+$scenarioMeta       = [ordered]@{}
+$keyframeChecks     = New-Object System.Collections.Generic.List[hashtable]
+$activeDiagBaseline = $preDiag
+$swB                = New-Object System.Diagnostics.Stopwatch
+$swC                = New-Object System.Diagnostics.Stopwatch
+$swD                = New-Object System.Diagnostics.Stopwatch
+$swE                = New-Object System.Diagnostics.Stopwatch
 
 try {
     # Dismiss any open Start/Flyout before staging
@@ -1526,7 +1532,7 @@ try {
     [RasPutWinUxPerf.NativeWin32]::StageWindowExact($ctForm.Handle, 60, 40, 1160, 600)
     $ctForm.Refresh()
     $kfCt = Save-KeyframeAndMarker -fileName "keyframe_cleartype.jpg" -winRect @(60, 40, 1220, 640) -clientRect @(72, 78, 1208, 628) -expectLightBg $true
-    $keyframeChecks += $kfCt
+    $keyframeChecks.Add($kfCt)
     Write-Host "      keyframe_cleartype.jpg -> captured=$($kfCt.captured), pass=$($kfCt.pass) ($($kfCt.reason)), ssim=$($kfCt.ssim)"
 
     # A2. Windows Settings (ms-settings:display) non-maximized at [80, 40, 1200, 640]
@@ -1542,7 +1548,7 @@ try {
         Start-Sleep -Milliseconds 1200
     }
     $kfSet = Save-KeyframeAndMarker -fileName "keyframe_settings.jpg" -winRect @(80, 40, 1200, 640) -clientRect @(92, 78, 1188, 628) -expectLightBg $false
-    $keyframeChecks += $kfSet
+    $keyframeChecks.Add($kfSet)
     Write-Host "      keyframe_settings.jpg -> captured=$($kfSet.captured), pass=$($kfSet.pass) ($($kfSet.reason)), ssim=$($kfSet.ssim)"
 
     # A3. Non-Maximized Chrome (real AppContainer sandbox) at [100, 50, 1140, 630]
@@ -1579,7 +1585,7 @@ try {
         Start-Sleep -Milliseconds 1400
     }
     $kfBrw = Save-KeyframeAndMarker -fileName "keyframe_browser_windowed.jpg" -winRect @(100, 50, 1140, 630) -clientRect @(112, 132, 1128, 618) -expectLightBg $true
-    $keyframeChecks += $kfBrw
+    $keyframeChecks.Add($kfBrw)
     Write-Host "      keyframe_browser_windowed.jpg -> captured=$($kfBrw.captured), pass=$($kfBrw.pass) ($($kfBrw.reason)), ssim=$($kfBrw.ssim)"
 
     $swStage.Stop()
@@ -1588,7 +1594,7 @@ try {
         cleartype_rect      = @(60, 40, 1220, 640)
         settings_rect       = @(80, 40, 1200, 640)
         browser_rect        = @(100, 50, 1140, 630)
-        keyframes_captured  = @($keyframeChecks | Where-Object { $_.captured }).Count
+        keyframes_captured  = @($keyframeChecks | Where-Object { $_.captured }).Length
     }
 
     # Pre-stage File Explorer & Notepad for Alt-Tab BEFORE starting active frame-pacing trace
@@ -1597,10 +1603,23 @@ try {
     [System.IO.File]::WriteAllText($notepadTxt, $npContent, [System.Text.Encoding]::ASCII)
     $notepadProc = Start-Process -FilePath "notepad.exe" -ArgumentList "`"$notepadTxt`"" -PassThru
     Start-Process -FilePath "explorer.exe" -ArgumentList "`"C:\Windows`"" | Out-Null
-    Start-Sleep -Milliseconds 900
 
-    $notepadHwnd  = [RasPutWinUxPerf.NativeWin32]::FindTopWindow("Notepad", "", 0)
-    $explorerHwnd = [RasPutWinUxPerf.NativeWin32]::FindTopWindow("CabinetWClass", "", 0)
+    $notepadHwnd  = [IntPtr]::Zero
+    $explorerHwnd = [IntPtr]::Zero
+    $swAuxWin     = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($swAuxWin.Elapsed.TotalSeconds -lt 4.0) {
+        if ($notepadHwnd -eq [IntPtr]::Zero) {
+            $notepadHwnd = [RasPutWinUxPerf.NativeWin32]::FindTopWindow("Notepad", "", 0)
+            if ($notepadHwnd -eq [IntPtr]::Zero) {
+                $notepadHwnd = [RasPutWinUxPerf.NativeWin32]::FindTopWindow("", "ux_notepad_fixture", 0)
+            }
+        }
+        if ($explorerHwnd -eq [IntPtr]::Zero) {
+            $explorerHwnd = [RasPutWinUxPerf.NativeWin32]::FindTopWindow("CabinetWClass", "", 0)
+        }
+        if ($notepadHwnd -ne [IntPtr]::Zero -and $explorerHwnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 150
+    }
     if ($explorerHwnd -ne [IntPtr]::Zero) {
         [RasPutWinUxPerf.NativeWin32]::StageWindowExact($explorerHwnd, 50, 35, 980, 560)
     }
@@ -1673,7 +1692,7 @@ try {
     Write-Host "[4/5] Running rapid Alt-Tab switching across Chrome, Explorer, and Notepad..."
     $sampler.SetScenario(3)
     $swD = [System.Diagnostics.Stopwatch]::StartNew()
-    $liveWindows = @($browserHwnd, $explorerHwnd, $notepadHwnd) | Where-Object { $_ -ne [IntPtr]::Zero }
+    [IntPtr[]]$liveWindows = @(@($browserHwnd, $explorerHwnd, $notepadHwnd, $(if ($ctForm -ne $null) { $ctForm.Handle } else { [IntPtr]::Zero })) | Where-Object { $_ -ne [IntPtr]::Zero })
     $switchSteps = [Math]::Max(6, [int][Math]::Round(12 * $DurationScale))
     for ($s = 0; $s -lt $switchSteps; $s++) {
         Invoke-HidChoreographyHook "key ALT+TAB"
@@ -1686,8 +1705,8 @@ try {
             [RasPutWinUxPerf.NativeWin32]::PumpFrames(6)
         }
         [RasPutWinUxPerf.NativeWin32]::SendKey([RasPutWinUxPerf.NativeWin32]::VK_MENU, $true)
-        if ($liveWindows.Count -gt 0) {
-            $nextHwnd = $liveWindows[$s % $liveWindows.Count]
+        if ($liveWindows.Length -gt 0) {
+            $nextHwnd = $liveWindows[$s % $liveWindows.Length]
             [void][RasPutWinUxPerf.NativeWin32]::SetForegroundWindow($nextHwnd)
         }
         [RasPutWinUxPerf.NativeWin32]::PumpFrames(10)
@@ -1889,14 +1908,14 @@ if ($EnableDriverTrace -and (Test-Path -LiteralPath $TraceCsvDir)) {
 
             $taggedName = $(if ($csvFile.Name -match "^trace_dwm_") { $csvFile.Name } else { "trace_dwm_" + $csvFile.Name.Substring(6) })
             if ($isDwmPid -and $preTraceLineCounts.ContainsKey($csvFile.FullName)) {
-                $allRows = @([System.IO.File]::ReadAllLines($csvFile.FullName))
+                [string[]]$allRows = @([System.IO.File]::ReadAllLines($csvFile.FullName))
                 $startIdx = [Math]::Max(1, [int]$preTraceLineCounts[$csvFile.FullName])
-                if ($allRows.Count -gt $startIdx) {
-                    $deltaLines = @($allRows[0]) + @($allRows[$startIdx..($allRows.Count - 1)])
+                if ($allRows.Length -gt $startIdx) {
+                    [string[]]$deltaLines = @($allRows[0]) + @($allRows[$startIdx..($allRows.Length - 1)])
                     [System.IO.File]::WriteAllLines((Join-Path $traceOutCopy $taggedName), $deltaLines, (New-Object System.Text.UTF8Encoding($false)))
                     [System.IO.File]::WriteAllLines((Join-Path $TraceCsvDir $taggedName), $deltaLines, (New-Object System.Text.UTF8Encoding($false)))
                 }
-                for ($ri = $startIdx; $ri -lt $allRows.Count; $ri++) {
+                for ($ri = $startIdx; $ri -lt $allRows.Length; $ri++) {
                     $cols = $allRows[$ri].Split(',')
                     if ($cols.Length -ge 3) {
                         $pUs = 0.0
@@ -1919,8 +1938,8 @@ if ($EnableDriverTrace -and (Test-Path -LiteralPath $TraceCsvDir)) {
                     }
                 }
                 if ($isDwmPid) {
-                    $allRows = @([System.IO.File]::ReadAllLines((Join-Path $traceOutCopy $taggedName)))
-                    for ($ri = 1; $ri -lt $allRows.Count; $ri++) {
+                    [string[]]$allRows = @([System.IO.File]::ReadAllLines((Join-Path $traceOutCopy $taggedName)))
+                    for ($ri = 1; $ri -lt $allRows.Length; $ri++) {
                         $cols = $allRows[$ri].Split(',')
                         if ($cols.Length -ge 3) {
                             $pUs = 0.0
@@ -1936,7 +1955,7 @@ if ($EnableDriverTrace -and (Test-Path -LiteralPath $TraceCsvDir)) {
 }
 
 # 5. Aggregate per-scenario and overall present-interval metrics
-$rawSamples = @($sampler.GetSamples())
+[RasPutWinUxPerf.FrameSample[]]$rawSamples = @($sampler.GetSamples())
 $scenDefs = @(
     @{ Id = 1; Key = "start_settings_cycles";  Sw = $swB },
     @{ Id = 2; Key = "window_drag_resize_60hz"; Sw = $swC },
@@ -1946,7 +1965,7 @@ $scenDefs = @(
 
 foreach ($sd in $scenDefs) {
     $sid = [int]$sd.Id
-    $sDeltas = [double[]]@($rawSamples | Where-Object { $_.ScenarioIndex -eq $sid } | ForEach-Object { [double]$_.DeltaMs })
+    [double[]]$sDeltas = @($rawSamples | Where-Object { $_.ScenarioIndex -eq $sid } | ForEach-Object { [double]$_.DeltaMs })
     $st = Get-IntervalStats -deltasMs $sDeltas
     $scenarioMeta[$sd.Key] = [ordered]@{
         duration_ms       = [int]$sd.Sw.ElapsedMilliseconds
@@ -1961,10 +1980,10 @@ foreach ($sd in $scenDefs) {
 
 # Prefer dwm.exe vc7umd11 CSV deltas if >= 100 active frames were flushed; else DwmFrameSampler
 if ($dwmCsvDeltasMs.Count -ge 100) {
-    $overallDeltas = $dwmCsvDeltasMs.ToArray()
+    [double[]]$overallDeltas = $dwmCsvDeltasMs.ToArray()
     $timingSource  = "vc7umd11_dwm_csv"
 } else {
-    $overallDeltas = [double[]]@($rawSamples | ForEach-Object { [double]$_.DeltaMs })
+    [double[]]$overallDeltas = @($rawSamples | ForEach-Object { [double]$_.DeltaMs })
     $timingSource  = "dwm_timing_info_vblank"
 }
 $overallStats = Get-IntervalStats -deltasMs $overallDeltas
@@ -1976,7 +1995,7 @@ $activePrimaryFlips = [int64]$postDiag.primary_flips - [int64]$activeDiagBaselin
 $samplerDxPresents  = [int64]$sampler.GetDxPresentDelta()
 if ($samplerDxPresents -le 0) { $samplerDxPresents = [int64]$overallStats.count }
 
-$composedPresents = [int][Math]::Max(1L, $samplerDxPresents)
+$composedPresents = [int][Math]::Max([int64]1, $samplerDxPresents)
 if ($etwMpoPresents -gt 0) {
     $mpoPresents = [int]$etwMpoPresents
 } elseif ($activePrimaryFlips -gt $composedPresents) {
@@ -1991,12 +2010,12 @@ if ($activePrimaryFlips -gt $totalPresents) {
 }
 
 # 6. Visual check summary (updated by host verify_pi4eyes_visuals.py --update-report if captured off-box)
-$allCaptured = ($keyframeChecks.Count -ge 3) -and (@($keyframeChecks | Where-Object { -not $_.captured }).Count -eq 0)
-$visualPass  = $allCaptured -and (@($keyframeChecks | Where-Object { -not $_.pass }).Count -eq 0)
+$allCaptured = ($keyframeChecks.Count -ge 3) -and (@($keyframeChecks | Where-Object { -not $_.captured }).Length -eq 0)
+$visualPass  = $allCaptured -and (@($keyframeChecks | Where-Object { -not $_.pass }).Length -eq 0)
 $minSsimVal  = 0.0
 if ($allCaptured) {
-    $ssims = @($keyframeChecks | ForEach-Object { [double]$_.ssim } | Where-Object { $_ -gt 0.0 })
-    if ($ssims.Count -gt 0) {
+    [double[]]$ssims = @($keyframeChecks | ForEach-Object { [double]$_.ssim } | Where-Object { $_ -gt 0.0 })
+    if ($ssims.Length -gt 0) {
         $minSsimVal = [Math]::Round([double](($ssims | Measure-Object -Minimum).Minimum), 4)
     }
 }
