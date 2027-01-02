@@ -1856,6 +1856,7 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
          * copies Y and UV planes directly via Node 0 TFU without running two 3D TBDR passes. */
         if (StreamCount == 1u && pStreams[0].Enable && pStreams[0].hInputSurface.pDrvPrivate &&
             dstRes->IsLinear && dstRes->TilingMode == VC7_TILING_RASTER &&
+            dstRes->Bo.Tier != Vc7TierCachedReadback &&
             dstRes->ArraySize == 1u && dstSlice == 0u && dstMip == 0u &&
             (!vp->TargetRectEnabled ||
              (vp->TargetRect.left == 0 && vp->TargetRect.top == 0 &&
@@ -1865,7 +1866,11 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
             const VC7_VP_STREAM_STATE *ss0 = &vp->Streams[0];
             VC7_UMD_RESOURCE *src0 = (vpiv0->Magic == VC7_UMD_VPIV_MAGIC) ? vpiv0->Resource : NULL;
             if (src0 && src0 != dstRes && src0->Magic == VC7_UMD_RESOURCE_MAGIC &&
+                vpiv0->MipSlice == 0u &&
                 !src0->IsHevcDpb && src0->IsLinear && src0->TilingMode == VC7_TILING_RASTER &&
+                src0->Bo.Tier != Vc7TierCachedReadback &&
+                !(src0->IsOpened && src0->SandSwapMetaPage4K != 0u) &&
+                ss0->SandExt.TilingMode != VC7_TILING_SAND128 &&
                 !src0->RuntimeSand128Active && !src0->LinearBoStaleFromUif &&
                 src0->DxgiFormat == dstRes->DxgiFormat &&
                 src0->Width == dstRes->Width && src0->Height == dstRes->Height &&
@@ -1896,6 +1901,9 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
                         (yBytes <= dstRes->Plane1OffsetBytes) &&
                         ((UINT64)dstRes->Plane1OffsetBytes + uvBytes <= dstRes->Bo.SizeBytes) &&
                         (srcBase + (UINT64)src0->Plane1OffsetBytes + uvBytes <= src0->Bo.GpuVa + src0->Bo.SizeBytes)) {
+                        if (src0->PendingColorClear) {
+                            Vc7UmdMaterializePendingClear(dev, src0);
+                        }
                         if (dstRes->RuntimeSand128Active) {
                             Vc7UmdClearSandRuntimeTag(dev, dstRes);
                         }
@@ -1911,10 +1919,11 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
                         }
                         if (SUCCEEDED(hrTfu)) {
                             UINT64 pf = dev->NextFenceValue + 1ull;
-                            src0->LastReadFence    = pf;
-                            dstRes->LastWriteFence = pf;
-                            dstRes->ShadowUifDirty = TRUE;
-                            dev->DirtyFlags       |= VC7_DIRTY_SRV;
+                            src0->LastReadFence          = pf;
+                            dstRes->LastWriteFence       = pf;
+                            dstRes->LinearBoStaleFromUif = FALSE;
+                            dstRes->ShadowUifDirty       = TRUE;
+                            dev->DirtyFlags             |= VC7_DIRTY_SRV;
                             return S_OK;
                         }
                     }

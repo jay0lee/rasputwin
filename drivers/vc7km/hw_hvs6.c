@@ -1131,6 +1131,7 @@ Vc7Hvs6HwInit(
         RtlZeroMemory(Ext->Targets[i].SlotUpmBank, sizeof(Ext->Targets[i].SlotUpmBank));
         RtlZeroMemory(Ext->Targets[i].SlotCtxWordMask, sizeof(Ext->Targets[i].SlotCtxWordMask));
     }
+    (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, 0L);
 
     /* Program resident PPF filter kernels in low Dlist SRAM [0x000..0x033] */
     Vc7HvsWriteDlistWord(Ext, 0x000UL, SCALER6_CTL0_END);
@@ -1204,6 +1205,7 @@ Vc7Hvs6StopChannel(
     ULONG val = Vc7MmioRead32(Ext, Vc7MmioHvs, ctrl0Off);
 
     if (Channel < VC7_MAX_DISPLAY_TARGETS) {
+        ULONG maxActive = 0UL;
         Ext->Targets[Channel].ActiveUpmHandles    = 0UL;
         Ext->Targets[Channel].ActiveUpmWords      = 0UL;
         Ext->Targets[Channel].ActiveLbmWords      = 0UL;
@@ -1213,6 +1215,12 @@ Vc7Hvs6StopChannel(
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
         RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
         RtlZeroMemory(Ext->Targets[Channel].SlotCtxWordMask, sizeof(Ext->Targets[Channel].SlotCtxWordMask));
+        for (ULONG ti = 0UL; ti < VC7_MAX_DISPLAY_TARGETS; ti++) {
+            if (Ext->Targets[ti].PoweredOn && Ext->Targets[ti].ActiveContentPlanes > maxActive) {
+                maxActive = Ext->Targets[ti].ActiveContentPlanes;
+            }
+        }
+        (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)maxActive);
     }
 
     if ((val & SCALER6_DISPX_CTRL0_ENB) == 0) {
@@ -1736,11 +1744,11 @@ Vc7Hvs6UpdateChannelPlanes(
     tgt->ActiveContentPlanes = activeContentPlanes;
 
     {
-        ULONG p0 = Ext->Targets[0].PoweredOn ? Ext->Targets[0].ActiveContentPlanes : 0UL;
-        ULONG p1 = Ext->Targets[1].PoweredOn ? Ext->Targets[1].ActiveContentPlanes : 0UL;
-        ULONG maxActive = (p0 >= p1) ? p0 : p1;
-        if (activeContentPlanes > maxActive) {
-            maxActive = activeContentPlanes;
+        ULONG maxActive = activeContentPlanes;
+        for (ULONG ti = 0UL; ti < VC7_MAX_DISPLAY_TARGETS; ti++) {
+            if (Ext->Targets[ti].PoweredOn && Ext->Targets[ti].ActiveContentPlanes > maxActive) {
+                maxActive = Ext->Targets[ti].ActiveContentPlanes;
+            }
         }
         (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)maxActive);
         Vc7AtomicMaxLongHvs(&Ext->HvsMpoPeakPlanes, (LONG)maxActive);
