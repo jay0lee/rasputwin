@@ -324,7 +324,9 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(_Inout_ D3D10DDIARG_OPENADAPTER *pOp
         return E_FAIL;
     }
 
-    adapter->HasV2Info = (adapter->Info.AbiMinorVersion >= 2) ? TRUE : FALSE;
+    adapter->HasV2Info                = (adapter->Info.AbiMinorVersion >= 2) ? TRUE : FALSE;
+    adapter->KmdAsyncHevcGateProbed   = FALSE;
+    adapter->KmdHasAsyncHevcSliceGate = FALSE;
 
     /* Propagate V3D silicon revision (e.g. 2712D0 V3D 7.1.10 rev=10) before any cached/live draw */
     Vc7V3dSetDeviceIdent(

@@ -44,6 +44,9 @@ typedef LONG NTSTATUS;
 #ifndef DXGI_DDI_ERR_WASSTILLDRAWING
 #define DXGI_DDI_ERR_WASSTILLDRAWING ((HRESULT)0x887A000AL)
 #endif
+#ifndef D3DDDIERR_WASSTILLDRAWING
+#define D3DDDIERR_WASSTILLDRAWING ((HRESULT)0x8876021CL)
+#endif
 
 #include "vc7_abi.h"
 #include "vc7v3d.h"
@@ -84,7 +87,7 @@ extern "C" {
 #define VC7_UMD_RING_SLOTS              8u
 #define VC7_UMD_RING_EAGER_ARENAS       2u                         /* Eagerly alloc slots 0..1; lazy-alloc 2..7 on demand */
 #define VC7_UMD_CMD_BO_BYTES            (64u * 1024u)              /* 64 KB command stream BO per slot */
-#define VC7_UMD_ARENA_INIT_BYTES        (512u * 1024u)             /* 512 KB initial WC arena BO per slot */
+#define VC7_UMD_ARENA_INIT_BYTES        (2u * 1024u * 1024u)       /* 2 MB initial WC arena BO per slot (avoids startup pass splits) */
 #define VC7_UMD_ARENA_MID_BYTES         (4u * 1024u * 1024u)       /* 4 MB mid-tier WC arena on first overflow */
 #define VC7_UMD_ARENA_MAX_BYTES         (24u * 1024u * 1024u)      /* 24 MB max WC arena (zero mid-frame flush on 1000+ fish) */
 #define VC7_UMD_ARENA_BO_BYTES          VC7_UMD_ARENA_INIT_BYTES
@@ -96,9 +99,13 @@ extern "C" {
 #define VC7_UMD_QUERY_POOL_BYTES    (64u * 1024u)              /* 64 KB cached query pool (1024 x 64B slots) */
 #define VC7_UMD_QUERY_SLOT_BYTES    64u
 #define VC7_UMD_QUERY_SLOT_COUNT    (VC7_UMD_QUERY_POOL_BYTES / VC7_UMD_QUERY_SLOT_BYTES)
-#define VC7_UMD_DYNAMIC_DISCARD_MAX     (64u * 1024u)              /* 64 KB CB arena sub-alloc threshold */
-#define VC7_UMD_DYN_ARENA_NON_CB_MAX    (16u * 1024u)              /* <= 16 KB non-CB dynamic buffers use CbShadow+Arena */
-#define VC7_UMD_DYN_BO_RING             16u                        /* 16-slot persistent BO ring for > 16 KB streaming VB/IBs */
+#define VC7_UMD_DYNAMIC_DISCARD_MAX     (256u * 1024u)             /* 256 KB CB arena sub-alloc threshold */
+#define VC7_UMD_DYN_ARENA_NON_CB_MAX    (64u * 1024u)              /* <= 64 KB non-CB dynamic buffers use CbShadow+Arena */
+#define VC7_UMD_DYN_BO_RING             16u                        /* 16-slot persistent BO ring for > 64 KB streaming VB/IBs */
+#define VC7_UMD_BO_POOL_SLOTS           256u                       /* Per-device Segment-2 standalone BO recycle pool */
+#define VC7_UMD_BO_POOL_MAX_BYTES       (64ull * 1024ull * 1024ull)
+#define VC7_UMD_BO_POOL_ITEM_MAX        (16ull * 1024ull * 1024ull)
+#define VC7_UMD_UIF_SHADOW_MAX_BYTES    (8u * 1024u * 1024u)
 #define VC7_UMD_QPU_CODE_ALIGN      16u
 #define VC7_UMD_QPU_PREFETCH_PAD    16u                        /* >= 8B V3D QPU prefetch pad */
 
@@ -113,7 +120,7 @@ extern "C" {
 #define VC7_UMD_MAX_PENDING_CLEARS  32u
 
 #define VC7_UMD_CACHE_BUCKETS               256u
-#define VC7_UMD_VARIANT_CACHE_SIZE          256u
+#define VC7_UMD_VARIANT_CACHE_SIZE          512u
 #define VC7_UMD_VARIANT_CACHE_WAYS          4u
 #define VC7_UMD_CACHE_SCHEMA_VER            0x0001000AUL
 #define VC7_UMD_ADAPTER_PROG_MAX_ENTRIES    4096u
@@ -168,6 +175,13 @@ typedef struct _VC7_UMD_BO {
     BOOL                   Mapped;
     BOOL                   Locked;
 } VC7_UMD_BO;
+
+typedef struct _VC7_UMD_BO_POOL_ENTRY {
+    VC7_UMD_BO             Bo;
+    UINT32                 AllocFlags;
+    UINT64                 RetireFence;
+    UINT64                 UseSeq;
+} VC7_UMD_BO_POOL_ENTRY;
 
 struct _VC7_UMD_RESOURCE;
 
@@ -274,6 +288,8 @@ typedef struct _VC7_UMD_ADAPTER {
     UINT                     Version;
     VC7_UMD_ADAPTER_INFO     Info;
     BOOL                     HasV2Info;
+    BOOL                     KmdAsyncHevcGateProbed;
+    BOOL                     KmdHasAsyncHevcSliceGate;
     SRWLOCK                  CompilerLock;
     PVC7_V3D_COMPILER        Compiler;
     BOOL                     ProgCacheEnabled;
@@ -339,6 +355,18 @@ typedef struct _VC7_UMD_RESOURCE {
     UINT64                     DynBoFence[VC7_UMD_DYN_BO_RING];
     UINT32                     DynBoCount;
     UINT32                     DynBoCurIdx;
+    VC7_UMD_BO                 OrigBo;
+    UINT64                     OrigBoFence;
+    BOOL                       HasOrigBo;
+    BOOL                       BoIsPooled;
+    UINT8                     *UifShadow;
+    UINT32                     UifShadowBytes;
+    UINT64                     UifShadowDirtyMask;
+    BOOL                       InDirtyUifShadowList;
+    BOOL                       HasUnshadowedCpuData;
+    BOOL                       GpuModifiedUif;
+    struct _VC7_UMD_RESOURCE  *DirtyUifShadowPrev;
+    struct _VC7_UMD_RESOURCE  *DirtyUifShadowNext;
 
     /* Rule 3: Lazy UIF shadow BO when a Linear resource is sampled via SRV */
     VC7_UMD_BO             ShadowUifBo;
@@ -348,6 +376,7 @@ typedef struct _VC7_UMD_RESOURCE {
     BOOL                   ShadowUifValid;
     BOOL                   ShadowUifDirty;
     UINT64                 ShadowUifRefreshedSeq;
+    UINT64                 ShadowUifLastReadFence;
     UINT8                 *ShadowLinearMirror;
     SIZE_T                 ShadowLinearMirrorBytes;
 
@@ -792,6 +821,8 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_UMD_RESOURCE                     *MpoResListTail;
     HANDLE                                hHiWaitTimer;
     BOOL                                  HiWaitTimerTried;
+    BOOL                                  HasHevcDecoder;
+    BOOL                                  KmdHasAsyncHevcSliceGate;
 
     /* D3D11 pipeline state, lazy TBDR render pass & pending clears */
     VC7_UMD_PIPELINE_STATE                State;
@@ -800,6 +831,11 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_UMD_ACTIVE_PASS                   ActivePass;
     VC7_UMD_RESOURCE                     *PendingClears[VC7_UMD_MAX_PENDING_CLEARS];
     UINT32                                PendingClearCount;
+    VC7_UMD_BO_POOL_ENTRY                 BoPool[VC7_UMD_BO_POOL_SLOTS];
+    UINT32                                BoPoolCount;
+    UINT64                                BoPoolBytes;
+    UINT64                                BoPoolUseSeq;
+    VC7_UMD_RESOURCE                     *DirtyUifShadowHead;
 
     BOOL                                  RingInitialized;
     BOOL                                  DeviceLost;
@@ -849,6 +885,38 @@ HRESULT Vc7UmdBoCreate(
     VC7_UMD_BO *OutBo
 );
 VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
+VOID Vc7UmdBoReleasePooled(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, UINT32 AllocFlags, UINT64 RetireFence);
+VOID Vc7UmdBoPoolTrim(VC7_UMD_DEVICE *Dev, BOOL DrainAll);
+BOOL Vc7UmdBoPoolCanReleaseNonBlocking(const VC7_UMD_DEVICE *Dev, UINT32 NeededFreeSlots);
+BOOL Vc7UmdBoPoolAcquireNonBlocking(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 AlignedBytes,
+    VC7_ALLOC_TIER Tier,
+    UINT32 AllocFlags,
+    BOOL KeepLocked,
+    VC7_UMD_BO *OutBo
+);
+BOOL Vc7UmdRotateResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 BusyFence, BOOL KeepLocked);
+BOOL Vc7UmdRotateResourceBoEx(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 BusyFence, BOOL KeepLocked, BOOL DoNotWait);
+VOID Vc7UmdLinkDirtyUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
+VOID Vc7UmdUnlinkDirtyUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
+VOID Vc7UmdDropUifShadow(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, BOOL FlushPendingFirst);
+VOID Vc7UmdFlushDirtyUifShadows(VC7_UMD_DEVICE *Dev);
+
+static __inline UINT32 Vc7UmdDirtyFlagsForResource(const VC7_UMD_RESOURCE *Res)
+{
+    UINT32 flags = 0u;
+    if (!Res) {
+        return 0u;
+    }
+    if ((Res->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0u)  flags |= VC7_DIRTY_SRV;
+    if ((Res->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) != 0u) flags |= VC7_DIRTY_UAV;
+    if ((Res->BindFlags & D3D10_DDI_BIND_VERTEX_BUFFER) != 0u)    flags |= VC7_DIRTY_VB;
+    if ((Res->BindFlags & D3D10_DDI_BIND_INDEX_BUFFER) != 0u)     flags |= VC7_DIRTY_IB;
+    if ((Res->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0u)  flags |= VC7_DIRTY_CB;
+    return flags;
+}
+
 HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
 
 HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
@@ -1035,7 +1103,10 @@ static inline HRESULT Vc7UmdNormalizeDdiError(VC7_UMD_DEVICE *Dev, HRESULT Hr)
     if (Dev && Dev->DeviceLost) {
         return D3DDDIERR_DEVICEREMOVED;
     }
-    if (Hr == DXGI_DDI_ERR_WASSTILLDRAWING || Hr == E_OUTOFMEMORY) {
+    if (Hr == DXGI_DDI_ERR_WASSTILLDRAWING || Hr == D3DDDIERR_WASSTILLDRAWING) {
+        return DXGI_DDI_ERR_WASSTILLDRAWING;
+    }
+    if (Hr == E_OUTOFMEMORY) {
         return Hr;
     }
     return E_OUTOFMEMORY;
