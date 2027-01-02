@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RasPutWin 1080p60 Video UX Perf</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    background: #000000;
+    overflow: hidden;
+    cursor: none;
+  }
+  video {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    object-fit: contain;
+    background: #000000;
+  }
+</style>
+</head>
+<body>
+<video id="v" muted playsinline loop preload="auto"></video>
+<script>
+(function () {
+  var v = document.getElementById('v');
+  var params = new URLSearchParams(window.location.search);
+  var src = params.get('src') || '';
+
+  var state = {
+    src: src,
+    started: false,
+    playing: false,
+    playPromiseRejected: null,
+    lastError: null,
+    baseDropped: 0,
+    baseTotal: 0,
+    loopCount: 0
+  };
+
+  function readRawQuality() {
+    if (typeof v.getVideoPlaybackQuality === 'function') {
+      var q = v.getVideoPlaybackQuality();
+      return {
+        dropped: Number(q.droppedVideoFrames || 0),
+        total: Number(q.totalVideoFrames || 0)
+      };
+    }
+    return {
+      dropped: Number(v.webkitDroppedFrameCount || 0),
+      total: Number(v.webkitDecodedFrameCount || 0)
+    };
+  }
+
+  v.addEventListener('playing', function () {
+    state.started = true;
+    state.playing = true;
+  });
+
+  v.addEventListener('pause', function () {
+    state.playing = false;
+  });
+
+  v.addEventListener('seeked', function () {
+    if (v.currentTime < 1.0 && state.started) {
+      state.loopCount += 1;
+    }
+  });
+
+  v.addEventListener('error', function () {
+    var err = v.error;
+    state.lastError = err ? ('MediaError(' + err.code + '): ' + (err.message || '')) : 'UnknownVideoError';
+  });
+
+  document.addEventListener('click', function () {
+    if (!document.fullscreenElement) {
+      var target = v.requestFullscreen ? v : document.documentElement;
+      if (target && target.requestFullscreen) {
+        target.requestFullscreen().catch(function () {});
+      }
+    }
+    if (v.paused && src) {
+      v.play().catch(function () {});
+    }
+  });
+
+  window.__rpwResetBaseline = function () {
+    var q = readRawQuality();
+    state.baseDropped = q.dropped;
+    state.baseTotal = q.total;
+    return {
+      baseDropped: state.baseDropped,
+      baseTotal: state.baseTotal,
+      currentTime: Number(v.currentTime || 0)
+    };
+  };
+
+  window.__rpwSampleQuality = function () {
+    var q = readRawQuality();
+    var dropped = Math.max(0, q.dropped - state.baseDropped);
+    var total = Math.max(0, q.total - state.baseTotal);
+    var pct = total > 0 ? (dropped * 100.0 / total) : 0.0;
+    return {
+      src: state.src,
+      readyState: Number(v.readyState || 0),
+      paused: Boolean(v.paused),
+      ended: Boolean(v.ended),
+      playing: Boolean(!v.paused && !v.ended && v.readyState >= 2),
+      fullscreen: Boolean(document.fullscreenElement !== null),
+      videoWidth: Number(v.videoWidth || 0),
+      videoHeight: Number(v.videoHeight || 0),
+      currentTime: Number(v.currentTime || 0),
+      duration: Number(isFinite(v.duration) ? v.duration : 0),
+      rawDropped: q.dropped,
+      rawTotal: q.total,
+      droppedFrames: dropped,
+      totalFrames: total,
+      droppedPct: Math.round(pct * 10000) / 10000,
+      loopCount: state.loopCount,
+      error: state.lastError || state.playPromiseRejected
+    };
+  };
+
+  window.__rpwVideoState = state;
+
+  if (src) {
+    v.src = '/' + src.replace(/^\/+/, '');
+    var p = v.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(function (e) {
+        state.playPromiseRejected = String(e && e.message ? e.message : e);
+      });
+    }
+  } else {
+    state.lastError = 'Missing ?src= query parameter';
+  }
+})();
+</script>
+</body>
+</html>

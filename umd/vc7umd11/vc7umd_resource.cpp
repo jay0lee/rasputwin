@@ -498,6 +498,9 @@ extern "C" BOOL Vc7UmdRotateResourceBoEx(
         Res->HasOrigBo   = FALSE;
         Res->OrigBoFence = 0ull;
         Res->BoIsPooled  = FALSE;
+        if (Dev->TraceEnabled) {
+            Vc7UmdTraceIncBoPoolHits(Dev);
+        }
     } else if (Res->LastReadFence > 0ull || Res->LastWriteFence > 0ull || BusyFence > doneFence) {
         if (!Res->HasOrigBo && !Res->BoIsPooled) {
             VC7_UMD_BO newBo;
@@ -1713,6 +1716,9 @@ static void CreateResourceCommon(
     }
 
     res->ActiveGpuVa = res->Bo.GpuVa;
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncBoAllocs(Dev);
+    }
     if (tier == Vc7TierCachedReadback) {
         res->CpuCacheDirty = TRUE;
     }
@@ -1750,6 +1756,9 @@ static void CreateResourceCommon(
 
     /* Upload pInitialDataUP if supplied */
     if (pInitialDataUP != NULL) {
+        if (!isBuffer && Dev->TraceEnabled) {
+            Vc7UmdTraceIncTextureUploads(Dev);
+        }
         VC7_UMD_BO tmpInitBo;
         memset(&tmpInitBo, 0, sizeof(tmpInitBo));
         BOOL useTmpTfu = FALSE;
@@ -4054,7 +4063,8 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
                     Vc7UmdSetError(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
                     return;
                 }
-                HRESULT hrWait = Vc7UmdWaitFenceValue(dev, syncFence);
+                HRESULT hrWait = Vc7UmdWaitFenceValueEx(
+                    dev, syncFence, (MapType == D3D10_DDI_MAP_READ || MapType == D3D10_DDI_MAP_READWRITE));
                 if (FAILED(hrWait)) {
                     Vc7UmdSetError(dev, hrWait);
                     return;
@@ -4070,8 +4080,12 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     }
 
     if (res->Bo.Tier == Vc7TierCachedReadback && res->GpuWroteNeedsCacheInval) {
+        const LONGLONG tCache0 = dev->TraceEnabled ? Vc7UmdTraceQpcNow() : 0LL;
         if (SUCCEEDED(Vc7UmdMaintainStagingCache(dev, res))) {
             res->GpuWroteNeedsCacheInval = FALSE;
+        }
+        if (dev->TraceEnabled) {
+            Vc7UmdTraceAddReadbackWaitTicks(dev, Vc7UmdTraceQpcNow() - tCache0);
         }
     }
 
