@@ -1425,7 +1425,7 @@ Vc7CreateAllocation(
                                      priv.DxgiFormat != VC7_DXGI_FMT_P010 &&
                                      priv.DxgiFormat != VC7_DXGI_FMT_YUY2 &&
                                      priv.DxgiFormat != VC7_DXGI_FMT_R10G10B10A2_UNORM);
-            BOOLEAN isDesktopPrimary = (isPrimary && (!isMpoCand || isRgb8Primary));
+            BOOLEAN isDesktopPrimary = (isPrimary && (!isMpoCand || (isRgb8Primary && !isSharedSurf)));
             BOOLEAN allowSeg2Fallback = (!isDesktopPrimary && isMpoCand);
             alloc->SegmentId                         = 1;
             info->SupportedReadSegmentSet            = allowSeg2Fallback ? 0x3U : 0x1U;
@@ -3049,7 +3049,8 @@ Vc7CheckMultiPlaneOverlaySupport3(
                 isDesktopPrimary =
                     (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&
                     ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL) &&
-                    (((alloc->Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0UL) || isRgb8Primary);
+                    (((alloc->Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0UL) ||
+                     (isRgb8Primary && (alloc->Flags & VC7_ALLOC_FLAG_SHARED) == 0UL));
                 /* Desktop RGB8 primaries have SupportedReadSegmentSet=0x1U (Segment 1 ONLY);
                  * cross-process DWM opened MPO surfaces resolve live Segment-1 residency via MpoMasterSlots. */
                 inSeg1   = (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&

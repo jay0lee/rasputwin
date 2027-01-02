@@ -73,9 +73,10 @@ Vc7Node0NotifySyncCallback(
     return TRUE;
 }
 
-static VOID
+_Use_decl_annotations_
+VOID
 Vc7Node0RequestKick(
-    _Inout_ PVC7_DEVICE_EXTENSION Ext
+    PVC7_DEVICE_EXTENSION Ext
 )
 {
     if (InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L) {
@@ -1741,6 +1742,13 @@ Vc7Node0DpcProcess(
                 }
 
                 if (pkt.Opcode == Vc7CmdHevcDetileBind) {
+                    if ((pkt.u.HevcDetileBind.BindFlags & VC7_HEVC_BIND_FLAG_UNBIND) == 0UL &&
+                        Vc7Node1ShouldDeferDetileBind(Ext, &pkt, job->SubmitQpc)) {
+                        Ext->Node0JobRunning = FALSE;
+                        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                        yieldedToDpc = TRUE;
+                        break;
+                    }
                     if (rootPd != 0ULL) {
                         const VC7_PROCESS_CTX *ownerProc = job->OwnerProcess;
                         HANDLE ownerPid                  = job->OwnerProcessId;
