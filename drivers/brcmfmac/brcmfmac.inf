@@ -11,7 +11,7 @@ Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = brcmfmac.cat
-DriverVer   = 01/01/2027,1.0.55.0
+DriverVer   = 01/01/2027,1.0.56.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -92,6 +92,13 @@ HKR, Ndi\params\RoamTrigger\enum,     "1",       0, %RoamLowDesc%
 HKR, Ndi\params\RoamTrigger\enum,     "2",       0, %RoamMedDesc%
 HKR, Ndi\params\RoamTrigger\enum,     "3",       0, %RoamHighDesc%
 
+; SDIO Superframe RX Glomming
+HKR, Ndi\params\RxGlom,               ParamDesc, 0, %RxGlomDesc%
+HKR, Ndi\params\RxGlom,               Default,   0, "1"
+HKR, Ndi\params\RxGlom,               Type,      0, "enum"
+HKR, Ndi\params\RxGlom\enum,          "0",       0, %RxGlomDisabledDesc%
+HKR, Ndi\params\RxGlom\enum,          "1",       0, %RxGlomEnabledDesc%
+
 [BrcmFmac_Device.NT.HW]
 AddReg = BrcmFmac_Hw_AddReg
 
@@ -137,3 +144,6 @@ RoamDisabledDesc    = "Disabled (OS-Managed)"
 RoamLowDesc         = "Low (-75 dBm)"
 RoamMedDesc         = "Medium (-70 dBm)"
 RoamHighDesc        = "High (-65 dBm)"
+RxGlomDesc          = "SDIO Superframe RX Glomming"
+RxGlomDisabledDesc  = "Disabled"
+RxGlomEnabledDesc   = "Enabled"

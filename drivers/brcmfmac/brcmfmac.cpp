@@ -581,12 +581,12 @@ typedef struct _BRCM_WIFI_DEVICE_CONTEXT {
     ULONG                 EventCount;
 
     // Pre-allocated I/O & datapath buffers (allocated in DeviceAdd, freed in Cleanup)
-    PUCHAR          SdioBounceBuf;
+    _Field_size_bytes_(BRCM_MAX_RX_BUF) PUCHAR SdioBounceBuf;
     PUCHAR          SdioTxFrameBuf;
     _Field_size_bytes_(BCDC_HEADER_LEN + BRCM_MAX_SDIO_FRAME) PUCHAR TxAdvanceLinear;
     _Field_size_bytes_(BRCM_MAX_SDIO_FRAME) PUCHAR TxAdvanceRaw;
-    PUCHAR          WorkerRxBuf;
-    PUCHAR          WorkerSuperBuf;
+    _Field_size_bytes_(BRCM_MAX_RX_BUF) PUCHAR WorkerRxBuf;
+    _Field_size_bytes_(BRCM_MAX_RX_BUF) PUCHAR WorkerSuperBuf;
     PUCHAR          WorkerTxBuf;
     volatile LONG   HwInD0;
     volatile LONG   PendingDisableRxGlom;
@@ -602,6 +602,7 @@ typedef struct _BRCM_WIFI_DEVICE_CONTEXT {
     ULONG           BandPreference;     // 0=Auto, 1=Prefer 5G, 2=Prefer 2.4G, 3=5G only, 4=2.4G only
     ULONG           PowerSaveMode;      // 0=Disabled (CAM), 1=Fast Power Save (PM2)
     ULONG           RoamTriggerOpt;     // 0=Disabled (OS-Managed), 1=Low (-75), 2=Med (-70), 3=High (-65 dBm)
+    ULONG           RxGlomOpt;          // 0=Disabled, 1=Enabled (dongle-to-host SDPCM superframes)
     BOOLEAN         HasMacOverride;
     UCHAR           MacOverride[6];
 
@@ -763,14 +764,14 @@ static NTSTATUS BrcmFn2Cmd53Segment(
     _In_ BOOLEAN BlockMode
     )
 {
-    if (SegLen == 0 || SegLen > BRCM_MAX_RX_BUF) {
+    if (SegLen == 0 || SegLen > BRCM_MAX_RX_BUF || ADDRESS_AND_SIZE_TO_SPAN_PAGES(Buffer, SegLen) > 24U) {
         return STATUS_INVALID_PARAMETER;
     }
 
     ULONG count = BlockMode ? (SegLen / SDIO_FUNC2_BLOCK_SIZE)
                             : ((SegLen == SDIO_FUNC2_BLOCK_SIZE) ? 0U : SegLen);
 
-    DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) UCHAR mdlStorage[sizeof(MDL) + (sizeof(PFN_NUMBER) * 20U)];
+    DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) UCHAR mdlStorage[sizeof(MDL) + (sizeof(PFN_NUMBER) * 24U)];
     RtlZeroMemory(mdlStorage, sizeof(mdlStorage));
     PMDL mdl = (PMDL)mdlStorage;
     MmInitializeMdl(mdl, Buffer, SegLen);
@@ -818,16 +819,38 @@ static NTSTATUS BrcmFn2Cmd53(
     ULONG blkBytes = alignedLen & ~(SDIO_FUNC2_BLOCK_SIZE - 1U);
     ULONG tailBytes = alignedLen - blkBytes;
 
-    // Caller must hold SdioLock; reuse pre-allocated non-paged bounce buffer.
-    PUCHAR bounce = Ctx->SdioBounceBuf;
-    if (bounce == NULL) {
+    // Zero-bounce RX fast path when reading a 4-byte-aligned length directly into
+    // pre-allocated non-paged WorkerRxBuf or WorkerSuperBuf under SdioLock.
+    PUCHAR xferBuf = Ctx->SdioBounceBuf;
+    BOOLEAN directRx = FALSE;
+    if (!Write &&
+        Buffer != NULL &&
+        (((ULONG_PTR)Buffer & 3U) == 0U) &&
+        alignedLen == Length) {
+        if (Ctx->WorkerRxBuf != NULL &&
+            Buffer >= Ctx->WorkerRxBuf &&
+            (SIZE_T)(Buffer - Ctx->WorkerRxBuf) <= (BRCM_MAX_RX_BUF - alignedLen)) {
+            SIZE_T off = (SIZE_T)(Buffer - Ctx->WorkerRxBuf);
+            xferBuf = Ctx->WorkerRxBuf + off;
+            directRx = TRUE;
+        } else if (Ctx->WorkerSuperBuf != NULL &&
+                   Buffer >= Ctx->WorkerSuperBuf &&
+                   (SIZE_T)(Buffer - Ctx->WorkerSuperBuf) <= (BRCM_MAX_RX_BUF - alignedLen)) {
+            SIZE_T off = (SIZE_T)(Buffer - Ctx->WorkerSuperBuf);
+            xferBuf = Ctx->WorkerSuperBuf + off;
+            directRx = TRUE;
+        }
+    }
+
+    // Caller must hold SdioLock; reuse pre-allocated non-paged bounce buffer when needed.
+    if (xferBuf == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (Write) {
         if (alignedLen > Length) {
-            RtlZeroMemory(bounce + Length, alignedLen - Length);
+            RtlZeroMemory(xferBuf + Length, alignedLen - Length);
         }
-        RtlCopyMemory(bounce, Buffer, Length);
+        RtlCopyMemory(xferBuf, Buffer, Length);
     }
 
     if (Address != 0U && Ctx->Fn1Connected && Ctx->Fn1Bus.SetBackplaneWindow != NULL) {
@@ -836,13 +859,13 @@ static NTSTATUS BrcmFn2Cmd53(
 
     NTSTATUS status = STATUS_SUCCESS;
     if (blkBytes >= SDIO_FUNC2_BLOCK_SIZE) {
-        status = BrcmFn2Cmd53Segment(Ctx, Write, Address, bounce, blkBytes, TRUE);
+        status = BrcmFn2Cmd53Segment(Ctx, Write, Address, xferBuf, blkBytes, TRUE);
     }
     if (NT_SUCCESS(status) && tailBytes > 0) {
-        status = BrcmFn2Cmd53Segment(Ctx, Write, Address, bounce + blkBytes, tailBytes, FALSE);
+        status = BrcmFn2Cmd53Segment(Ctx, Write, Address, xferBuf + blkBytes, tailBytes, FALSE);
     }
-    if (NT_SUCCESS(status) && !Write) {
-        RtlCopyMemory(Buffer, bounce, Length);
+    if (NT_SUCCESS(status) && !Write && !directRx) {
+        RtlCopyMemory(Buffer, xferBuf, Length);
     }
 
     return status;
@@ -3090,7 +3113,9 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
     PBRCM_WIFI_DEVICE_CONTEXT ctx = BrcmGetDeviceContext(device);
 
     if (InterlockedExchange(&ctx->PendingDisableRxGlom, 0) == 1) {
-        (VOID)BrcmSetIovarInt(ctx, "bus:rxglom", 0);
+        // Broadcom firmware names SDIO glom IOVARs from the dongle's perspective:
+        // "bus:txglom" controls dongle-to-host (Host RX) superframe aggregation.
+        (VOID)BrcmSetIovarInt(ctx, "bus:txglom", 0);
     }
 
     for (;;) {
@@ -3787,10 +3812,28 @@ static VOID BrcmEnqueueAsyncEvent(
 //
 // SDPCM RX Processing Thread (runs at PASSIVE_LEVEL)
 //
+static VOID BrcmTerminateRxFrame(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
+{
+    if (!Ctx->Fn1Connected || Ctx->Fn1Bus.RwByte == NULL) {
+        return;
+    }
+    UCHAR rfTerm = 0x01U; // SFC_RF_TERM in SBSDIO_FUNC1_FRAMECTRL (0x10006)
+    (VOID)Ctx->Fn1Bus.RwByte(Ctx->Fn1Bus.Context, 1, 0x10006U, TRUE, &rfTerm);
+    for (ULONG r = 0; r < 64U; r++) {
+        UCHAR lo = 0, hi = 0;
+        if (!NT_SUCCESS(Ctx->Fn1Bus.RwByte(Ctx->Fn1Bus.Context, 1, 0x1000BU, FALSE, &lo)) ||
+            !NT_SUCCESS(Ctx->Fn1Bus.RwByte(Ctx->Fn1Bus.Context, 1, 0x1000CU, FALSE, &hi)) ||
+            ((lo | hi) == 0U)) {
+            break;
+        }
+    }
+}
+
 static BOOLEAN BrcmProcessRxSdpcmSubframe(
     _In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx,
     _In_reads_bytes_(Len) const UCHAR* Frame,
-    _In_ ULONG Len
+    _In_ ULONG Len,
+    _In_ BOOLEAN IsSubframe
     )
 {
     if (Len < SDPCM_HEADER_LEN || Len > BRCM_MAX_RX_BUF) {
@@ -3807,7 +3850,9 @@ static BOOLEAN BrcmProcessRxSdpcmSubframe(
     Ctx->RxSeq = Frame[4];
     UCHAR chan = Frame[5] & 0x0FU;
     UCHAR dataOff = Frame[7];
-    Ctx->MaxSeq = Frame[9];
+    if (!IsSubframe && (UCHAR)(Frame[9] - Ctx->TxSeq) <= 0x40U) {
+        Ctx->MaxSeq = Frame[9];
+    }
 
     if (dataOff < SDPCM_HEADER_LEN || dataOff > hwLen) {
         return FALSE;
@@ -4048,13 +4093,14 @@ VOID BrcmSdioWorkerThread(_In_ PVOID StartContext)
                 ULONG rxPkts = 0;
                 nextLen = 0;
                 for (ULONG budget = 0; budget < 64U && rxPkts < 192U; budget++) {
+                    // CYW43455 len_nxtfrm << 4 equals roundup(actual_fLen, 16), and F2 frame FIFO
+                    // allows rounding reads > 512 B up to the next 512 B block boundary (single CMD53 IRP).
                     ULONG firstRd = 64U;
-                    if (nextLen >= 1552U) {
-                        firstRd = 1536U;
-                    } else if (nextLen >= 1040U) {
-                        firstRd = 1024U;
-                    } else if (nextLen >= 528U) {
-                        firstRd = 512U;
+                    if (nextLen > SDIO_FUNC2_BLOCK_SIZE && nextLen <= BRCM_MAX_RX_BUF) {
+                        ULONG paddedNext = (nextLen + SDIO_FUNC2_BLOCK_SIZE - 1U) & ~(SDIO_FUNC2_BLOCK_SIZE - 1U);
+                        firstRd = (paddedNext <= BRCM_MAX_RX_BUF) ? paddedNext : nextLen;
+                    } else if (nextLen > 64U && nextLen <= SDIO_FUNC2_BLOCK_SIZE) {
+                        firstRd = nextLen;
                     }
                     NTSTATUS rdSt = BrcmFn2Cmd53(ctx, FALSE, 0, rxBuf, firstRd);
                     if (!NT_SUCCESS(rdSt)) {
@@ -4080,16 +4126,24 @@ VOID BrcmSdioWorkerThread(_In_ PVOID StartContext)
                     if ((USHORT)(fLen ^ fInv) != 0xFFFFU || fLen < SDPCM_HEADER_LEN || fLen > BRCM_MAX_RX_BUF) {
                         nextLen = 0;
                         ctx->RxGlomErrors++;
+                        BrcmTerminateRxFrame(ctx);
                         (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                         rxFifoDirty = FALSE;
                         break;
                     }
                     if (fLen > firstRd) {
                         ULONG rem = fLen - firstRd;
-                        rdSt = BrcmFn2Cmd53(ctx, FALSE, 0, rxBuf + firstRd, rem);
+                        ULONG remRead = (rem > SDIO_FUNC2_BLOCK_SIZE)
+                                            ? ((rem + SDIO_FUNC2_BLOCK_SIZE - 1U) & ~(SDIO_FUNC2_BLOCK_SIZE - 1U))
+                                            : ((rem + 3U) & ~3U);
+                        if (firstRd + remRead > BRCM_MAX_RX_BUF) {
+                            remRead = (rem + 3U) & ~3U;
+                        }
+                        rdSt = BrcmFn2Cmd53(ctx, FALSE, 0, rxBuf + firstRd, remRead);
                         if (!NT_SUCCESS(rdSt)) {
                             nextLen = 0;
                             ctx->RxGlomErrors++;
+                            BrcmTerminateRxFrame(ctx);
                             (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                             break;
                         }
@@ -4098,12 +4152,13 @@ VOID BrcmSdioWorkerThread(_In_ PVOID StartContext)
                     UCHAR chan = rxBuf[5] & 0x0FU;
                     BOOLEAN isGlomDesc = (chan == SDPCM_CHANNEL_GLOM) && ((rxBuf[5] & 0x80U) != 0);
                     if (isGlomDesc) {
-                        nextLen = 0;
-                        if (rxBuf[9] != 0) {
+                        ctx->RxSeq = rxBuf[4];
+                        if ((UCHAR)(rxBuf[9] - ctx->TxSeq) <= 0x40U) {
                             ctx->MaxSeq = rxBuf[9];
                         }
+                        nextLen = 0;
                         UCHAR dataOff = rxBuf[7];
-                        if (dataOff >= SDPCM_HEADER_LEN && dataOff < fLen) {
+                        if (dataOff >= SDPCM_HEADER_LEN && dataOff < fLen && (((fLen - dataOff) & 1U) == 0U)) {
                             ULONG rawSub = (fLen - dataOff) / sizeof(USHORT);
                             ULONG numSub = 0;
                             ULONG totLen = 0;
@@ -4114,7 +4169,8 @@ VOID BrcmSdioWorkerThread(_In_ PVOID StartContext)
                                 if (sl == 0) {
                                     break;
                                 }
-                                if (sl < SDPCM_HEADER_LEN) {
+                                ULONG minSubLen = (k == 0) ? (2U * SDPCM_HEADER_LEN) : SDPCM_HEADER_LEN;
+                                if (sl < minSubLen) {
                                     descValid = FALSE;
                                     break;
                                 }
@@ -4122,75 +4178,118 @@ VOID BrcmSdioWorkerThread(_In_ PVOID StartContext)
                                 numSub++;
                             }
                             ULONG alignedTot = (totLen + SDIO_FUNC2_BLOCK_SIZE - 1U) & ~(SDIO_FUNC2_BLOCK_SIZE - 1U);
-                            if (descValid && alignedTot >= SDPCM_HEADER_LEN && alignedTot <= BRCM_MAX_RX_BUF && numSub > 0) {
+                            if (descValid && alignedTot >= (2U * SDPCM_HEADER_LEN) && alignedTot <= BRCM_MAX_RX_BUF && numSub > 0) {
                                 rdSt = BrcmFn2Cmd53(ctx, FALSE, 0, superBuf, alignedTot);
                                 if (NT_SUCCESS(rdSt)) {
-                                    ctx->RxGlomFrames++;
-                                    ctx->RxGlomSubframes += numSub;
                                     USHORT sLen = (USHORT)(superBuf[0] | ((USHORT)superBuf[1] << 8));
                                     USHORT sInv = (USHORT)(superBuf[2] | ((USHORT)superBuf[3] << 8));
+                                    ULONG superAligned = ((ULONG)sLen + SDIO_FUNC2_BLOCK_SIZE - 1U) & ~(SDIO_FUNC2_BLOCK_SIZE - 1U);
                                     ULONG superOff = superBuf[7];
                                     UCHAR sub0Chan = superBuf[5] & 0x0FU;
+                                    BOOLEAN sub0IsDesc = ((superBuf[5] & 0x80U) != 0);
                                     if ((USHORT)(sLen ^ sInv) == 0xFFFFU &&
+                                        superAligned == alignedTot &&
+                                        sub0Chan == SDPCM_CHANNEL_GLOM &&
+                                        !sub0IsDesc &&
                                         superOff >= SDPCM_HEADER_LEN &&
-                                        superOff <= totLen) {
+                                        superOff <= sLen) {
                                         ctx->RxSeq = superBuf[4];
-                                        if (superBuf[9] != 0) {
+                                        if ((UCHAR)(superBuf[9] - ctx->TxSeq) <= 0x40U) {
                                             ctx->MaxSeq = superBuf[9];
                                         }
-                                        nextLen = 0;
+                                        ULONG superNextLen = (ULONG)superBuf[6] << 4;
+                                        nextLen = (superNextLen <= BRCM_MAX_RX_BUF) ? superNextLen : 0U;
+
+                                        // Validate all subframe SDPCM headers before delivering packets (matches brcmf_sdio_rxglom).
+                                        BOOLEAN allSubValid = TRUE;
                                         ULONG curOff = 0;
                                         for (ULONG k = 0; k < numSub; k++) {
                                             const UCHAR* lp = rxBuf + dataOff + (k * 2U);
                                             USHORT sl = (USHORT)(lp[0] | ((USHORT)lp[1] << 8));
-                                            if (k > 0 && (curOff & 3U) != 0U && curOff + SDPCM_HEADER_LEN <= alignedTot) {
-                                                const UCHAR* pCur = superBuf + curOff;
-                                                USHORT cLen = (USHORT)(pCur[0] | ((USHORT)pCur[1] << 8));
-                                                USHORT cInv = (USHORT)(pCur[2] | ((USHORT)pCur[3] << 8));
-                                                if ((USHORT)(cLen ^ cInv) != 0xFFFFU) {
-                                                    ULONG alignedOff = (curOff + 3U) & ~3U;
-                                                    if (alignedOff + sl <= alignedTot) {
-                                                        curOff = alignedOff;
-                                                    }
-                                                }
-                                            }
                                             if (curOff + sl > alignedTot) {
+                                                allSubValid = FALSE;
                                                 break;
                                             }
-                                            if (k == 0 && sub0Chan == SDPCM_CHANNEL_GLOM) {
-                                                if (sl > superOff) {
-                                                    if (BrcmProcessRxSdpcmSubframe(ctx, superBuf + superOff, sl - superOff)) {
-                                                        notifyRxNow = TRUE;
-                                                    }
-                                                }
-                                            } else {
-                                                if (BrcmProcessRxSdpcmSubframe(ctx, superBuf + curOff, sl)) {
-                                                    notifyRxNow = TRUE;
-                                                }
+                                            ULONG slotLimit = (k + 1U == numSub) ? (alignedTot - curOff) : (ULONG)sl;
+                                            ULONG subHdrOff = (k == 0) ? (curOff + superOff) : curOff;
+                                            ULONG subSlotLen = (k == 0)
+                                                                   ? ((slotLimit > superOff) ? (slotLimit - superOff) : 0U)
+                                                                   : slotLimit;
+                                            if (subSlotLen < SDPCM_HEADER_LEN || subHdrOff + subSlotLen > alignedTot) {
+                                                allSubValid = FALSE;
+                                                break;
+                                            }
+                                            const UCHAR* pSub = superBuf + subHdrOff;
+                                            USHORT cLen = (USHORT)(pSub[0] | ((USHORT)pSub[1] << 8));
+                                            USHORT cInv = (USHORT)(pSub[2] | ((USHORT)pSub[3] << 8));
+                                            UCHAR cChan = pSub[5] & 0x0FU;
+                                            UCHAR cDataOff = pSub[7];
+                                            if (cLen == 0 ||
+                                                (USHORT)(cLen ^ cInv) != 0xFFFFU ||
+                                                cLen < SDPCM_HEADER_LEN ||
+                                                cLen > subSlotLen ||
+                                                cDataOff < SDPCM_HEADER_LEN ||
+                                                cDataOff > cLen ||
+                                                (cChan != SDPCM_CHANNEL_DATA && cChan != SDPCM_CHANNEL_EVENT)) {
+                                                allSubValid = FALSE;
+                                                break;
                                             }
                                             curOff += sl;
                                         }
-                                        rxPkts += numSub;
+
+                                        if (allSubValid) {
+                                            ctx->RxGlomFrames++;
+                                            ctx->RxGlomSubframes += numSub;
+                                            curOff = 0;
+                                            for (ULONG k = 0; k < numSub; k++) {
+                                                const UCHAR* lp = rxBuf + dataOff + (k * 2U);
+                                                USHORT sl = (USHORT)(lp[0] | ((USHORT)lp[1] << 8));
+                                                ULONG subHdrOff = (k == 0) ? (curOff + superOff) : curOff;
+                                                const UCHAR* pSub = superBuf + subHdrOff;
+                                                USHORT cLen = (USHORT)(pSub[0] | ((USHORT)pSub[1] << 8));
+                                                if (BrcmProcessRxSdpcmSubframe(ctx, pSub, cLen, TRUE)) {
+                                                    notifyRxNow = TRUE;
+                                                }
+                                                curOff += sl;
+                                            }
+                                            rxPkts += numSub;
+                                        } else {
+                                            nextLen = 0;
+                                            ctx->RxGlomErrors++;
+                                            disableRxGlomNow = TRUE;
+                                            BrcmTraceRec(ctx, 'GLMS', totLen, alignedTot, numSub, ((ULONG)superBuf[5] << 16) | sLen, NULL, superBuf[7]);
+                                            BrcmTerminateRxFrame(ctx);
+                                            (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
+                                        }
                                     } else {
                                         ctx->RxGlomErrors++;
                                         disableRxGlomNow = TRUE;
                                         BrcmTraceRec(ctx, 'GLME', totLen, alignedTot, numSub, ((ULONG)superBuf[5] << 16) | sLen, NULL, superBuf[7]);
+                                        BrcmTerminateRxFrame(ctx);
                                         (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                                     }
                                 } else {
                                     ctx->RxGlomErrors++;
                                     disableRxGlomNow = TRUE;
+                                    BrcmTerminateRxFrame(ctx);
                                     (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                                 }
                             } else {
                                 ctx->RxGlomErrors++;
                                 disableRxGlomNow = TRUE;
+                                BrcmTerminateRxFrame(ctx);
                                 (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                             }
+                        } else {
+                            ctx->RxGlomErrors++;
+                            disableRxGlomNow = TRUE;
+                            BrcmTerminateRxFrame(ctx);
+                            (VOID)BrcmWriteReg32(ctx, sdioBase + SDIO_CORE_TOSBMAILBOX, SMB_NAK);
                         }
                     } else {
-                        nextLen = (ULONG)rxBuf[6] << 4;
-                        if (BrcmProcessRxSdpcmSubframe(ctx, rxBuf, fLen)) {
+                        ULONG nextHint = (ULONG)rxBuf[6] << 4;
+                        nextLen = (nextHint <= BRCM_MAX_RX_BUF) ? nextHint : 0U;
+                        if (BrcmProcessRxSdpcmSubframe(ctx, rxBuf, fLen, FALSE)) {
                             notifyRxNow = TRUE;
                         }
                         rxPkts++;
@@ -6303,7 +6402,7 @@ VOID BrcmEvtControlIoDeviceControl(
             'PERF',
             ctx->RxGlomFrames,
             ctx->RxGlomSubframes,
-            ctx->RxGlomErrors,
+            (ctx->RxGlomErrors & 0xFFFFU) | ((ctx->RxSubErrors & 0xFFFFU) << 16),
             (ctx->TxRingDrops & 0xFFFFU) | ((ctx->RxRingDrops & 0xFFFFU) << 16),
             NULL,
             (USHORT)ctx->LinkSpeedMbps
@@ -6613,6 +6712,7 @@ static VOID BrcmReadAdapterRegistrySettings(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
     Ctx->BandPreference = 0;
     Ctx->PowerSaveMode = 0;
     Ctx->RoamTriggerOpt = 0;
+    Ctx->RxGlomOpt = 1;
     Ctx->HasMacOverride = FALSE;
 
     WDFKEY hKey = NULL;
@@ -6632,6 +6732,10 @@ static VOID BrcmReadAdapterRegistrySettings(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
     ULONG roam = BrcmQueryRegUlongOrSz(hKey, L"RoamTrigger", 0);
     if (roam <= 3U) {
         Ctx->RoamTriggerOpt = roam;
+    }
+    ULONG rxGlom = BrcmQueryRegUlongOrSz(hKey, L"RxGlom", 1);
+    if (rxGlom <= 1U) {
+        Ctx->RxGlomOpt = rxGlom;
     }
 
     UNICODE_STRING netAddrName;
@@ -7084,9 +7188,13 @@ static NTSTATUS BrcmBringUpFn2Hardware(_In_ PBRCM_WIFI_DEVICE_CONTEXT ctx)
         ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)&ctx->SdioThreadObj, NULL);
         ZwClose(hThread);
 
-        // Keep SDPCM glomming disabled so F2 framing stays deterministic across scan bursts and restarts.
-        (VOID)BrcmSetIovarInt(ctx, "bus:txglom", 0);
+        // Configure SDPCM superframe aggregation:
+        // Note: Broadcom firmware names glom IOVARs from the dongle's perspective —
+        // "bus:txglom" + "bus:txglomalign" control dongle-to-host (Host RX) superframes,
+        // while "bus:rxglom" controls host-to-dongle (Host TX) 20-byte extended headers.
+        InterlockedExchange(&ctx->PendingDisableRxGlom, 0);
         (VOID)BrcmSetIovarInt(ctx, "bus:txglomalign", 4);
+        (VOID)BrcmSetIovarInt(ctx, "bus:txglom", (ctx->RxGlomOpt != 0U) ? 1UL : 0UL);
         (VOID)BrcmSetIovarInt(ctx, "bus:rxglom", 0);
 
         // Deterministically confirm SDPCM/BCDC firmware control channel responsiveness ("ver")
