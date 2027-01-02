@@ -369,27 +369,38 @@ static VOID DestroyResourceAllocation(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res
     }
 
     if (Res->ShadowUifValid) {
-        Vc7UmdBoDestroy(Dev, &Res->ShadowUifBo);
-        Res->ShadowUifValid = FALSE;
+        UINT64 shFence = (Res->ShadowUifLastReadFence > Res->LastWriteFence)
+            ? Res->ShadowUifLastReadFence : Res->LastWriteFence;
+        Vc7UmdBoReleasePooled(Dev, &Res->ShadowUifBo, 0u, shFence);
+        Res->ShadowUifValid         = FALSE;
+        Res->ShadowUifLastReadFence = 0ull;
     }
 
     if (Res->HasSeparateStencil) {
-        Vc7UmdBoDestroy(Dev, &Res->SeparateStencilBo);
+        UINT64 stFence = (Res->LastWriteFence > Res->LastReadFence)
+            ? Res->LastWriteFence : Res->LastReadFence;
+        Vc7UmdBoReleasePooled(Dev, &Res->SeparateStencilBo, VC7_ALLOC_FLAG_DEPTH_STENCIL, stFence);
         Res->HasSeparateStencil = FALSE;
     }
 
     if (Res->DynBoCount > 0u) {
+        UINT64 curFence = (Res->LastWriteFence > Res->LastReadFence)
+            ? Res->LastWriteFence : Res->LastReadFence;
         for (UINT32 s = 0u; s < Res->DynBoCount; ++s) {
             if (s == Res->DynBoCurIdx) {
-                Res->DynBoRing[s] = Res->Bo;
+                Res->DynBoRing[s]  = Res->Bo;
+                if (curFence > Res->DynBoFence[s]) {
+                    Res->DynBoFence[s] = curFence;
+                }
             }
-            if (Res->DynBoFence[s] > 0ull) {
-                (void)Vc7UmdWaitFenceValue(Dev, Res->DynBoFence[s]);
-            }
+        }
+        if (Res->DynBoFence[0] > 0ull &&
+            (!Dev->pFenceCpuVa || *(volatile UINT64 *)Dev->pFenceCpuVa < Res->DynBoFence[0])) {
+            (void)Vc7UmdWaitFenceValue(Dev, Res->DynBoFence[0]);
         }
         Res->Bo = Res->DynBoRing[0];
         for (UINT32 s = 1u; s < Res->DynBoCount; ++s) {
-            Vc7UmdBoDestroy(Dev, &Res->DynBoRing[s]);
+            Vc7UmdBoReleasePooled(Dev, &Res->DynBoRing[s], Res->AllocPriv.Flags, Res->DynBoFence[s]);
         }
         memset(Res->DynBoRing, 0, sizeof(Res->DynBoRing));
         memset(Res->DynBoFence, 0, sizeof(Res->DynBoFence));
@@ -448,6 +459,122 @@ static VOID DestroyResourceAllocation(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res
         bo->hAllocation = 0;
     }
     memset(bo, 0, sizeof(*bo));
+}
+
+extern "C" BOOL Vc7UmdRotateResourceBoEx(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res,
+    UINT64 BusyFence,
+    BOOL KeepLocked,
+    BOOL DoNotWait)
+{
+    const UINT32 kNonPoolFlags =
+        VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+    if (!Dev || !Res || !Dev->RingInitialized ||
+        Res->IsShared || Res->IsPrimary || Res->IsOpened || Res->IsHevcDpb ||
+        Res->IsOffered || Res->DecoderSysBuf != NULL || Res->DynBoCount > 0u ||
+        (Res->AllocPriv.Flags & kNonPoolFlags) != 0u ||
+        Res->Bo.SizeBytes == 0ull || Res->Bo.SizeBytes > VC7_UMD_BO_POOL_ITEM_MAX) {
+        return FALSE;
+    }
+
+    if (DoNotWait) {
+        UINT32 neededFree = 1u + (Res->ShadowUifValid ? 1u : 0u);
+        if (!Vc7UmdBoPoolCanReleaseNonBlocking(Dev, neededFree)) {
+            return FALSE;
+        }
+    }
+
+    UINT64 doneFence    = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    UINT64 alignedBytes = AlignUp64(Res->Bo.SizeBytes, 4096ull);
+    if (Res->HasOrigBo && Res->BoIsPooled && Res->OrigBoFence <= doneFence &&
+        Res->OrigBo.hAllocation != 0 && Res->OrigBo.SizeBytes == Res->Bo.SizeBytes &&
+        Res->OrigBo.Tier == Res->Bo.Tier &&
+        (!KeepLocked ||
+         (DoNotWait ? (Res->OrigBo.Locked && Res->OrigBo.CpuPtr != NULL)
+                    : SUCCEEDED(LockResourceBo(Dev, &Res->OrigBo, FALSE))))) {
+        Vc7UmdBoReleasePooled(Dev, &Res->Bo, Res->AllocPriv.Flags, BusyFence);
+        Res->Bo          = Res->OrigBo;
+        Res->HasOrigBo   = FALSE;
+        Res->OrigBoFence = 0ull;
+        Res->BoIsPooled  = FALSE;
+    } else if (Res->LastReadFence > 0ull || Res->LastWriteFence > 0ull || BusyFence > doneFence) {
+        if (!Res->HasOrigBo && !Res->BoIsPooled) {
+            VC7_UMD_BO newBo;
+            memset(&newBo, 0, sizeof(newBo));
+            BOOL gotBo = DoNotWait
+                ? Vc7UmdBoPoolAcquireNonBlocking(
+                      Dev, alignedBytes, Res->Bo.Tier, Res->AllocPriv.Flags, KeepLocked, &newBo)
+                : SUCCEEDED(Vc7UmdBoCreate(
+                      Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
+                      KeepLocked, FALSE, &newBo));
+            if (!gotBo) {
+                return FALSE;
+            }
+            Res->OrigBo      = Res->Bo;
+            Res->OrigBoFence = BusyFence;
+            Res->HasOrigBo   = TRUE;
+            Res->Bo          = newBo;
+            Res->BoIsPooled  = TRUE;
+        } else if (Res->BoIsPooled) {
+            VC7_UMD_BO newBo;
+            memset(&newBo, 0, sizeof(newBo));
+            BOOL gotBo = DoNotWait
+                ? Vc7UmdBoPoolAcquireNonBlocking(
+                      Dev, alignedBytes, Res->Bo.Tier, Res->AllocPriv.Flags, KeepLocked, &newBo)
+                : SUCCEEDED(Vc7UmdBoCreate(
+                      Dev, Res->Bo.SizeBytes, Res->Bo.Tier, Res->AllocPriv.Flags,
+                      KeepLocked, FALSE, &newBo));
+            if (!gotBo) {
+                return FALSE;
+            }
+            Vc7UmdBoReleasePooled(Dev, &Res->Bo, Res->AllocPriv.Flags, BusyFence);
+            Res->Bo         = newBo;
+            Res->BoIsPooled = TRUE;
+        } else {
+            return FALSE;
+        }
+    } else {
+        return FALSE;
+    }
+
+    if (Res->ShadowUifValid) {
+        UINT64 shFence = (Res->ShadowUifLastReadFence > BusyFence)
+            ? Res->ShadowUifLastReadFence : BusyFence;
+        Vc7UmdBoReleasePooled(Dev, &Res->ShadowUifBo, 0u, shFence);
+        Res->ShadowUifValid         = FALSE;
+        Res->ShadowUifDirty         = TRUE;
+        Res->ShadowUifRefreshedSeq  = 0ull;
+        Res->ShadowUifLastReadFence = 0ull;
+    }
+
+    Vc7UmdUntrackArenaRenamed(Dev, Res);
+    Res->ArenaRenamed           = FALSE;
+    Res->MappedViaCbShadow      = FALSE;
+    Res->ShadowNeedsFlush       = FALSE;
+    Res->ActiveAllocBytes       = 0u;
+    Res->ActiveGpuVa            = Res->Bo.GpuVa;
+    Res->ActiveCpuPtr           = Res->Bo.CpuPtr;
+    if (KeepLocked) {
+        Res->KeepBoLocked = TRUE;
+    }
+    Res->LastReadFence          = 0ull;
+    Res->LastWriteFence         = 0ull;
+    Res->LastWrittenPassId      = 0ull;
+    Res->GpuWroteNeedsCacheInval = FALSE;
+    Res->CpuCacheDirty          = (Res->Bo.Tier == Vc7TierCachedReadback) ? TRUE : FALSE;
+    Res->DirtySubresource       = 0xFFFFFFFFu;
+    Dev->DirtyFlags            |= Vc7UmdDirtyFlagsForResource(Res);
+    return TRUE;
+}
+
+extern "C" BOOL Vc7UmdRotateResourceBo(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res,
+    UINT64 BusyFence,
+    BOOL KeepLocked)
+{
+    return Vc7UmdRotateResourceBoEx(Dev, Res, BusyFence, KeepLocked, FALSE);
 }
 
 static volatile LONG s_NextUmdHevcSlotId = 0x40000000L;
@@ -662,24 +789,32 @@ static void CreateResourceCommon(
     /* Keep windowed/XAML/AppContainer RGB8 flip swapchains (StartMenuExperienceHost, Explorer,
      * Chrome UI) in Segment 2 native UIF tiling (CpuVisible=1, zero ShadowUifBo TFU blits in DWM),
      * while promoting <=4K planar YUV (NV12/P010), YUY2, and displayable RGB10A2 swapchains to Segment 1 MPO3. */
-    BOOL wantDwmRgbMpo  = (!isBuffer &&
-                           isDwmProcess &&
-                           isMpoRgbFmt &&
-                           !isExactModePrimary &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantRgb10Mpo   = (!isBuffer &&
-                           Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantYuy2Mpo    = (isYuy2 &&
-                           (res->Width & 1u) == 0u &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
-                            (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
-    BOOL wantMpoOverlay = (!isBuffer &&
-                           (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
-                           ((isPlanarYuv && !isPrivateNonMpoYuv) || wantRgb10Mpo || wantYuy2Mpo || wantDwmRgbMpo) &&
+    BOOL wantDwmRgbMpo   = (!isBuffer &&
+                            isDwmProcess &&
+                            isMpoRgbFmt &&
+                            !isExactModePrimary &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantVideoRgbMpo = (!isBuffer &&
+                            Dev->HasHevcDecoder &&
+                            isMpoRgbFmt &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            isOptFlipPrimary &&
+                            res->Width >= 640u &&
+                            res->Height >= 360u);
+    BOOL wantRgb10Mpo    = (!isBuffer &&
+                            Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantYuy2Mpo     = (isYuy2 &&
+                            (res->Width & 1u) == 0u &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
+                             (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantMpoOverlay  = (!isBuffer &&
+                            (BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) == 0u &&
+                            ((isPlanarYuv && !isPrivateNonMpoYuv) || wantRgb10Mpo || wantYuy2Mpo ||
+                             wantDwmRgbMpo || wantVideoRgbMpo) &&
                            Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
                            !res->IsCube &&
                            !wantHevcDpb &&
@@ -1772,7 +1907,7 @@ static void CreateResourceCommon(
             if (SUCCEEDED(hrTfu)) {
                 hrTfu = Vc7UmdFlushCommandStream(Dev, TRUE);
             }
-            Vc7UmdBoDestroy(Dev, &tmpInitBo);
+            Vc7UmdBoReleasePooled(Dev, &tmpInitBo, 0u, Dev->NextFenceValue);
             if (FAILED(hrTfu)) {
                 DestroyResourceAllocation(Dev, res);
                 Vc7UmdSetError(Dev, hrTfu);
@@ -1780,6 +1915,9 @@ static void CreateResourceCommon(
             }
         } else {
             UnlockResourceBo(Dev, &res->Bo);
+        }
+        if (!isBuffer && !res->IsLinear) {
+            res->HasUnshadowedCpuData = TRUE;
         }
         if (res->InternalFormat == VC7_FMT_D24_UNORM_S8_UINT || res->HasSeparateStencil) {
             res->StencilNonZero = TRUE;
@@ -3323,14 +3461,17 @@ extern "C" VOID APIENTRY Vc7DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_H
         HeapFree(GetProcessHeap(), 0, res->CbShadow);
         res->CbShadow = NULL;
     }
+    if (res->UifShadow || res->InDirtyUifShadowList) {
+        Vc7UmdDropUifShadow(dev, res, FALSE);
+    }
     if (res->DecoderSysBuf) {
         HeapFree(GetProcessHeap(), 0, res->DecoderSysBuf);
         res->DecoderSysBuf = NULL;
     }
 
     /* Wait for any genuinely in-flight Node 1 (HEVC) or Node 0 (V3D) GPU work referencing
-     * this resource. Never call Sleep(1) (~15.6 ms) on already-retired resources or during TDR! */
-    BOOL actuallyWaitedGpu = FALSE;
+     * the hRTResource BO. Never call Sleep(1) (~15.6 ms) on non-HEVC or already-retired resources! */
+    BOOL needHevcSettle = FALSE;
     if (!dev->DeviceLost) {
         if (res->IsHevcDpb) {
             BOOL hadPendingNode0 = dev->RingInitialized &&
@@ -3340,7 +3481,7 @@ extern "C" VOID APIENTRY Vc7DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_H
                                      (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < dev->NextFenceValue)));
             (void)Vc7UmdFlushCommandStream(dev, TRUE);
             if (hadPendingNode0) {
-                actuallyWaitedGpu = TRUE;
+                needHevcSettle = TRUE;
             }
         }
         if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
@@ -3348,22 +3489,29 @@ extern "C" VOID APIENTRY Vc7DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_H
                              *(volatile UINT64 *)res->LastHevcFenceCpuVa < res->LastHevcWriteFence);
             (void)Vc7UmdWaitHevcFenceCpu(dev, res, 0xFFFFFFFFu);
             if (hevcBusy) {
-                actuallyWaitedGpu = TRUE;
+                needHevcSettle = TRUE;
             }
         }
     }
     if (res->IsHevcDpb) {
         UnlinkHevcDpbResource(dev, res);
     }
+    UINT64 waitFence = (res->LastWriteFence > res->LastReadFence)
+        ? res->LastWriteFence : res->LastReadFence;
+    if (res->BoIsPooled && res->HasOrigBo) {
+        Vc7UmdBoReleasePooled(dev, &res->Bo, res->AllocPriv.Flags, waitFence);
+        res->Bo          = res->OrigBo;
+        waitFence        = res->OrigBoFence;
+        res->BoIsPooled  = FALSE;
+        res->HasOrigBo   = FALSE;
+        res->OrigBoFence = 0ull;
+    }
     if (!dev->DeviceLost) {
-        UINT64 waitFence = (res->LastWriteFence > res->LastReadFence)
-            ? res->LastWriteFence : res->LastReadFence;
-        if (waitFence > 0ull &&
-            (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < waitFence)) {
+        UINT64 doneFence = dev->pFenceCpuVa ? *(volatile UINT64 *)dev->pFenceCpuVa : 0ull;
+        if (waitFence > doneFence) {
             (void)Vc7UmdWaitFenceValue(dev, waitFence);
-            actuallyWaitedGpu = TRUE;
         }
-        if (actuallyWaitedGpu && !dev->DeviceLost) {
+        if (needHevcSettle && !dev->DeviceLost) {
             Vc7UmdYieldShortWait(dev);
         }
     }
@@ -3478,12 +3626,13 @@ static BOOL IsStreamingBoRingBuffer(const VC7_UMD_RESOURCE *Res)
 {
     BOOL isBuffer = (Res->Dimension == D3D10DDIRESOURCE_BUFFER ||
                      Res->Dimension == D3D11DDIRESOURCE_BUFFEREX);
-    return (isBuffer &&
-            Res->Usage == D3D10_DDI_USAGE_DYNAMIC &&
-            (Res->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) == 0u &&
-            Res->SizeBytes > (UINT64)VC7_UMD_DYN_ARENA_NON_CB_MAX)
-               ? TRUE
-               : FALSE;
+    if (!isBuffer || Res->Usage != D3D10_DDI_USAGE_DYNAMIC) {
+        return FALSE;
+    }
+    if ((Res->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0u) {
+        return (Res->SizeBytes > (UINT64)VC7_UMD_DYNAMIC_DISCARD_MAX) ? TRUE : FALSE;
+    }
+    return (Res->SizeBytes > (UINT64)VC7_UMD_DYN_ARENA_NON_CB_MAX) ? TRUE : FALSE;
 }
 
 extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
@@ -3583,7 +3732,12 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
             if (freeSlot < 0 && res->DynBoCount < VC7_UMD_DYN_BO_RING) {
                 UINT32 newIdx = res->DynBoCount;
                 UINT64 alignedBytes = AlignUp64(res->SizeBytes, 4096ull);
-                if (SUCCEEDED(Vc7UmdBoCreate(dev, alignedBytes, res->Bo.Tier, 0u, TRUE, FALSE, &res->DynBoRing[newIdx]))) {
+                BOOL gotSlotBo = doNotWait
+                    ? Vc7UmdBoPoolAcquireNonBlocking(
+                          dev, alignedBytes, res->Bo.Tier, res->AllocPriv.Flags, TRUE, &res->DynBoRing[newIdx])
+                    : SUCCEEDED(Vc7UmdBoCreate(
+                          dev, alignedBytes, res->Bo.Tier, res->AllocPriv.Flags, TRUE, FALSE, &res->DynBoRing[newIdx]));
+                if (gotSlotBo) {
                     res->DynBoFence[newIdx] = 0ull;
                     res->DynBoCount++;
                     freeSlot = (INT32)newIdx;
@@ -3838,7 +3992,12 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     }
 
     /* Ensure any deferred clears or active TBDR pass touching this resource are emitted first */
-    Vc7UmdMaterializePendingClear(dev, res);
+    if (MapType == D3D10_DDI_MAP_WRITE_DISCARD && !isBuffer) {
+        res->PendingColorClear = FALSE;
+        Vc7UmdForgetPendingClear(dev, res);
+    } else {
+        Vc7UmdMaterializePendingClear(dev, res);
+    }
     if (res->RuntimeSand128Active) {
         if (MapType == D3D10_DDI_MAP_WRITE_DISCARD) {
             Vc7UmdClearSandRuntimeTag(dev, res);
@@ -3853,10 +4012,27 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
             (void)Vc7UmdSyncStaleLinearYuvFromUif(dev, res);
         }
     }
+    if (res->UifShadow) {
+        Vc7UmdDropUifShadow(dev, res, (MapType != D3D10_DDI_MAP_WRITE_DISCARD));
+        if (MapType == D3D10_DDI_MAP_WRITE_DISCARD) {
+            res->GpuModifiedUif = FALSE;
+        }
+        res->HasUnshadowedCpuData = TRUE;
+    }
     Vc7UmdEndPassIfReferencing(dev, res);
+    BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
+    if (MapType == D3D10_DDI_MAP_WRITE_DISCARD && !isBuffer &&
+        totalMips == 1u && totalLayers == 1u && res->Dimension != D3D10DDIRESOURCE_TEXTURE3D &&
+        res->MapRefCount == 0u) {
+        UINT64 busyFence = (res->LastWriteFence > res->LastReadFence)
+            ? res->LastWriteFence : res->LastReadFence;
+        if (busyFence > 0ull &&
+            (!dev->pFenceCpuVa || *(volatile UINT64 *)dev->pFenceCpuVa < busyFence)) {
+            (void)Vc7UmdRotateResourceBoEx(dev, res, busyFence, TRUE, doNotWait);
+        }
+    }
 
     /* Wait for in-flight GPU writes (or reads on non-NOOVERWRITE writes) */
-    BOOL doNotWait = ((MapFlags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0u);
     UINT64 syncFence = 0ull;
     if (MapType == D3D10_DDI_MAP_READ || MapType == D3D10_DDI_MAP_READWRITE) {
         syncFence = res->LastWriteFence;

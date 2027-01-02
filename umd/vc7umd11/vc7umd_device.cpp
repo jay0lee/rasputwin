@@ -209,8 +209,298 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
 }
 
 /* =========================================================================
- * WDDM 2.0 Virtual-Addressed BO Lifecycle
+ * WDDM 2.0 Virtual-Addressed BO Lifecycle & Segment-2 Recycle Pool
  * ========================================================================= */
+
+static VOID Vc7UmdBoDestroyRaw(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
+{
+    if (!Dev || !Bo) {
+        return;
+    }
+
+    if (Bo->Locked && Bo->hAllocation && Dev->KTCallbacks.pfnUnlock2Cb) {
+        D3DDDICB_UNLOCK2 unlock2;
+        memset(&unlock2, 0, sizeof(unlock2));
+        unlock2.hAllocation = Bo->hAllocation;
+        (void)Dev->KTCallbacks.pfnUnlock2Cb(Dev->hRTDevice.handle, &unlock2);
+    }
+
+    if (Bo->Mapped && Bo->GpuVa && Dev->KTCallbacks.pfnFreeGpuVirtualAddressCb) {
+        D3DDDICB_FREEGPUVIRTUALADDRESS freeVa;
+        memset(&freeVa, 0, sizeof(freeVa));
+        freeVa.BaseAddress = Bo->GpuVa;
+        freeVa.Size        = Bo->SizeBytes;
+        (void)Dev->KTCallbacks.pfnFreeGpuVirtualAddressCb(Dev->hRTDevice.handle, &freeVa);
+    }
+
+    if (Bo->Resident && Bo->hAllocation && Dev->KTCallbacks.pfnEvictCb) {
+        D3DDDICB_EVICT evict;
+        memset(&evict, 0, sizeof(evict));
+        evict.NumAllocations = 1;
+        evict.AllocationList = &Bo->hAllocation;
+        (void)Dev->KTCallbacks.pfnEvictCb(Dev->hRTDevice.handle, &evict);
+    }
+
+    if (Bo->hAllocation) {
+        if (Dev->KTCallbacks.pfnDeallocate2Cb) {
+            D3DDDICB_DEALLOCATE2 dealloc2;
+            memset(&dealloc2, 0, sizeof(dealloc2));
+            dealloc2.NumAllocations = 1;
+            dealloc2.HandleList     = &Bo->hAllocation;
+            (void)Dev->KTCallbacks.pfnDeallocate2Cb(Dev->hRTDevice.handle, &dealloc2);
+        } else if (Dev->KTCallbacks.pfnDeallocateCb) {
+            D3DDDICB_DEALLOCATE dealloc;
+            memset(&dealloc, 0, sizeof(dealloc));
+            dealloc.NumAllocations = 1;
+            dealloc.HandleList     = &Bo->hAllocation;
+            (void)Dev->KTCallbacks.pfnDeallocateCb(Dev->hRTDevice.handle, &dealloc);
+        }
+    }
+
+    memset(Bo, 0, sizeof(*Bo));
+}
+
+static BOOL IsPoolEligibleBoFlags(UINT64 AlignedBytes, VC7_ALLOC_TIER Tier, UINT32 AllocFlags)
+{
+    const UINT32 kNonPoolFlags =
+        VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+    if (AlignedBytes == 0ull || AlignedBytes > VC7_UMD_BO_POOL_ITEM_MAX) {
+        return FALSE;
+    }
+    if (Tier != Vc7TierWriteCombined && Tier != Vc7TierCachedReadback) {
+        return FALSE;
+    }
+    if ((AllocFlags & kNonPoolFlags) != 0u) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+extern "C" VOID Vc7UmdBoPoolTrim(VC7_UMD_DEVICE *Dev, BOOL DrainAll)
+{
+    if (!Dev || Dev->BoPoolCount == 0u) {
+        return;
+    }
+
+    if (DrainAll) {
+        for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+            Vc7UmdBoDestroyRaw(Dev, &Dev->BoPool[i].Bo);
+        }
+        memset(Dev->BoPool, 0, sizeof(Dev->BoPool));
+        Dev->BoPoolCount = 0u;
+        Dev->BoPoolBytes = 0ull;
+        return;
+    }
+
+    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    while (Dev->BoPoolBytes > VC7_UMD_BO_POOL_MAX_BYTES && Dev->BoPoolCount > 0u) {
+        INT32 victim = -1;
+        for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+            if (Dev->BoPool[i].RetireFence <= doneFence) {
+                if (victim < 0 || Dev->BoPool[i].UseSeq < Dev->BoPool[victim].UseSeq) {
+                    victim = (INT32)i;
+                }
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        UINT64 sz = Dev->BoPool[victim].Bo.SizeBytes;
+        Vc7UmdBoDestroyRaw(Dev, &Dev->BoPool[victim].Bo);
+        Dev->BoPoolBytes = (Dev->BoPoolBytes >= sz) ? (Dev->BoPoolBytes - sz) : 0ull;
+        UINT32 last = --Dev->BoPoolCount;
+        if ((UINT32)victim != last) {
+            Dev->BoPool[victim] = Dev->BoPool[last];
+        }
+        memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
+    }
+}
+
+static BOOL Vc7UmdBoPoolAcquire(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 AlignedBytes,
+    VC7_ALLOC_TIER Tier,
+    UINT32 AllocFlags,
+    BOOL KeepLocked,
+    BOOL ZeroInit,
+    BOOL NonBlockingOnly,
+    VC7_UMD_BO *OutBo)
+{
+    if (!Dev || !OutBo || Dev->BoPoolCount == 0u ||
+        !IsPoolEligibleBoFlags(AlignedBytes, Tier, AllocFlags)) {
+        return FALSE;
+    }
+
+    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    INT32 bestIdx = -1;
+    for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+        const VC7_UMD_BO_POOL_ENTRY *e = &Dev->BoPool[i];
+        if (e->Bo.SizeBytes == AlignedBytes &&
+            e->Bo.Tier == Tier &&
+            e->AllocFlags == AllocFlags &&
+            e->RetireFence <= doneFence &&
+            (!NonBlockingOnly || !KeepLocked || (e->Bo.Locked && e->Bo.CpuPtr != NULL))) {
+            if (bestIdx < 0 ||
+                (KeepLocked && e->Bo.Locked && !Dev->BoPool[bestIdx].Bo.Locked) ||
+                (((KeepLocked && e->Bo.Locked) == (KeepLocked && Dev->BoPool[bestIdx].Bo.Locked)) &&
+                 e->UseSeq > Dev->BoPool[bestIdx].UseSeq)) {
+                bestIdx = (INT32)i;
+            }
+        }
+    }
+    if (bestIdx < 0) {
+        return FALSE;
+    }
+
+    VC7_UMD_BO cand = Dev->BoPool[bestIdx].Bo;
+    Dev->BoPoolBytes = (Dev->BoPoolBytes >= AlignedBytes) ? (Dev->BoPoolBytes - AlignedBytes) : 0ull;
+    UINT32 last = --Dev->BoPoolCount;
+    if ((UINT32)bestIdx != last) {
+        Dev->BoPool[bestIdx] = Dev->BoPool[last];
+    }
+    memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
+
+    if ((KeepLocked || ZeroInit) && (!cand.Locked || !cand.CpuPtr)) {
+        if (NonBlockingOnly || !Dev->KTCallbacks.pfnLock2Cb) {
+            Vc7UmdBoDestroyRaw(Dev, &cand);
+            return FALSE;
+        }
+        D3DDDICB_LOCK2 lock2;
+        memset(&lock2, 0, sizeof(lock2));
+        lock2.hAllocation = cand.hAllocation;
+        if (FAILED(Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lock2)) || !lock2.pData) {
+            Vc7UmdBoDestroyRaw(Dev, &cand);
+            return FALSE;
+        }
+        cand.CpuPtr = lock2.pData;
+        cand.Locked = TRUE;
+    }
+
+    if (ZeroInit && cand.CpuPtr) {
+        memset(cand.CpuPtr, 0, (size_t)AlignedBytes);
+        Vc7UmdWcWriteBarrier();
+    }
+
+    *OutBo = cand;
+    return TRUE;
+}
+
+extern "C" BOOL Vc7UmdBoPoolCanReleaseNonBlocking(const VC7_UMD_DEVICE *Dev, UINT32 NeededFreeSlots)
+{
+    if (!Dev) {
+        return FALSE;
+    }
+    if (NeededFreeSlots == 0u) {
+        NeededFreeSlots = 1u;
+    }
+    UINT32 freeSlots = (Dev->BoPoolCount < VC7_UMD_BO_POOL_SLOTS)
+        ? (VC7_UMD_BO_POOL_SLOTS - Dev->BoPoolCount)
+        : 0u;
+    if (freeSlots >= NeededFreeSlots) {
+        return TRUE;
+    }
+    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    UINT32 retiredCount = 0u;
+    for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+        if (Dev->BoPool[i].RetireFence <= doneFence) {
+            retiredCount++;
+            if (freeSlots + retiredCount >= NeededFreeSlots) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+extern "C" BOOL Vc7UmdBoPoolAcquireNonBlocking(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 AlignedBytes,
+    VC7_ALLOC_TIER Tier,
+    UINT32 AllocFlags,
+    BOOL KeepLocked,
+    VC7_UMD_BO *OutBo)
+{
+    return Vc7UmdBoPoolAcquire(Dev, AlignedBytes, Tier, AllocFlags, KeepLocked, FALSE, TRUE, OutBo);
+}
+
+extern "C" VOID Vc7UmdBoReleasePooled(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_BO *Bo,
+    UINT32 AllocFlags,
+    UINT64 RetireFence)
+{
+    if (!Dev || !Bo || !Bo->hAllocation) {
+        if (Bo) {
+            memset(Bo, 0, sizeof(*Bo));
+        }
+        return;
+    }
+
+    UINT64 doneFence = Dev->pFenceCpuVa ? *(volatile UINT64 *)Dev->pFenceCpuVa : 0ull;
+    if (!Dev->RingInitialized || Dev->DeviceLost ||
+        !Bo->Resident || !Bo->Mapped || Bo->GpuVa < VC7_USER_GPU_VA_MIN ||
+        !IsPoolEligibleBoFlags(Bo->SizeBytes, Bo->Tier, AllocFlags)) {
+        if (RetireFence > doneFence) {
+            (void)Vc7UmdWaitFenceValue(Dev, RetireFence);
+        }
+        Vc7UmdBoDestroyRaw(Dev, Bo);
+        return;
+    }
+
+    /* Trim retired LRU entries if soft byte cap would be exceeded */
+    while (Dev->BoPoolCount > 0u &&
+           (Dev->BoPoolBytes + Bo->SizeBytes > VC7_UMD_BO_POOL_MAX_BYTES ||
+            Dev->BoPoolCount >= VC7_UMD_BO_POOL_SLOTS)) {
+        INT32 victim = -1;
+        for (UINT32 i = 0u; i < Dev->BoPoolCount; ++i) {
+            if (Dev->BoPool[i].RetireFence <= doneFence) {
+                if (victim < 0 || Dev->BoPool[i].UseSeq < Dev->BoPool[victim].UseSeq) {
+                    victim = (INT32)i;
+                }
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        UINT64 sz = Dev->BoPool[victim].Bo.SizeBytes;
+        Vc7UmdBoDestroyRaw(Dev, &Dev->BoPool[victim].Bo);
+        Dev->BoPoolBytes = (Dev->BoPoolBytes >= sz) ? (Dev->BoPoolBytes - sz) : 0ull;
+        UINT32 last = --Dev->BoPoolCount;
+        if ((UINT32)victim != last) {
+            Dev->BoPool[victim] = Dev->BoPool[last];
+        }
+        memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
+    }
+
+    /* If all 256 slots are simultaneously in flight, retire the oldest single slot */
+    if (Dev->BoPoolCount >= VC7_UMD_BO_POOL_SLOTS) {
+        UINT32 oldest = 0u;
+        for (UINT32 i = 1u; i < Dev->BoPoolCount; ++i) {
+            if (Dev->BoPool[i].RetireFence < Dev->BoPool[oldest].RetireFence) {
+                oldest = i;
+            }
+        }
+        if (Dev->BoPool[oldest].RetireFence > 0ull) {
+            (void)Vc7UmdWaitFenceValue(Dev, Dev->BoPool[oldest].RetireFence);
+        }
+        UINT64 sz = Dev->BoPool[oldest].Bo.SizeBytes;
+        Vc7UmdBoDestroyRaw(Dev, &Dev->BoPool[oldest].Bo);
+        Dev->BoPoolBytes = (Dev->BoPoolBytes >= sz) ? (Dev->BoPoolBytes - sz) : 0ull;
+        UINT32 last = --Dev->BoPoolCount;
+        if (oldest != last) {
+            Dev->BoPool[oldest] = Dev->BoPool[last];
+        }
+        memset(&Dev->BoPool[last], 0, sizeof(Dev->BoPool[last]));
+    }
+
+    VC7_UMD_BO_POOL_ENTRY *dst = &Dev->BoPool[Dev->BoPoolCount++];
+    dst->Bo          = *Bo;
+    dst->AllocFlags  = AllocFlags;
+    dst->RetireFence = RetireFence;
+    dst->UseSeq      = ++Dev->BoPoolUseSeq;
+    Dev->BoPoolBytes += Bo->SizeBytes;
+    memset(Bo, 0, sizeof(*Bo));
+}
 
 extern "C" HRESULT Vc7UmdBoCreate(
     VC7_UMD_DEVICE *Dev,
@@ -232,6 +522,10 @@ extern "C" HRESULT Vc7UmdBoCreate(
 
     memset(OutBo, 0, sizeof(*OutBo));
     UINT64 alignedBytes = AlignUp64(SizeBytes, 4096ull);
+
+    if (Vc7UmdBoPoolAcquire(Dev, alignedBytes, Tier, AllocFlags, KeepLocked, ZeroInit, FALSE, OutBo)) {
+        return S_OK;
+    }
 
     VC7_ALLOC_PRIV priv;
     memset(&priv, 0, sizeof(priv));
@@ -393,50 +687,7 @@ extern "C" HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
 
 extern "C" VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
 {
-    if (!Dev || !Bo) {
-        return;
-    }
-
-    if (Bo->Locked && Bo->hAllocation && Dev->KTCallbacks.pfnUnlock2Cb) {
-        D3DDDICB_UNLOCK2 unlock2;
-        memset(&unlock2, 0, sizeof(unlock2));
-        unlock2.hAllocation = Bo->hAllocation;
-        (void)Dev->KTCallbacks.pfnUnlock2Cb(Dev->hRTDevice.handle, &unlock2);
-    }
-
-    if (Bo->Mapped && Bo->GpuVa && Dev->KTCallbacks.pfnFreeGpuVirtualAddressCb) {
-        D3DDDICB_FREEGPUVIRTUALADDRESS freeVa;
-        memset(&freeVa, 0, sizeof(freeVa));
-        freeVa.BaseAddress = Bo->GpuVa;
-        freeVa.Size        = Bo->SizeBytes;
-        (void)Dev->KTCallbacks.pfnFreeGpuVirtualAddressCb(Dev->hRTDevice.handle, &freeVa);
-    }
-
-    if (Bo->Resident && Bo->hAllocation && Dev->KTCallbacks.pfnEvictCb) {
-        D3DDDICB_EVICT evict;
-        memset(&evict, 0, sizeof(evict));
-        evict.NumAllocations = 1;
-        evict.AllocationList = &Bo->hAllocation;
-        (void)Dev->KTCallbacks.pfnEvictCb(Dev->hRTDevice.handle, &evict);
-    }
-
-    if (Bo->hAllocation) {
-        if (Dev->KTCallbacks.pfnDeallocate2Cb) {
-            D3DDDICB_DEALLOCATE2 dealloc2;
-            memset(&dealloc2, 0, sizeof(dealloc2));
-            dealloc2.NumAllocations = 1;
-            dealloc2.HandleList     = &Bo->hAllocation;
-            (void)Dev->KTCallbacks.pfnDeallocate2Cb(Dev->hRTDevice.handle, &dealloc2);
-        } else if (Dev->KTCallbacks.pfnDeallocateCb) {
-            D3DDDICB_DEALLOCATE dealloc;
-            memset(&dealloc, 0, sizeof(dealloc));
-            dealloc.NumAllocations = 1;
-            dealloc.HandleList     = &Bo->hAllocation;
-            (void)Dev->KTCallbacks.pfnDeallocateCb(Dev->hRTDevice.handle, &dealloc);
-        }
-    }
-
-    memset(Bo, 0, sizeof(*Bo));
+    Vc7UmdBoDestroyRaw(Dev, Bo);
 }
 
 /* =========================================================================
@@ -572,6 +823,9 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
         (void)Vc7UmdEndPass(Dev);
     }
 
+    if (Dev->DirtyUifShadowHead != NULL) {
+        Vc7UmdFlushDirtyUifShadows(Dev);
+    }
     VC7_RING_SLOT *slot = &Dev->Ring[Dev->CurRingSlot];
     for (VC7_UMD_RESOURCE *r = slot->RenamedHead; r != NULL; r = r->RenamedNext) {
         Vc7UmdFlushRenamedBufferShadow(r);
@@ -700,6 +954,9 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
         Dev->ArenaEpoch++;
         if (Dev->ArenaEpoch == 0ull) {
             Dev->ArenaEpoch = 1ull;
+        }
+        if (Dev->BoPoolBytes > VC7_UMD_BO_POOL_MAX_BYTES) {
+            Vc7UmdBoPoolTrim(Dev, FALSE);
         }
     }
 
@@ -2055,6 +2312,10 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
         }
         dev->RingInitialized = FALSE;
     }
+    while (dev->DirtyUifShadowHead != NULL) {
+        Vc7UmdUnlinkDirtyUifShadow(dev, dev->DirtyUifShadowHead);
+    }
+    Vc7UmdBoPoolTrim(dev, TRUE);
 
     Vc7UmdShaderCacheDestroy(&dev->ShaderCache);
 
@@ -2394,6 +2655,43 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
         }
         Vc7UmdWcWriteBarrier();
     }
+
+    /* Query KMD async HEVC per-slice DetileBind gate capability once per adapter (Low-IL / AppContainer safe) */
+    if (!adapter->KmdAsyncHevcGateProbed) {
+        BOOL hasAsyncSliceGate = FALSE;
+        if (adapter->HasV2Info &&
+            (adapter->Info.FeatureFlags & VC7_FEAT_HEVC_NODE1) != 0u &&
+            dev->KTCallbacks.pfnEscapeCb != NULL) {
+            struct {
+                UINT32 Magic;
+                UINT32 Version;
+                UINT32 Op;
+                UINT32 Reserved;
+                UINT64 MetaGpuVa;
+                UINT32 TagWords[4];
+            } capPkt;
+            static_assert(sizeof(capPkt) == 40, "capPkt must match VC7_SEG1_SAND_TAG_ESCAPE");
+            memset(&capPkt, 0, sizeof(capPkt));
+            capPkt.Magic     = 0x56433745u; /* VC7_ESCAPE_MAGIC */
+            capPkt.Version   = 1u;          /* VC7_ESCAPE_VERSION */
+            capPkt.Op        = 13u;         /* Vc7EscapeQuerySeg1SandTag */
+            capPkt.Reserved  = 4u;          /* VC7_SEG1_ESC_QUERY_KMD_CAPS */
+            capPkt.MetaGpuVa = 0ull;
+
+            D3DDDICB_ESCAPE esc;
+            memset(&esc, 0, sizeof(esc));
+            esc.hDevice               = dev->hRTDevice.handle;
+            esc.pPrivateDriverData    = &capPkt;
+            esc.PrivateDriverDataSize = sizeof(capPkt);
+            if (SUCCEEDED(dev->KTCallbacks.pfnEscapeCb(adapter->hRTAdapter.handle, &esc)) &&
+                (capPkt.TagWords[0] & 0x1u /* VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE */) != 0u) {
+                hasAsyncSliceGate = TRUE;
+            }
+        }
+        adapter->KmdHasAsyncHevcSliceGate = hasAsyncSliceGate;
+        adapter->KmdAsyncHevcGateProbed   = TRUE;
+    }
+    dev->KmdHasAsyncHevcSliceGate = adapter->KmdHasAsyncHevcSliceGate;
 
     dev->CurRingSlot     = 0;
     dev->ArenaEpoch      = 1ull;
