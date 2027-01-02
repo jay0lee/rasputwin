@@ -3317,13 +3317,15 @@ static void EmitDrawCommon(
                         if (draw.Depth.DepthTestEnable) {
                             hotAp->DsRead = TRUE;
                             if (draw.Depth.DepthWriteEnable) {
-                                hotAp->DsWritten = TRUE;
+                                hotAp->DsWritten              = TRUE;
+                                hotAp->Builder.Ds.StoreResult = true;
                             }
                         }
                         if (draw.Depth.StencilEnable) {
                             hotAp->DsRead = TRUE;
                             if (draw.Depth.StencilWriteMask != 0u) {
-                                hotAp->DsWritten = TRUE;
+                                hotAp->DsWritten              = TRUE;
+                                hotAp->Builder.Ds.StoreResult = true;
                             }
                         }
                         if (hotProg->Graphics.Fs.SsboCount > 0u || hotProg->Graphics.Fs.ImgCount > 0u) {
@@ -3797,13 +3799,15 @@ static void EmitDrawCommon(
             if (draw.Depth.DepthTestEnable) {
                 ap->DsRead = TRUE;
                 if (draw.Depth.DepthWriteEnable) {
-                    ap->DsWritten = TRUE;
+                    ap->DsWritten                 = TRUE;
+                    ap->Builder.Ds.StoreResult    = true;
                 }
             }
             if (draw.Depth.StencilEnable) {
                 ap->DsRead = TRUE;
                 if (draw.Depth.StencilWriteMask != 0u) {
-                    ap->DsWritten = TRUE;
+                    ap->DsWritten                 = TRUE;
+                    ap->Builder.Ds.StoreResult    = true;
                 }
             }
             if (prog->Graphics.Fs.SsboCount > 0u || prog->Graphics.Fs.ImgCount > 0u) {
@@ -5509,18 +5513,41 @@ extern "C" VOID APIENTRY Vc7ClearRenderTargetView(
     VC7_UMD_RESOURCE *res = rtv->Resource;
     (void)Vc7UmdEnsureBoResident(dev, &res->Bo);
 
-    /* If an active pass is already open on this exact single-RT with 0 draws, fold clear directly */
+    /* If an active pass is already open on this exact single-RT, fold clear directly */
     if (dev->ActivePass.Active &&
         dev->ActivePass.RtCount == 1u &&
         dev->ActivePass.RtRes[0] == res &&
         dev->ActivePass.RtMip[0] == rtv->MipSlice &&
         dev->ActivePass.RtLayer[0] == rtv->FirstArraySlice &&
-        dev->ActivePass.DrawCount == 0u) {
-        dev->ActivePass.Builder.Rt.LoadExisting = false;
-        PackClearColorForRt(&dev->ActivePass.Builder.Rt, rtv->InternalFormat, ColorRGBA);
-        dev->ActivePass.Builder.Rts[0] = dev->ActivePass.Builder.Rt;
-        res->PendingColorClear = FALSE;
-        return;
+        dev->ActivePass.RingSlot == dev->CurRingSlot &&
+        !dev->ActivePass.Builder.HasResolveRt0) {
+        if (dev->ActivePass.DrawCount == 0u) {
+            dev->ActivePass.Builder.Rt.LoadExisting  = false;
+            dev->ActivePass.Builder.Rt.StoreResult   = true;
+            PackClearColorForRt(&dev->ActivePass.Builder.Rt, rtv->InternalFormat, ColorRGBA);
+            dev->ActivePass.Builder.Rts[0]           = dev->ActivePass.Builder.Rt;
+            dev->ActivePass.DiscardedAny             = FALSE;
+            res->PendingColorClear                   = FALSE;
+            return;
+        }
+        VC7_RING_SLOT *apSlot = &dev->Ring[dev->CurRingSlot];
+        UINT32 apAvail = (apSlot->Arena.Capacity > apSlot->Arena.Offset)
+            ? (apSlot->Arena.Capacity - apSlot->Arena.Offset) : 0u;
+        if (apAvail >= 16384u &&
+            dev->ActivePass.Builder.BclPos + 1024u < dev->ActivePass.Builder.BclCap - 1024u &&
+            EmitQuadClearIntoPass(
+                dev, &dev->ActivePass.Builder, rtv->Width, rtv->Height,
+                rtv->InternalFormat, NULL, TRUE, ColorRGBA, FALSE, 1.0f, FALSE, 0u)) {
+            dev->ActivePass.Builder.Rt.StoreResult     = true;
+            dev->ActivePass.Builder.Rts[0].StoreResult = true;
+            dev->ActivePass.DiscardedAny               = FALSE;
+            dev->ActivePass.ScratchDrawValid           = FALSE;
+            dev->ActivePass.DrawCount++;
+            res->PendingColorClear                     = FALSE;
+            res->LastWrittenPassId                     = dev->ActivePass.PassId;
+            res->LastWriteFence                        = dev->NextFenceValue + 1ull;
+            return;
+        }
     }
 
     /* If an active pass is open on this resource with draws, finish it before clearing */
@@ -5648,7 +5675,8 @@ extern "C" VOID APIENTRY Vc7ClearDepthStencilView(
                             UntrackPendingClear(dev, res);
                         }
                     }
-                    res->LastWrittenPassId = ap->PassId;
+                    res->LastWrittenPassId          = ap->PassId;
+                    ap->Builder.Ds.StoreResult      = true;
                     return;
                 }
                 if (clearD && (ap->DsFmt != VC7_FMT_D24_UNORM_S8_UINT || clearS || !res->StencilNonZero)) {
@@ -5673,7 +5701,8 @@ extern "C" VOID APIENTRY Vc7ClearDepthStencilView(
                             UntrackPendingClear(dev, res);
                         }
                     }
-                    res->LastWrittenPassId = ap->PassId;
+                    res->LastWrittenPassId          = ap->PassId;
+                    ap->Builder.Ds.StoreResult      = true;
                     return;
                 }
             }
@@ -5716,6 +5745,8 @@ extern "C" VOID APIENTRY Vc7ClearDepthStencilView(
                         UntrackPendingClear(dev, res);
                     }
                 }
+                ap->Builder.Ds.StoreResult = true;
+                ap->ScratchDrawValid       = FALSE;
                 ap->DrawCount++;
                 res->LastWrittenPassId = ap->PassId;
                 res->LastWriteFence    = dev->NextFenceValue + 1ull;
@@ -5762,7 +5793,14 @@ extern "C" VOID APIENTRY Vc7ClearView(
         return;
     }
 
-    if (NumRects == 0u || pRects == NULL) {
+    VC7_UMD_RTV *rtv = (VC7_UMD_RTV *)pView;
+    if (rtv->Magic != VC7_UMD_RTV_MAGIC || !rtv->Resource) {
+        return;
+    }
+
+    if (NumRects == 0u || pRects == NULL ||
+        (NumRects == 1u && pRects[0].left <= 0 && pRects[0].top <= 0 &&
+         pRects[0].right >= (LONG)rtv->Width && pRects[0].bottom >= (LONG)rtv->Height)) {
         D3D10DDI_HRENDERTARGETVIEW hRtv;
         hRtv.pDrvPrivate = pView;
         FLOAT colCopy[4] = { Color[0], Color[1], Color[2], Color[3] };
@@ -5770,18 +5808,12 @@ extern "C" VOID APIENTRY Vc7ClearView(
         return;
     }
 
-    VC7_UMD_RTV *rtv = (VC7_UMD_RTV *)pView;
-    if (rtv->Magic != VC7_UMD_RTV_MAGIC || !rtv->Resource) {
-        return;
-    }
     VC7_UMD_RESOURCE *res = rtv->Resource;
 
-    /* Fast path: when rtv is already bound as the sole active render target (with no DSV),
-     * merge dwmcore.dll's dirty-rect ClearView quads directly into dev->ActivePass so desktop
-     * composition executes in 1 TBDR pass instead of 2 full-screen load/store passes! */
-    BOOL boundAsSoleRt = (NumRects <= 64u &&
-                          dev->State.Rtvs[0] == rtv &&
-                          dev->State.Dsv == NULL);
+    /* Fast path: when rtv is already bound as the sole active render target (even with a DSV
+     * bound, since EmitQuadClearIntoPass disables depth/stencil test & write!), merge dirty-rect
+     * ClearView quads directly into dev->ActivePass instead of splitting into 3 RCL passes! */
+    BOOL boundAsSoleRt = (NumRects <= 64u && dev->State.Rtvs[0] == rtv);
     for (UINT32 s = 1u; boundAsSoleRt && s < VC7_UMD_MAX_RTVS; ++s) {
         if (dev->State.Rtvs[s] != NULL) {
             boundAsSoleRt = FALSE;
@@ -5805,6 +5837,10 @@ extern "C" VOID APIENTRY Vc7ClearView(
                 }
             }
             if (allOk) {
+                dev->ActivePass.ScratchDrawValid           = FALSE;
+                dev->ActivePass.Builder.Rt.StoreResult     = true;
+                dev->ActivePass.Builder.Rts[0].StoreResult = true;
+                dev->ActivePass.DiscardedAny               = FALSE;
                 dev->ActivePass.DrawCount += NumRects;
                 res->LastWrittenPassId     = dev->ActivePass.PassId;
                 res->LastWriteFence        = dev->NextFenceValue + 1ull;
@@ -6220,7 +6256,6 @@ extern "C" VOID APIENTRY Vc7Discard(
                 dev->ActivePass.Builder.Ds.LoadStencilExisting = false;
             } else {
                 dev->ActivePass.Builder.Ds.StoreResult = false;
-                dev->ActivePass.DiscardedAny           = TRUE;
             }
         }
     } else if (HandleType == D3D10DDI_HT_RESOURCE) {
@@ -6249,7 +6284,6 @@ extern "C" VOID APIENTRY Vc7Discard(
                     dev->ActivePass.Builder.Ds.LoadStencilExisting = false;
                 } else {
                     dev->ActivePass.Builder.Ds.StoreResult = false;
-                    dev->ActivePass.DiscardedAny           = TRUE;
                 }
             }
         }
@@ -7070,12 +7104,13 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
         }
     }
 
-    /* Gate UifShadow strictly on true partial sub-box updates (<= 50% of mip 0 area) so full-frame
-     * video planes (e.g. 1920x1080 in 1920x1088 H.264 Y/U/V) and full sprites never double-copy! */
+    /* Gate UifShadow bypass specifically on near-full-mip overwrites (>= 94% of mip area, such as
+     * 1920x1080 in 1920x1088 / 960x540 in 960x544 video planes) so 51-93% RGBA8 Skia/DWM sub-box
+     * updates stay on the zero-fence-wait 64-band UifShadow fast path! */
     BOOL isTruePartialSubBox =
         (!isBuf && pDstBox != NULL && !isFullResOverwrite && !isVideoPlaneOverwrite &&
          boxW > 0u && boxH > 0u &&
-         ((UINT64)boxW * (UINT64)boxH * 2ull <= (UINT64)res->Width * (UINT64)res->Height));
+         ((UINT64)boxW * (UINT64)boxH * 100ull < (UINT64)res->Width * (UINT64)res->Height * 94ull));
 
     BOOL canUseUifShadow =
         (isTruePartialSubBox && !res->IsLinear &&
@@ -7136,12 +7171,12 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
          dev->RingInitialized && !res->Layout.Is3D &&
          res->MipLevels == 1u && res->ArraySize == 1u &&
          res->SampleCount == 1u && res->BcFormat == (VC7_BC_FORMAT)0 &&
-         (res->Layout.Cpp == 1u || res->Layout.Cpp == 2u || res->Layout.Cpp == 4u) &&
+         (res->Layout.Cpp == 1u || res->Layout.Cpp == 2u) &&
          res->Width > 0u && res->Width <= 16384u &&
          res->Height > 0u && res->Height <= 16384u &&
          res->Layout.Slices[0].Tiling >= VC7_TILING_LINEARTILE &&
          res->Layout.Slices[0].Tiling <= VC7_TILING_UIF_XOR &&
-         ((UINT64)boxW * (UINT64)boxH * (UINT64)res->Layout.Cpp) >= (128ull * 1024ull) &&
+         ((UINT64)boxW * (UINT64)boxH * (UINT64)res->Layout.Cpp) >= (384ull * 1024ull) &&
          ((UINT64)AlignUp32(res->Width * res->Layout.Cpp, 64u) * (UINT64)res->Height) <= VC7_UMD_BO_POOL_ITEM_MAX);
 
     if (isFullResOverwrite || isVideoPlaneOverwrite) {
