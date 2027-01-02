@@ -143,7 +143,15 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     if (!Dev || TargetValue == 0 || !Dev->hPagingFence) {
         return S_OK;
     }
+    if (Dev->pPagingFenceCpuVa && *Dev->pPagingFenceCpuVa >= TargetValue) {
+        return S_OK;
+    }
+    const BOOL trace  = Dev->TraceEnabled;
+    const LONGLONG t0 = trace ? Vc7UmdTraceQpcNow() : 0LL;
     if (Vc7UmdSpinPollFenceVa(Dev, Dev->pPagingFenceCpuVa, TargetValue)) {
+        if (trace) {
+            Vc7UmdTraceAddFenceWaitTicks(Dev, Vc7UmdTraceQpcNow() - t0);
+        }
         return S_OK;
     }
     if (Dev->DeviceLost) {
@@ -160,6 +168,9 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
     HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (trace) {
+        Vc7UmdTraceAddFenceWaitTicks(Dev, Vc7UmdTraceQpcNow() - t0);
+    }
     if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
         Dev->DeviceLost = TRUE;
         return D3DDDIERR_DEVICEREMOVED;
@@ -167,7 +178,8 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     return hrWait;
 }
 
-extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
+extern "C" HRESULT Vc7UmdWaitFenceValueEx(
+    VC7_UMD_DEVICE *Dev, UINT64 TargetValue, BOOL CountAsReadback)
 {
     if (!Dev || TargetValue == 0 || !Dev->hMonitoredFence) {
         return S_OK;
@@ -184,7 +196,20 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
             return S_OK;
         }
     }
+    if (Dev->pFenceCpuVa && *Dev->pFenceCpuVa >= TargetValue) {
+        return S_OK;
+    }
+    const BOOL trace  = Dev->TraceEnabled;
+    const LONGLONG t0 = trace ? Vc7UmdTraceQpcNow() : 0LL;
     if (Vc7UmdSpinPollFenceVa(Dev, Dev->pFenceCpuVa, TargetValue)) {
+        if (trace) {
+            LONGLONG dt = Vc7UmdTraceQpcNow() - t0;
+            if (CountAsReadback) {
+                Vc7UmdTraceAddReadbackWaitTicks(Dev, dt);
+            } else {
+                Vc7UmdTraceAddFenceWaitTicks(Dev, dt);
+            }
+        }
         return S_OK;
     }
     if (Dev->DeviceLost) {
@@ -201,11 +226,24 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
     HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (trace) {
+        LONGLONG dt = Vc7UmdTraceQpcNow() - t0;
+        if (CountAsReadback) {
+            Vc7UmdTraceAddReadbackWaitTicks(Dev, dt);
+        } else {
+            Vc7UmdTraceAddFenceWaitTicks(Dev, dt);
+        }
+    }
     if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
         Dev->DeviceLost = TRUE;
         return D3DDDIERR_DEVICEREMOVED;
     }
     return hrWait;
+}
+
+extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
+{
+    return Vc7UmdWaitFenceValueEx(Dev, TargetValue, FALSE);
 }
 
 /* =========================================================================
@@ -381,6 +419,9 @@ static BOOL Vc7UmdBoPoolAcquire(
         Vc7UmdWcWriteBarrier();
     }
 
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncBoPoolHits(Dev);
+    }
     *OutBo = cand;
     return TRUE;
 }
@@ -654,6 +695,10 @@ extern "C" HRESULT Vc7UmdBoCreate(
         }
     }
 
+    if (Dev->TraceEnabled) {
+        Vc7UmdTraceIncBoAllocs(Dev);
+    }
+
     return S_OK;
 }
 
@@ -802,6 +847,7 @@ static VOID Vc7UmdDiscardFailedRingSlot(VC7_UMD_DEVICE *Dev, VC7_RING_SLOT *Slot
         }
     }
     Slot->PacketCount      = 0u;
+    Slot->JobPacketCount   = 0u;
     Slot->Arena.Offset     = 0u;
     Slot->RetireFenceValue = 0ull;
     Dev->ArenaEpoch++;
@@ -869,6 +915,10 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
             Dev->DeviceLost = TRUE;
             Vc7UmdSetError(Dev, D3DDDIERR_DEVICEREMOVED);
             return Vc7UmdIsDeviceRemovedHr(hr) ? D3DDDIERR_DEVICEREMOVED : hr;
+        }
+        if (Dev->TraceEnabled) {
+            UINT32 flushedJobs = (slot->JobPacketCount > 0u) ? slot->JobPacketCount : 1u;
+            Vc7UmdTraceAddJobFlushes(Dev, flushedJobs);
         }
 
         UINT64 fenceVal = ++Dev->NextFenceValue;
@@ -946,8 +996,9 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
                 cold->ActiveCpuPtr = NULL;
             }
         }
-        nextSlot->PacketCount  = 0;
-        nextSlot->Arena.Offset = 0;
+        nextSlot->PacketCount    = 0;
+        nextSlot->JobPacketCount = 0;
+        nextSlot->Arena.Offset   = 0;
         if (Dev->TargetArenaBytes > nextSlot->Arena.Capacity) {
             Vc7UmdTryGrowSlotArena(Dev, nextSlot, Dev->TargetArenaBytes);
         }
@@ -1007,6 +1058,9 @@ extern "C" HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET 
                  (SIZE_T)slot->PacketCount * sizeof(VC7_CMD_PACKET);
     memcpy(dst, Packet, sizeof(VC7_CMD_PACKET));
     slot->PacketCount++;
+    if (Packet->Opcode == Vc7CmdClSubmit || Packet->Opcode == Vc7CmdCsdDispatch) {
+        slot->JobPacketCount++;
+    }
     return S_OK;
 }
 
@@ -2335,6 +2389,7 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
     Vc7UmdBoDestroy(dev, &dev->QueryPoolBo);
     Vc7UmdBoDestroy(dev, &dev->QtsBo);
     Vc7UmdBoDestroy(dev, &dev->QmaBo);
+    Vc7UmdTraceDestroy(dev);
 
     if (dev->hHiWaitTimer != NULL) {
         CloseHandle(dev->hHiWaitTimer);
@@ -2696,6 +2751,7 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
     dev->CurRingSlot     = 0;
     dev->ArenaEpoch      = 1ull;
     dev->RingInitialized = TRUE;
+    Vc7UmdTraceInit(dev);
     return S_OK;
 }
 

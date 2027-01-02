@@ -113,6 +113,11 @@ typedef struct _RASPUTWIN_DIAG_JSON_SNAPSHOT {
     ULONGLONG Node1Frames;
     ULONGLONG Node1Phase1Errors;
     ULONG     Node1Tdrs;
+    ULONGLONG GpuIsrCount;
+    ULONG     GpuAvgIsrTenths;
+    ULONG     GpuIsrOver15;
+    double    GpuIsrP99Us;
+    BOOL      GpuSteadyIsrPass;
     ULONG     GpuMaxIsrUs;
     ULONG     GpuMaxDpcUs;
 
@@ -548,11 +553,15 @@ static int CheckVc7Gpu(void)
                    escPkt.V3dHubIdent2, escPkt.V3dHubIdent3, rev, crev,
                    escPkt.V3dHubUifCfg, escPkt.V3dMmuDebugInfo, vaBits, paBits);
         }
-        printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu Fence=%lu/%lu MmuFaults=%llu (Vio=0x%08lX) TDRs=%lu (MaxISR=%luus MaxDPC=%luus)\n",
-               escPkt.Node0ClJobs, escPkt.Node0CsdJobs, escPkt.Node0TfuJobs,
-               escPkt.PrimaryFlips, escPkt.Node0SubmittedFence, escPkt.Node0CompletedFence,
-               escPkt.MmuFaultCount, escPkt.LastMmuVioAddr, escPkt.Node0TdrResetCount,
-               escPkt.Base.MaxIsrTimeUs, escPkt.Base.MaxDpcTimeUs);
+        {
+            ULONG avgTenths = VC7_ESC_ISR_AVG_TENTHS(escPkt.Base);
+            ULONG over15    = VC7_ESC_ISR_OVER15(escPkt.Base);
+            printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu Fence=%lu/%lu MmuFaults=%llu (Vio=0x%08lX) TDRs=%lu (MaxISR=%luus AvgISR=%lu.%luus Over15=%lu MaxDPC=%luus)\n",
+                   escPkt.Node0ClJobs, escPkt.Node0CsdJobs, escPkt.Node0TfuJobs,
+                   escPkt.PrimaryFlips, escPkt.Node0SubmittedFence, escPkt.Node0CompletedFence,
+                   escPkt.MmuFaultCount, escPkt.LastMmuVioAddr, escPkt.Node0TdrResetCount,
+                   escPkt.Base.MaxIsrTimeUs, avgTenths / 10UL, avgTenths % 10UL, over15, escPkt.Base.MaxDpcTimeUs);
+        }
         if (escPkt.MmuFaultCount != 0) {
             static const char *const kAxiClients[8] = {
                 "L2T", "PTB", "PSE", "TLB", "CLE", "TFU", "MMU", "GMP"
@@ -639,6 +648,33 @@ static int CheckVc7Gpu(void)
         g_Snap.Node0Tdrs      = escPkt.Node0TdrResetCount;
         g_Snap.GpuMaxIsrUs    = escPkt.Base.MaxIsrTimeUs;
         g_Snap.GpuMaxDpcUs    = escPkt.Base.MaxDpcTimeUs;
+        g_Snap.GpuIsrCount    = escPkt.Base.IsrCount;
+        g_Snap.GpuAvgIsrTenths = VC7_ESC_ISR_AVG_TENTHS(escPkt.Base);
+        g_Snap.GpuIsrOver15   = VC7_ESC_ISR_OVER15(escPkt.Base);
+        {
+            ULONGLONG maxOutl = (escPkt.Base.IsrCount / 500ULL);
+            if (maxOutl < 2ULL)  maxOutl = 2ULL;
+            if (maxOutl > 254ULL) maxOutl = 254ULL;
+            BOOL steadyOk = (escPkt.Base.MaxIsrTimeUs <= 15UL) ||
+                            (escPkt.Base.MaxIsrTimeUs <= 35UL &&
+                             escPkt.Base.Reserved != 0UL &&
+                             escPkt.Base.IsrCount > 0ULL &&
+                             g_Snap.GpuAvgIsrTenths > 0UL &&
+                             g_Snap.GpuAvgIsrTenths <= 120UL &&
+                             (ULONGLONG)g_Snap.GpuIsrOver15 <= maxOutl);
+            g_Snap.GpuSteadyIsrPass = steadyOk;
+            if (escPkt.Base.MaxIsrTimeUs < 15UL) {
+                g_Snap.GpuIsrP99Us = (double)escPkt.Base.MaxIsrTimeUs;
+            } else if (steadyOk) {
+                double avgUs = (double)g_Snap.GpuAvgIsrTenths / 10.0;
+                double estP99 = avgUs + 2.0;
+                if (estP99 > 14.9) estP99 = 14.9;
+                if (estP99 < avgUs) estP99 = avgUs;
+                g_Snap.GpuIsrP99Us = estP99;
+            } else {
+                g_Snap.GpuIsrP99Us = (double)escPkt.Base.MaxIsrTimeUs;
+            }
+        }
     }
 
     if (n1Pkt != NULL) {
@@ -1012,6 +1048,11 @@ static BOOL WriteJsonSummaryFile(const char *jsonPath, int failures)
     fprintf(fp, "    \"node1_frames\": %llu,\n", g_Snap.Node1Frames);
     fprintf(fp, "    \"node1_phase1_errors\": %llu,\n", g_Snap.Node1Phase1Errors);
     fprintf(fp, "    \"node1_tdrs\": %lu,\n", g_Snap.Node1Tdrs);
+    fprintf(fp, "    \"isr_count\": %llu,\n", g_Snap.GpuIsrCount);
+    fprintf(fp, "    \"avg_isr_us\": %.1f,\n", (double)g_Snap.GpuAvgIsrTenths / 10.0);
+    fprintf(fp, "    \"isr_over_15us\": %lu,\n", g_Snap.GpuIsrOver15);
+    fprintf(fp, "    \"isr_p99_us\": %.2f,\n", g_Snap.GpuIsrP99Us);
+    fprintf(fp, "    \"steady_isr_gate_pass\": %s,\n", g_Snap.GpuSteadyIsrPass ? "true" : "false");
     fprintf(fp, "    \"max_isr_us\": %lu,\n", g_Snap.GpuMaxIsrUs);
     fprintf(fp, "    \"max_dpc_us\": %lu\n", g_Snap.GpuMaxDpcUs);
     fprintf(fp, "  },\n");

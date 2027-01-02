@@ -517,6 +517,12 @@ $verRes  = New-RasPutWinVersionResource -Toolchain $tc -OutDir $outDir -BinaryFi
     -FileDescription "Raspberry Pi 5 VideoCore VII Direct3D 11 User-Mode Driver" `
     -LegalCopyright "Copyright (c) 2026 RasPutWin Project (SPDX: MIT)"
 
+$etwProviderLib = if (Test-Path -LiteralPath (Join-Path "$kitLib\um\arm64" "onecore.lib")) {
+    "onecore.lib"
+} else {
+    "advapi32.lib"
+}
+
 $linkArgs = @(
     "/NOLOGO", "/DLL", "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
     "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
@@ -536,7 +542,7 @@ $linkArgs = @(
     "$DepsRoot\out_arm64\libmesa_v3d71_arm64.lib",
     "$DepsRoot\out_arm64\libdxbc_spirv_arm64.lib",
     "libcmt.lib", "libcpmt.lib", "libvcruntime.lib", "libucrt.lib",
-    "kernel32.lib", "bcrypt.lib", "Synchronization.lib"
+    "kernel32.lib", "bcrypt.lib", "Synchronization.lib", $etwProviderLib
 )
 try {
     Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7umd11.dll"
@@ -549,17 +555,28 @@ try {
 # =============================================================================
 Write-Host "=== [3/4] Enforcing strict DLL import/export/CIG gates ===" -ForegroundColor Cyan
 
-# 3a. Audit vc7umd11 object files for zero forbidden disk/RWX/Win32k calls
-foreach ($obj in $objFiles) {
-    $badSyms = & $dumpbin /NOLOGO /SYMBOLS $obj |
-        Select-String -Pattern "UNDEF.*\|\s*(CreateFileA|CreateFileW|fopen|fopen_s|_wfopen|VirtualAlloc|VirtualProtect|WSA|socket|MessageBox|GetDC|CreateWindow)"
-    if ($badSyms) {
-        $badSyms | Write-Host -ForegroundColor Red
-        throw "FATAL: $obj references forbidden disk/RWX/Win32k symbols!"
+# 3a-0. Source-level gate: umd/vc7umd11/*.c,*.cpp,*.h must NEVER contain static or GetProcAddress file/registry I/O tokens
+$umdSourceFiles = Get-ChildItem -Path $srcDir -File |
+    Where-Object { $_.Extension -in @(".c", ".cpp", ".h") }
+foreach ($sf in $umdSourceFiles) {
+    $badSrcLiterals = Select-String -LiteralPath $sf.FullName -Pattern "(CreateFile|WriteFile|ReadFile|DeleteFile|RegOpenKey|RegCreateKey|RegQueryValue|RegSetValue|TraceCsvDir|fopen|_wfopen)"
+    if ($badSrcLiterals) {
+        $badSrcLiterals | Write-Host -ForegroundColor Red
+        throw "FATAL: $($sf.Name) contains forbidden file/registry I/O tokens!"
     }
 }
 
-# 3b. Strict DLL import allowlist via dumpbin /dependents
+# 3a. Audit vc7umd11 object files for zero forbidden disk/registry/RWX/Win32k calls (catches both direct & __imp_ symbols before static libucrt link)
+foreach ($obj in $objFiles) {
+    $badSyms = & $dumpbin /NOLOGO /SYMBOLS $obj |
+        Select-String -Pattern "UNDEF.*\|\s*(__imp_)?(CreateFileA|CreateFileW|WriteFile|ReadFile|DeleteFileA|DeleteFileW|RegOpenKey.*|RegCreateKey.*|RegQueryValue.*|RegSetValue.*|fopen|fopen_s|_wfopen|VirtualAlloc|VirtualProtect|WSA|socket|MessageBox|GetDC|CreateWindow)"
+    if ($badSyms) {
+        $badSyms | Write-Host -ForegroundColor Red
+        throw "FATAL: $obj references forbidden disk/registry/RWX/Win32k symbols!"
+    }
+}
+
+# 3b. Strict DLL import allowlist via dumpbin /dependents + per-symbol ETW import gate
 $depsOut = & $dumpbin /NOLOGO /DEPENDENTS $dllPath
 ($depsOut -join "`n").Trim() | Write-Host
 $importedDlls = @()
@@ -574,14 +591,47 @@ if ($importedDlls.Count -eq 0) {
 }
 $forbiddenDlls = @()
 foreach ($dll in $importedDlls) {
-    if ($dll -notmatch "^(KERNEL32\.dll|bcrypt\.dll|api-ms-win-core-.*\.dll)$") {
+    if ($dll -notmatch "^(KERNEL32\.dll|ADVAPI32\.dll|bcrypt\.dll|api-ms-win-core-.*\.dll|api-ms-win-eventing-provider-l1-1-0\.dll)$") {
         $forbiddenDlls += $dll
     }
 }
 if ($forbiddenDlls.Count -gt 0) {
     throw "FATAL: vc7umd11.dll imports forbidden DLL(s): $($forbiddenDlls -join ', ')"
 }
-Write-Host "Import allowlist PASS: $($importedDlls -join ', ')" -ForegroundColor Green
+
+# 3b-2. Enforce per-function import gate on linked vc7umd11.dll:
+#   - Zero registry I/O across ALL imported DLLs (static /MT libucrt.lib pulls CRT stdio stubs from KERNEL32.dll;
+#     UMD file I/O is strictly gated in Steps 3a-0 & 3a across all umd/vc7umd11 sources and .obj files).
+#   - From ADVAPI32.dll / api-ms-win-eventing-provider-l1-1-0.dll, strictly allow ONLY ETW Event* functions (no ordinals).
+$impOut = & $dumpbin /NOLOGO /IMPORTS $dllPath
+$curImportDll = ""
+foreach ($line in $impOut) {
+    $trim = $line.Trim()
+    if ($trim -eq "Summary") {
+        break
+    }
+    if ($trim -match "^([A-Za-z0-9._-]+\.dll)$") {
+        $curImportDll = $Matches[1]
+        continue
+    }
+    if (-not $curImportDll) {
+        continue
+    }
+    if ($trim -match "^Ordinal\s+\d+" -and $curImportDll -match "^(ADVAPI32\.dll|api-ms-win-eventing-provider-l1-1-0\.dll)$") {
+        throw "FATAL: Ordinal import from $curImportDll is forbidden: $trim"
+    }
+    if ($line -match "^\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_@?]*)$") {
+        $symName = $Matches[1]
+        if ($symName -match "^(RegOpenKey.*|RegCreateKey.*|RegQueryValue.*|RegSetValue.*)$") {
+            throw "FATAL: vc7umd11.dll imports forbidden registry function '$symName' from $curImportDll!"
+        }
+        if ($curImportDll -match "^(ADVAPI32\.dll|api-ms-win-eventing-provider-l1-1-0\.dll)$" -and
+            $symName -notmatch "^(EventRegister|EventUnregister|EventWriteTransfer|EventSetInformation)$") {
+            throw "FATAL: $curImportDll import '$symName' violates strict ETW-only allowlist!"
+        }
+    }
+}
+Write-Host "Import allowlist PASS: $($importedDlls -join ', ') (ETW symbols verified)" -ForegroundColor Green
 
 # 3c. Strict export check: ONLY OpenAdapter10_2
 $expOut = & $dumpbin /NOLOGO /EXPORTS $dllPath
