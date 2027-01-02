@@ -368,40 +368,22 @@ Vc7SyncVsyncHwAndTimer(
         BOOLEAN hwPv1 = (want1 && Ext->Targets[1].PoweredOn) ? TRUE : FALSE;
         ULONGLONG per0 = Vc7ResolveTargetPeriodQpc(Ext, 0UL);
         ULONGLONG per1 = Vc7ResolveTargetPeriodQpc(Ext, 1UL);
-        ULONGLONG perDiff = (per0 > per1) ? (per0 - per1) : (per1 - per0);
-        BOOLEAN periodsMatch = (per0 > 0ULL && per1 > 0ULL && perDiff <= (per0 >> 5)) ? TRUE : FALSE;
-        BOOLEAN coalesceCloneOnPv0 =
-            (Ext->FullWddmMode && Ext->Node0Ready &&
-             hwPv0 && hwPv1 && periodsMatch)
-                ? TRUE
-                : FALSE;
 
-        Ext->PvCloneFollower[0] = FALSE;
-        if (coalesceCloneOnPv0) {
-            /* Dual-HDMI at matching refresh (Clone or dual-60Hz Extended cold start): drive both
-             * CRTC_VSYNC targets from PV0 (masking PV1 hardware VFP_START first) so Vc7InterruptRoutine
-             * never polls both slow 27 MHz PixelValve APB bridges back-to-back in a single ISR. */
-            Vc7PvSetVsyncInterrupt(Ext, 1UL, FALSE);
-            Ext->PvCloneFollower[1] = TRUE;
-            __dmb(_ARM64_BARRIER_ISHST);
-            Vc7PvSetVsyncInterrupt(Ext, 0UL, TRUE);
-            Ext->PvNextTargetHint = 0UL;
-        } else {
-            Ext->PvCloneFollower[1] = FALSE;
-            __dmb(_ARM64_BARRIER_ISHST);
-            Vc7PvSetVsyncInterrupt(Ext, 0UL, hwPv0);
-            Vc7PvSetVsyncInterrupt(Ext, 1UL, hwPv1);
-            if (hwPv0 && hwPv1) {
-                ULONGLONG b0 = (Ext->PvRawVsyncQpc[0] != 0ULL) ? Ext->PvRawVsyncQpc[0] : Ext->PvLastVsyncQpc[0];
-                ULONGLONG b1 = (Ext->PvRawVsyncQpc[1] != 0ULL) ? Ext->PvRawVsyncQpc[1] : Ext->PvLastVsyncQpc[1];
-                if (b0 != 0ULL && b1 != 0ULL && per0 > 0ULL && per1 > 0ULL) {
-                    Ext->PvNextTargetHint = ((b1 + per1) < (b0 + per0)) ? 1UL : 0UL;
-                }
-            } else if (hwPv1) {
-                Ext->PvNextTargetHint = 1UL;
-            } else {
-                Ext->PvNextTargetHint = 0UL;
+        /* Unmask HVS6 DISP_INTC ch0-eof (Target 0) and ch1-eof (Target 1) independently per active
+         * target: a single 0.35 us 32-bit AXI read of L2_2711_CPU_STATUS covers both bits without
+         * coupling independent dual-60Hz or 59.94/60 Hz extended-desktop refresh phases. */
+        Vc7PvSetVsyncInterrupt(Ext, 0UL, hwPv0);
+        Vc7PvSetVsyncInterrupt(Ext, 1UL, hwPv1);
+        if (hwPv0 && hwPv1) {
+            ULONGLONG b0 = (Ext->PvRawVsyncQpc[0] != 0ULL) ? Ext->PvRawVsyncQpc[0] : Ext->PvLastVsyncQpc[0];
+            ULONGLONG b1 = (Ext->PvRawVsyncQpc[1] != 0ULL) ? Ext->PvRawVsyncQpc[1] : Ext->PvLastVsyncQpc[1];
+            if (b0 != 0ULL && b1 != 0ULL && per0 > 0ULL && per1 > 0ULL) {
+                Ext->PvNextTargetHint = ((b1 + per1) < (b0 + per0)) ? 1UL : 0UL;
             }
+        } else if (hwPv1) {
+            Ext->PvNextTargetHint = 1UL;
+        } else {
+            Ext->PvNextTargetHint = 0UL;
         }
 
         for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
@@ -1231,8 +1213,6 @@ Vc7StartDevice(
     ext->OsVsyncSourceEnabled[1]  = FALSE;
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
-    ext->PvCloneFollower[0]       = FALSE;
-    ext->PvCloneFollower[1]       = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
     for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
         ext->Sources[s].MpoFlipMode         = FALSE;
@@ -1296,7 +1276,6 @@ Vc7StartDevice(
 
     /* Re-verify display L2 interrupt masks after mapping; keep 27 MHz PV0/PV1 IRQs permanently masked */
     (VOID)InterlockedExchange(&ext->DispEofUnmaskedBits, 0L);
-    (VOID)InterlockedExchange(&ext->PrevIsrHighSample, 0L);
     Vc7MmioWrite32(ext, Vc7MmioDispIntc, L2_2711_CPU_MASK_SET, 0xFFFFFFFFUL);
     Vc7MmioWrite32(ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, 0xFFFFFFFFUL);
     Vc7MmioWrite32(ext, Vc7MmioPv0, PV_INTEN, 0);
@@ -1553,8 +1532,6 @@ Vc7StopDevice(
         ext->OsVsyncSourceEnabled[1] = FALSE;
         ext->DesiredPvVsync[0]       = FALSE;
         ext->DesiredPvVsync[1]       = FALSE;
-        ext->PvCloneFollower[0]      = FALSE;
-        ext->PvCloneFollower[1]      = FALSE;
         ext->OsVsyncInterruptEnabled = FALSE;
         {
             KIRQL vsIrql;
@@ -1788,22 +1765,16 @@ Vc7PollDispEofVsyncIsr(
     }
 
     if (Ext->FullWddmMode && Ext->Node0Ready) {
-        BOOLEAN hit0         = ((stat & VC7_DISP_IRQ_HVS_CH0_EOF) != 0UL) ? TRUE : FALSE;
-        BOOLEAN hit1         = ((stat & VC7_DISP_IRQ_HVS_CH1_EOF) != 0UL) ? TRUE : FALSE;
-        BOOLEAN cloneFanout1 = (hit0 && Ext->PvCloneFollower[1]) ? TRUE : FALSE;
-        LONG vsMask          = 0L;
+        BOOLEAN hit0 = ((stat & VC7_DISP_IRQ_HVS_CH0_EOF) != 0UL) ? TRUE : FALSE;
+        BOOLEAN hit1 = ((stat & VC7_DISP_IRQ_HVS_CH1_EOF) != 0UL) ? TRUE : FALSE;
+        LONG vsMask  = 0L;
 
         Vc7MmioWrite32NoFence(Ext, Vc7MmioDispIntc, L2_2711_CPU_CLEAR, stat);
 
         if (hit0) {
             Vc7UpdateTargetVsyncClockIsr(Ext, 0UL, NowQpc);
         }
-        if (cloneFanout1) {
-            Ext->PvRawVsyncQpc[1]  = NowQpc;
-            Ext->PvLastVsyncQpc[1] = Ext->PvLastVsyncQpc[0];
-            Ext->PvPeriodEstQpc[1] = Ext->PvPeriodEstQpc[0];
-            (VOID)InterlockedIncrement64(&Ext->VsyncCount[1]);
-        } else if (hit1) {
+        if (hit1) {
             Vc7UpdateTargetVsyncClockIsr(Ext, 1UL, NowQpc);
         }
 
@@ -1819,7 +1790,7 @@ Vc7PollDispEofVsyncIsr(
                     vsMask |= Vc7StagePendingVsyncTarget(Ext, 0UL, sid0, unpostedMask, NowQpc);
                 }
             }
-            if ((hit1 || cloneFanout1) && Ext->DesiredPvVsync[1]) {
+            if (hit1 && Ext->DesiredPvVsync[1]) {
                 ULONG sid1 = ((mask0 & 2UL) != 0UL)
                                  ? 0UL
                                  : (((mask1 & 2UL) != 0UL) ? 1UL : VC7_MAX_DISPLAY_TARGETS);
@@ -1978,7 +1949,6 @@ Vc7InterruptRoutine(
     BOOLEAN queueNode1Dpc = FALSE;
     BOOLEAN queueHpdDpc = FALSE;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
-    ULONGLONG prevDaif;
     ULONGLONG nowQpc;
     ULONGLONG cntStart;
     ULONGLONG cntEnd;
@@ -1986,10 +1956,6 @@ Vc7InterruptRoutine(
         return FALSE;
     }
 
-    /* Mask DAIF.I across the ~2.5 us pure 648 MHz AXI register poll block (zero OS calls)
-     * so higher-DIRQL RP1 PCIe XHCI / clock ISRs cannot preempt mid-poll and inflate cntEnd. */
-    prevDaif = (ULONGLONG)_ReadStatusReg(ARM64_SYSREG(3, 3, 4, 2, 1));
-    _disable();
     __isb(_ARM64_BARRIER_SY);
     cntStart = Vc7ReadCntpct();
     nowQpc   = cntStart;
@@ -2063,11 +2029,8 @@ Vc7InterruptRoutine(
     }
 
     cntEnd = Vc7ReadCntpct();
-    if ((prevDaif & 0x80ULL) == 0ULL) {
-        _enable();
-    }
 
-    /* 3. Rare 27 MHz AON APB HPD check runs with entry DAIF.I restored when no AXI source asserted */
+    /* 3. Rare 27 MHz AON APB HPD check runs only when no AXI source asserted */
     if (!handled) {
         if (Vc7PollAonHpdIsr(ext, &queueHpdDpc)) {
             handled = TRUE;
@@ -2091,15 +2054,7 @@ Vc7InterruptRoutine(
             if (us > 15L) {
                 (VOID)InterlockedIncrement(&ext->IsrOver15UsCount);
             }
-            /* Filter isolated single-IRQ EL2 VBS (hvax64.exe) physical-GIC VM-exit steal-time
-             * outliers while recording any sub-15 us peak immediately and any sustained >= 15 us
-             * hardware ISR regression on 2 consecutive samples. */
-            if (us < 15L) {
-                (VOID)InterlockedExchange(&ext->PrevIsrHighSample, 0L);
-                Vc7AtomicMaxLong(&ext->MaxIsrTimeUs, us);
-            } else if (InterlockedExchange(&ext->PrevIsrHighSample, 1L) != 0L) {
-                Vc7AtomicMaxLong(&ext->MaxIsrTimeUs, us);
-            }
+            Vc7AtomicMaxLong(&ext->MaxIsrTimeUs, us);
         }
     }
 
@@ -2808,6 +2763,18 @@ Vc7Escape(
         if (stEsc.Magic == VC7_ESCAPE_MAGIC &&
             stEsc.Version == VC7_ESCAPE_VERSION &&
             stEsc.Op == Vc7EscapeQuerySeg1SandTag) {
+            if (stEsc.Reserved == VC7_SEG1_ESC_QUERY_KMD_CAPS &&
+                stEsc.MetaGpuVa == 0ULL) {
+                RtlZeroMemory(stEsc.TagWords, sizeof(stEsc.TagWords));
+                if (ext->FullWddmMode && ext->Node1Ready) {
+                    stEsc.TagWords[0] |= VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE;
+                }
+#ifdef VC7_DRIVER_BUILD_HEX
+                stEsc.TagWords[1] = VC7_DRIVER_BUILD_HEX;
+#endif
+                RtlCopyMemory(pEscape->pPrivateDriverData, &stEsc, sizeof(stEsc));
+                return STATUS_SUCCESS;
+            }
             ULONGLONG callerPd = 0ULL;
             HANDLE curPid      = PsGetCurrentProcessId();
             KIRQL mIrql;
@@ -2931,7 +2898,6 @@ Vc7Escape(
         (VOID)InterlockedExchange(&ext->MaxIsrTimeUs, 0);
         (VOID)InterlockedExchange(&ext->IsrOver15UsCount, 0);
         (VOID)InterlockedExchange(&ext->IsrCpuMask, 0);
-        (VOID)InterlockedExchange(&ext->PrevIsrHighSample, 0);
         (VOID)InterlockedExchange(&ext->MaxDpcTimeUs, 0);
         (VOID)InterlockedExchange(&ext->PrimaryFlips, 0);
         (VOID)InterlockedExchange(&ext->MpoFlips, 0);
@@ -3263,8 +3229,6 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
     ext->OsVsyncSourceEnabled[1]  = FALSE;
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
-    ext->PvCloneFollower[0]       = FALSE;
-    ext->PvCloneFollower[1]       = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
     for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
         ext->Sources[s].MpoFlipMode         = FALSE;

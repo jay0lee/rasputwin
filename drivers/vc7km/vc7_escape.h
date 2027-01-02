@@ -299,14 +299,23 @@ typedef struct _VC7_USER_CACHE_ESCAPE {
 } VC7_USER_CACHE_ESCAPE, *PVC7_USER_CACHE_ESCAPE;
 
 /* Unprivileged read-only query of caller-mapped Segment-1 SAND128 runtime tag page (BD-04, Op == 13):
- * Translates MetaGpuVa via caller's own V3D RootPdPhys, validates Segment-1 bounds, and returns TagWords[0..3]. */
+ * Translates MetaGpuVa via caller's own V3D RootPdPhys, validates Segment-1 bounds, and returns TagWords[0..3].
+ * Sub-operations in VC7_SEG1_SAND_TAG_ESCAPE::Reserved (0-byte struct delta, Low-IL / AppContainer safe):
+ *   0 = Read 16B SAND128 runtime tag from MetaGpuVa
+ *   1 = Write 16B SAND128 runtime tag to writable MetaGpuVa
+ *   2 = Lightweight residency probe (1 = Segment 1, 2 = Segment 2)
+ *   3 = Cross-process MPO master slot bind
+ *   4 = Query KMD runtime capability flags (MetaGpuVa == 0 -> TagWords[0] = VC7_DIAG_CAP_*, TagWords[1] = DriverBuildHex) */
+#define VC7_SEG1_ESC_QUERY_KMD_CAPS             4UL
+#define VC7_DIAG_CAP_HEVC_ASYNC_SLICE_GATE      (1UL << 0) /* KMD enforces per-slice QueuedDecodeSeq on Node1->Node0 DetileBind */
+
 typedef struct _VC7_SEG1_SAND_TAG_ESCAPE {
     ULONG     Magic;          /* VC7_ESCAPE_MAGIC */
     ULONG     Version;        /* VC7_ESCAPE_VERSION */
     ULONG     Op;             /* Vc7EscapeQuerySeg1SandTag (13) */
-    ULONG     Reserved;       /* 0 */
-    ULONGLONG MetaGpuVa;      /* Caller-mapped 4KB-aligned GPU VA of Segment-1 runtime tag page */
-    ULONG     TagWords[4];    /* Out: [0]=Magic('S128'), [1]=ColH, [2]=UvOff, [3]=UvColH */
+    ULONG     Reserved;       /* 0..4 sub-op (see VC7_SEG1_ESC_* above) */
+    ULONGLONG MetaGpuVa;      /* Caller-mapped 4KB-aligned GPU VA of Segment-1 runtime tag page (0 for QUERY_KMD_CAPS) */
+    ULONG     TagWords[4];    /* Out: [0]=Magic('S128') or VC7_DIAG_CAP_*, [1]=ColH or BuildHex, [2]=UvOff, [3]=UvColH */
 } VC7_SEG1_SAND_TAG_ESCAPE, *PVC7_SEG1_SAND_TAG_ESCAPE;
 
 #endif /* _VC7_ESCAPE_H_ */

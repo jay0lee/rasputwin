@@ -1743,12 +1743,13 @@ Vc7Node0DpcProcess(
 
                 if (pkt.Opcode == Vc7CmdHevcDetileBind) {
                     if ((pkt.u.HevcDetileBind.BindFlags & VC7_HEVC_BIND_FLAG_UNBIND) == 0UL &&
-                        Vc7Node1ShouldDeferDetileBind(Ext, &pkt, job->SubmitQpc)) {
+                        Vc7Node1ShouldDeferDetileBind(Ext, &pkt, &job->FirstDeferQpc)) {
                         Ext->Node0JobRunning = FALSE;
                         KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
                         yieldedToDpc = TRUE;
                         break;
                     }
+                    job->FirstDeferQpc.QuadPart = 0LL;
                     if (rootPd != 0ULL) {
                         const VC7_PROCESS_CTX *ownerProc = job->OwnerProcess;
                         HANDLE ownerPid                  = job->OwnerProcessId;
@@ -2660,9 +2661,9 @@ Vc7Node0SubmitVirtual(
     dstJob->OwnerProcessId      = (dstJob->OwnerProcess != NULL && dstJob->OwnerProcess->ProcessId != NULL)
                                       ? dstJob->OwnerProcess->ProcessId
                                       : (!atDpc ? PsGetCurrentProcessId() : NULL);
-    dstJob->CurrentPacketIdx    = 0;
-    dstJob->Stage               = Vc7StageIdle;
-    dstJob->SubmitQpc.QuadPart  = 0LL;
+    dstJob->CurrentPacketIdx       = 0;
+    dstJob->Stage                  = Vc7StageIdle;
+    dstJob->FirstDeferQpc.QuadPart = 0LL;
 
     if (Submit->DmaBufferSize == 0UL || (isPaging && !isKernelBuf)) {
         dstJob->DeferredFetch        = FALSE;

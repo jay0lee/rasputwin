@@ -549,7 +549,7 @@ typedef struct _VC7_NODE0_JOB {
     ULONG          PacketCount;
     ULONG          CurrentPacketIdx;
     ULONG          Stage;       /* VC7_NODE0_STAGE */
-    LARGE_INTEGER  SubmitQpc;
+    LARGE_INTEGER  FirstDeferQpc;
     VC7_CMD_PACKET Packets[VC7_CMD_MAX_PACKETS];
 } VC7_NODE0_JOB, *PVC7_NODE0_JOB;
 
@@ -731,7 +731,6 @@ struct _VC7_DEVICE_EXTENSION {
     volatile BOOLEAN          PvVsyncEnabled[VC7_MAX_DISPLAY_TARGETS];
     volatile BOOLEAN          DesiredPvVsync[VC7_MAX_DISPLAY_TARGETS];
     volatile BOOLEAN          OsVsyncSourceEnabled[VC7_MAX_DISPLAY_TARGETS];
-    volatile BOOLEAN          PvCloneFollower[VC7_MAX_DISPLAY_TARGETS];
     volatile LONG             PendingPvIrqSync;
     volatile LONG             SynthVsyncMask;
     BOOLEAN                   SynthVsyncTimerArmed;
@@ -877,7 +876,6 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             MaxIsrTimeUs;
     volatile LONG             IsrOver15UsCount;
     volatile LONG             IsrCpuMask;
-    volatile LONG             PrevIsrHighSample;
     volatile LONGLONG         Node0TfuJobs;
     volatile LONGLONG         Node0CsdJobs;
     volatile LONGLONG         Node0ClJobs;
@@ -2034,7 +2032,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN Vc7Node1ShouldDeferDetileBind(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ const VC7_CMD_PACKET *Pkt,
-    _In_ LARGE_INTEGER SubmitQpc
+    _Inout_ PLARGE_INTEGER FirstDeferQpc
 );
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
