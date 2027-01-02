@@ -1121,15 +1121,17 @@ Vc7Hvs6HwInit(
     Ext->Targets[1].UpmBaseWord[1] = 1920UL;
 
     for (i = 0UL; i < VC7_MAX_DISPLAY_TARGETS; i++) {
-        Ext->Targets[i].UpmHandleBank    = 0UL;
-        Ext->Targets[i].ActiveUpmHandles = 0UL;
-        Ext->Targets[i].ActiveUpmWords   = 0UL;
-        Ext->Targets[i].ActiveLbmWords   = 0UL;
+        Ext->Targets[i].UpmHandleBank       = 0UL;
+        Ext->Targets[i].ActiveUpmHandles    = 0UL;
+        Ext->Targets[i].ActiveUpmWords      = 0UL;
+        Ext->Targets[i].ActiveLbmWords      = 0UL;
+        Ext->Targets[i].ActiveContentPlanes = 0UL;
         (VOID)InterlockedExchange(&Ext->Targets[i].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[i].SlotWordCount, sizeof(Ext->Targets[i].SlotWordCount));
         RtlZeroMemory(Ext->Targets[i].SlotUpmBank, sizeof(Ext->Targets[i].SlotUpmBank));
         RtlZeroMemory(Ext->Targets[i].SlotCtxWordMask, sizeof(Ext->Targets[i].SlotCtxWordMask));
     }
+    (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, 0L);
 
     /* Program resident PPF filter kernels in low Dlist SRAM [0x000..0x033] */
     Vc7HvsWriteDlistWord(Ext, 0x000UL, SCALER6_CTL0_END);
@@ -1203,14 +1205,22 @@ Vc7Hvs6StopChannel(
     ULONG val = Vc7MmioRead32(Ext, Vc7MmioHvs, ctrl0Off);
 
     if (Channel < VC7_MAX_DISPLAY_TARGETS) {
-        Ext->Targets[Channel].ActiveUpmHandles = 0UL;
-        Ext->Targets[Channel].ActiveUpmWords   = 0UL;
-        Ext->Targets[Channel].ActiveLbmWords   = 0UL;
+        ULONG maxActive = 0UL;
+        Ext->Targets[Channel].ActiveUpmHandles    = 0UL;
+        Ext->Targets[Channel].ActiveUpmWords      = 0UL;
+        Ext->Targets[Channel].ActiveLbmWords      = 0UL;
+        Ext->Targets[Channel].ActiveContentPlanes = 0UL;
         Ext->TargetHwPosted[Channel].Valid     = FALSE;
         (VOID)InterlockedExchange(&Ext->Targets[Channel].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
         RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
         RtlZeroMemory(Ext->Targets[Channel].SlotCtxWordMask, sizeof(Ext->Targets[Channel].SlotCtxWordMask));
+        for (ULONG ti = 0UL; ti < VC7_MAX_DISPLAY_TARGETS; ti++) {
+            if (Ext->Targets[ti].PoweredOn && Ext->Targets[ti].ActiveContentPlanes > maxActive) {
+                maxActive = Ext->Targets[ti].ActiveContentPlanes;
+            }
+        }
+        (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)maxActive);
     }
 
     if ((val & SCALER6_DISPX_CTRL0_ENB) == 0) {
@@ -1728,13 +1738,20 @@ Vc7Hvs6UpdateChannelPlanes(
 
     dlistWords[wordCount++] = SCALER6_CTL0_END;
 
-    tgt->ActiveUpmHandles = usedHandles;
-    tgt->ActiveUpmWords   = usedUpm;
-    tgt->ActiveLbmWords   = usedLbm;
+    tgt->ActiveUpmHandles    = usedHandles;
+    tgt->ActiveUpmWords      = usedUpm;
+    tgt->ActiveLbmWords      = usedLbm;
+    tgt->ActiveContentPlanes = activeContentPlanes;
 
-    if (TargetId == 0UL) {
-        (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)activeContentPlanes);
-        Vc7AtomicMaxLongHvs(&Ext->HvsMpoPeakPlanes, (LONG)activeContentPlanes);
+    {
+        ULONG maxActive = activeContentPlanes;
+        for (ULONG ti = 0UL; ti < VC7_MAX_DISPLAY_TARGETS; ti++) {
+            if (Ext->Targets[ti].PoweredOn && Ext->Targets[ti].ActiveContentPlanes > maxActive) {
+                maxActive = Ext->Targets[ti].ActiveContentPlanes;
+            }
+        }
+        (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)maxActive);
+        Vc7AtomicMaxLongHvs(&Ext->HvsMpoPeakPlanes, (LONG)maxActive);
     }
 
     /* Dynamic SlotCtxWordMask delta DLIST SRAM update on C1 (0x53); full slot write on D0 (0x54)

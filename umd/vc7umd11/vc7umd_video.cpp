@@ -22,6 +22,12 @@
 #include <string.h>
 #include <math.h>
 
+static HRESULT AppendLinearTfuSpan(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 DstGpuVa,
+    UINT64 SrcGpuVa,
+    UINT64 ByteCount);
+
 namespace {
 
 typedef enum _VC7_VP_CSC_MATRIX {
@@ -1840,6 +1846,86 @@ static HRESULT APIENTRY Vc7VideoProcessorBlt(
                     UINT32 sSlice0 = (vpiv0->FirstArraySlice < vpiv0->Resource->ArraySize) ? vpiv0->FirstArraySlice : 0u;
                     if (SUCCEEDED(Vc7UmdCopySandToMpoSwapchain(dev, dstRes, vpiv0->Resource, sSlice0))) {
                         return S_OK;
+                    }
+                }
+            }
+        }
+
+        /* Zero-3D-copy Linear NV12/P010 -> Linear NV12/P010 TFU fast path (e.g. Chrome software
+         * H.264 SwapChainPresenter::UploadVideoImage -> DirectComposition NV12 MPO swapchain):
+         * copies Y and UV planes directly via Node 0 TFU without running two 3D TBDR passes. */
+        if (StreamCount == 1u && pStreams[0].Enable && pStreams[0].hInputSurface.pDrvPrivate &&
+            dstRes->IsLinear && dstRes->TilingMode == VC7_TILING_RASTER &&
+            dstRes->Bo.Tier != Vc7TierCachedReadback &&
+            dstRes->ArraySize == 1u && dstSlice == 0u && dstMip == 0u &&
+            (!vp->TargetRectEnabled ||
+             (vp->TargetRect.left == 0 && vp->TargetRect.top == 0 &&
+              (UINT32)vp->TargetRect.right == dstRes->Width &&
+              (UINT32)vp->TargetRect.bottom == dstRes->Height))) {
+            VC7_UMD_VPIV *vpiv0 = (VC7_UMD_VPIV *)pStreams[0].hInputSurface.pDrvPrivate;
+            const VC7_VP_STREAM_STATE *ss0 = &vp->Streams[0];
+            VC7_UMD_RESOURCE *src0 = (vpiv0->Magic == VC7_UMD_VPIV_MAGIC) ? vpiv0->Resource : NULL;
+            if (src0 && src0 != dstRes && src0->Magic == VC7_UMD_RESOURCE_MAGIC &&
+                vpiv0->MipSlice == 0u &&
+                !src0->IsHevcDpb && src0->IsLinear && src0->TilingMode == VC7_TILING_RASTER &&
+                src0->Bo.Tier != Vc7TierCachedReadback &&
+                !(src0->IsOpened && src0->SandSwapMetaPage4K != 0u) &&
+                ss0->SandExt.TilingMode != VC7_TILING_SAND128 &&
+                !src0->RuntimeSand128Active && !src0->LinearBoStaleFromUif &&
+                src0->DxgiFormat == dstRes->DxgiFormat &&
+                src0->Width == dstRes->Width && src0->Height == dstRes->Height &&
+                src0->RowPitch == dstRes->RowPitch &&
+                src0->Plane1PitchBytes == dstRes->Plane1PitchBytes &&
+                (!ss0->RotationEnabled || ss0->Rotation == D3D11_1DDI_VIDEO_PROCESSOR_ROTATION_IDENTITY) &&
+                (!ss0->MirrorEnabled || (!ss0->FlipHorizontal && !ss0->FlipVertical)) &&
+                (!ss0->AlphaEnabled || ss0->PlanarAlpha >= 0.999f) &&
+                (!ss0->DestRectEnabled ||
+                 (ss0->DestRect.left == 0 && ss0->DestRect.top == 0 &&
+                  (UINT32)ss0->DestRect.right == dstRes->Width &&
+                  (UINT32)ss0->DestRect.bottom == dstRes->Height)) &&
+                (!ss0->SourceRectEnabled ||
+                 (ss0->SourceRect.left == 0 && ss0->SourceRect.top == 0 &&
+                  (UINT32)ss0->SourceRect.right == dstRes->Width &&
+                  (UINT32)ss0->SourceRect.bottom == dstRes->Height))) {
+                VC7_VP_CS_INFO sCs = ss0->ColorSpace;
+                if (!ss0->ColorSpaceExplicit) { sCs.IsYCbCr = TRUE; sCs.IsFullRange = FALSE; sCs.Matrix = Vc7CscBt709; }
+                VC7_VP_CS_INFO dCs = vp->OutputColorSpace;
+                if (!vp->OutputCsExplicit) { dCs = sCs; }
+                if (sCs.IsYCbCr && dCs.IsYCbCr && sCs.IsFullRange == dCs.IsFullRange && sCs.Matrix == dCs.Matrix) {
+                    UINT32 sSlice0 = (vpiv0->FirstArraySlice < src0->ArraySize) ? vpiv0->FirstArraySlice : 0u;
+                    UINT64 srcBase = src0->Bo.GpuVa + (UINT64)sSlice0 * (UINT64)src0->DepthPitch;
+                    UINT64 yBytes  = (UINT64)dstRes->RowPitch * (UINT64)dstRes->Height;
+                    UINT64 uvBytes = (UINT64)dstRes->Plane1PitchBytes * (UINT64)((dstRes->Height + 1u) / 2u);
+                    if ((yBytes & 3ull) == 0ull && (uvBytes & 3ull) == 0ull &&
+                        yBytes > 0ull && uvBytes > 0ull &&
+                        (yBytes <= dstRes->Plane1OffsetBytes) &&
+                        ((UINT64)dstRes->Plane1OffsetBytes + uvBytes <= dstRes->Bo.SizeBytes) &&
+                        (srcBase + (UINT64)src0->Plane1OffsetBytes + uvBytes <= src0->Bo.GpuVa + src0->Bo.SizeBytes)) {
+                        if (src0->PendingColorClear) {
+                            Vc7UmdMaterializePendingClear(dev, src0);
+                        }
+                        if (dstRes->RuntimeSand128Active) {
+                            Vc7UmdClearSandRuntimeTag(dev, dstRes);
+                        }
+                        (void)Vc7UmdEnsureBoResident(dev, &src0->Bo);
+                        (void)Vc7UmdEnsureBoResident(dev, &dstRes->Bo);
+                        HRESULT hrTfu = AppendLinearTfuSpan(dev, dstRes->Bo.GpuVa, srcBase, yBytes);
+                        if (SUCCEEDED(hrTfu)) {
+                            hrTfu = AppendLinearTfuSpan(
+                                dev,
+                                dstRes->Bo.GpuVa + (UINT64)dstRes->Plane1OffsetBytes,
+                                srcBase + (UINT64)src0->Plane1OffsetBytes,
+                                uvBytes);
+                        }
+                        if (SUCCEEDED(hrTfu)) {
+                            UINT64 pf = dev->NextFenceValue + 1ull;
+                            src0->LastReadFence          = pf;
+                            dstRes->LastWriteFence       = pf;
+                            dstRes->LinearBoStaleFromUif = FALSE;
+                            dstRes->ShadowUifDirty       = TRUE;
+                            dev->DirtyFlags             |= VC7_DIRTY_SRV;
+                            return S_OK;
+                        }
                     }
                 }
             }

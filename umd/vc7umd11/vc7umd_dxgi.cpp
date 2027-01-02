@@ -1085,6 +1085,9 @@ static HRESULT PresentMpo1Common(
     }
 
     for (UINT i = 0u; i < PresentPlaneCount && pPresentPlanes != NULL; ++i) {
+        ctxHandles[i][0]           = Dev->hContext;
+        planeInfos[i].ContextCount = 1u;
+        planeInfos[i].pContextList = &ctxHandles[i][0];
         if (!pPresentPlanes[i].Enabled) {
             continue;
         }
@@ -1111,15 +1114,11 @@ static HRESULT PresentMpo1Common(
                 }
             }
             if (res->Bo.hAllocation != 0) {
-                ctxHandles[i][0] = Dev->hContext;
                 if (attachHevcCtx) {
                     ctxHandles[i][1]          = res->LastHevcContext;
                     planeInfos[i].ContextCount = 2u;
-                } else {
-                    planeInfos[i].ContextCount = 1u;
                 }
                 allocHandles[i]               = res->Bo.hAllocation;
-                planeInfos[i].pContextList    = &ctxHandles[i][0];
                 planeInfos[i].pAllocationList = &allocHandles[i];
             }
         }
@@ -1223,14 +1222,26 @@ static HRESULT __stdcall Vc7DxgiCheckMpoColorSpace(DXGI_DDI_ARG_CHECKMULTIPLANEO
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        if (p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
-            p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 ||
-            p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020) {
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        switch (p->ColorSpace) {
+        case D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+        case D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P709:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P2020:
             p->Supported = TRUE;
+            break;
+        default:
+            break;
         }
         break;
     case DXGI_FORMAT_NV12:
     case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_YUY2:
         switch (p->ColorSpace) {
         case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601:
         case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
@@ -1245,6 +1256,8 @@ static HRESULT __stdcall Vc7DxgiCheckMpoColorSpace(DXGI_DDI_ARG_CHECKMULTIPLANEO
         case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020:
         case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
         case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
             p->Supported = TRUE;
             break;
         default:
