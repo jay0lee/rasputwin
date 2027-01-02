@@ -838,13 +838,16 @@ static HRESULT WaitHevcFenceValueCpu(
         return D3DDDIERR_DEVICEREMOVED;
     }
 
+    const BOOL trace  = Dev->TraceEnabled;
+    const LONGLONG t0 = trace ? Vc7UmdTraceQpcNow() : 0LL;
+
     /* Spin-poll up to 200 us for micro-frame bursts, then Sleep(1)-poll up to 250 ms before
      * kernel wait so 4K playback stays < 1% decode CPU without registering VidSch wait blocks
      * inside Vc7DpcRoutine; settle 80 us on wakeup so CPU 3 retires DMA_COMPLETED first. */
     if (pFenceCpuVa) {
-        LARGE_INTEGER freq, t0, tNow;
+        LARGE_INTEGER freq, tSpin0, tNow;
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0LL &&
-            QueryPerformanceCounter(&t0)) {
+            QueryPerformanceCounter(&tSpin0)) {
             LONGLONG spinTicks   = (freq.QuadPart * 200LL)    / 1000000LL;
             LONGLONG maxTicks    = (freq.QuadPart * 250000LL) / 1000000LL;
             LONGLONG settleTicks = (freq.QuadPart * 80LL)     / 1000000LL;
@@ -864,18 +867,24 @@ static HRESULT WaitHevcFenceValueCpu(
                                 YieldProcessor();
                             }
                         }
+                        if (trace) {
+                            Vc7UmdTraceAddFenceWaitTicks(Dev, Vc7UmdTraceQpcNow() - t0);
+                        }
                         return S_OK;
                     }
                     YieldProcessor();
                 }
                 if (!QueryPerformanceCounter(&tNow)) break;
-                if ((tNow.QuadPart - t0.QuadPart) >= spinTicks) {
+                if ((tNow.QuadPart - tSpin0.QuadPart) >= spinTicks) {
                     Vc7UmdYieldShortWait(Dev);
                     if (!QueryPerformanceCounter(&tNow)) break;
                 }
-            } while ((tNow.QuadPart - t0.QuadPart) < maxTicks);
+            } while ((tNow.QuadPart - tSpin0.QuadPart) < maxTicks);
         }
         if (*pFenceCpuVa >= TargetValue) {
+            if (trace) {
+                Vc7UmdTraceAddFenceWaitTicks(Dev, Vc7UmdTraceQpcNow() - t0);
+            }
             return S_OK;
         }
         if (Dev->DeviceLost) {
@@ -894,6 +903,9 @@ static HRESULT WaitHevcFenceValueCpu(
     wait.FenceValueArray   = &TargetValue;
     wait.hAsyncEvent       = NULL;
     HRESULT hrWait = Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(Dev->hRTDevice.handle, &wait);
+    if (trace) {
+        Vc7UmdTraceAddFenceWaitTicks(Dev, Vc7UmdTraceQpcNow() - t0);
+    }
     if (Vc7UmdIsDeviceRemovedHr(hrWait)) {
         Dev->DeviceLost = TRUE;
         return D3DDDIERR_DEVICEREMOVED;
@@ -2040,6 +2052,9 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     if (FAILED(hr)) {
         Vc7UmdSetError(dev, (hr == D3DDDIERR_DEVICEREMOVED) ? hr : E_OUTOFMEMORY);
         return;
+    }
+    if (dev->TraceEnabled) {
+        Vc7UmdTraceAddJobFlushes(dev, 1u);
     }
 
     UINT64 fenceVal = ++dec->NextHevcFenceValue;
